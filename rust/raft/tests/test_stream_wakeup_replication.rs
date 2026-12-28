@@ -293,6 +293,100 @@ async fn replicated_stream_append_wakes_a_parked_watch_only_with_the_observer() 
         "observer must parse the wal key and wake the sys_watch parked on the stream's file path"
     );
 
+    // The same observer must wake the first-contact index, before a
+    // receiver can even know which transcript to tail. The writer and
+    // learner expose distinct aliases of the same zone subtree.
+    tokio::task::block_in_place(|| {
+        use kernel::kernel::OperationContext;
+        use kernel::meta_store::{FileMetadata, MetaStore, DT_LINK};
+        use nexus_raft::zone_meta_store::ZoneMetaStore;
+        let runtime = tokio::runtime::Handle::current();
+        let store = |zone: &ZoneHandle, mount: &str| {
+            ZoneMetaStore::new_with_subtree(
+                zone.consensus_node(),
+                runtime.clone(),
+                mount.into(),
+                "/agents".into(),
+            )
+        };
+        let writer = store(&zone_founder, "/mac");
+        let replica = store(&zone_joiner, "/win");
+        let ctx = OperationContext::new("operator", "root", false, Some("a"), false);
+        kernel_joiner.vfs_router_arc().add_federation_mount(
+            "/win",
+            "root",
+            None,
+            "sharedzone",
+            "/agents",
+            false,
+        );
+        let key = "/agents/a/conversations/b";
+        let target = "/conversations/committed";
+        let observe = |publish: &dyn Fn()| {
+            kernel_joiner
+                .watch_directory_with_recheck("/win/a/conversations", &ctx, 0, || {
+                    // An apply barrier keeps this test independent of wakeup timing.
+                    publish();
+                    let applied = runtime
+                        .block_on(
+                            zone_joiner
+                                .consensus_node()
+                                .read_linearizable(|sm| sm.get_metadata(key).unwrap()),
+                        )
+                        .unwrap();
+                    assert!(applied.is_some());
+                    None::<()>
+                })
+                .unwrap()
+                .continue_value()
+                .unwrap()
+        };
+        let actual = kernel_joiner.watch_with_recheck("/agents/*", 0, || {
+            assert!(observe(&|| {
+                writer
+                    .put(
+                        "/mac/a/conversations/b",
+                        FileMetadata {
+                            entry_type: DT_LINK,
+                            link_target: Some(target.into()),
+                            version: 1,
+                            zone_id: Some("sharedzone".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }));
+            None::<()>
+        });
+        assert!(
+            matches!(actual, std::ops::ControlFlow::Continue(None)),
+            "never broadcast a private zone key to legacy globs"
+        );
+        let row = replica.get("/win/a/conversations/b").unwrap().unwrap();
+        assert_eq!(row.link_target.as_deref(), Some(target));
+        assert_eq!(row.entry_type, DT_LINK);
+        assert!(
+            !observe(&|| {
+                let rejected = runtime
+                    .block_on(
+                        zone_founder
+                            .consensus_node()
+                            .propose(Command::CasSetMetadata {
+                                key: key.into(),
+                                value: vec![],
+                                expected_version: 0,
+                            }),
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(rejected, CommandResult::CasResult { success: false, .. }),
+                    "{rejected:?}"
+                );
+            }),
+            "a committed refusal is not a publication"
+        );
+    });
+
     // ── Phase 3 — durability: the payload outlives its sender ────────────
     // Drop the founder entirely. The joiner's applied log still holds the
     // DT_STREAM payload — a message stays readable when its sender is gone,

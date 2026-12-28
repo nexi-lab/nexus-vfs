@@ -162,9 +162,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         })?;
         let use_tls = context.client_pool.config().tls.snapshot().uses_tls();
         // Only an authenticated leader may prepare a member's store, and a
-        // member prepares nothing but metadata presence for itself.
+        // member can prepare its own data-log codecs on accepting history.
         let unprepared = MemberReader::in_mask(configuration.member_readers)
-            .find(|reader| *reader != MemberReader::MetadataPresence);
+            .find(|reader| !reader.is_log_codec());
         if let Some(reader) = unprepared.filter(|_| !use_tls) {
             return Err(RaftError::Config(format!(
                 "zone '{}' uses the {reader:?} storage reader, and a member can be prepared \

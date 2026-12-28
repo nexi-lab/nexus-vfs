@@ -366,7 +366,26 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
             0,
         )
         .unwrap();
+        let stream = format!("{target}/events");
+        kernel.create_stream(&stream, 4096).unwrap();
+        kernel
+            .stream_write_nowait(&stream, target.as_bytes(), &ctx)
+            .unwrap();
         let metadata = Arc::new(LocalMetaStore::in_memory().unwrap());
+        metadata
+            .put(
+                "/shelf/deep/check",
+                FileMetadata {
+                    path: "/shelf/deep/check".into(),
+                    entry_type: if target == "/first" {
+                        kernel::meta_store::DT_DIR
+                    } else {
+                        kernel::meta_store::DT_STREAM
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         metadata
             .put(
                 path,
@@ -416,6 +435,46 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
     assert_eq!(selections.load(Ordering::SeqCst), 1);
     assert_eq!(read().unwrap().data.as_deref(), Some(b"/second".as_slice()));
     assert_eq!(selections.load(Ordering::SeqCst), 2);
+    // A fresh namespace lookup here would see the second installation's
+    // stream and could treat the first installation's directory as a log.
+    let classified = "/shelf/deep/check";
+    selections.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        kernel.stream_append_offset(classified, &ctx, b"probe"),
+        Err(KernelError::NotCommitted(reason)) if reason.contains("consumer requires a stream")
+    ));
+    assert_eq!(selections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        kernel
+            .inspect_target(classified, Permission::Read, &ctx)
+            .unwrap()
+            .entry_type,
+        Some(kernel::meta_store::DT_STREAM)
+    );
+    assert_eq!(selections.load(Ordering::SeqCst), 2);
+
+    // The same lookup can select different installation instances on
+    // successive calls. Inspection and stream reads must each select once.
+    let stream_alias = format!("{path}/events");
+    selections.store(0, Ordering::SeqCst);
+    for (index, target) in ["/first", "/second"].into_iter().enumerate() {
+        let observed = kernel
+            .inspect_target(&stream_alias, Permission::Read, &ctx)
+            .unwrap();
+        assert_eq!(observed.path, format!("{target}/events"));
+        assert_eq!(observed.entry_type, Some(kernel::meta_store::DT_STREAM));
+        assert_eq!(selections.load(Ordering::SeqCst), index + 1);
+    }
+    selections.store(0, Ordering::SeqCst);
+    for (index, target) in ["/first", "/second"].into_iter().enumerate() {
+        let (frame, _) = kernel
+            .sys_stream_read_at(&stream_alias, 0, 0, &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, target.as_bytes());
+        assert_eq!(selections.load(Ordering::SeqCst), index + 1);
+    }
+
     let requests = [0, 1].map(|offset| kernel::kernel::ReadRequest {
         path: format!("{path}/page"),
         offset,

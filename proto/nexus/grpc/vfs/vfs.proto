@@ -22,6 +22,9 @@ service NexusVFSService {
   // Typed RPCs for content operations — native bytes, no JSON/base64.
   rpc Read(ReadRequest) returns (ReadResponse);
   rpc Write(WriteRequest) returns (WriteResponse);
+  // A legacy server must refuse keyed writes instead of dropping the ID.
+  // The write mode still uses the ordinary kernel authorization and hooks.
+  rpc WriteStreamOnce(WriteStreamOnceRequest) returns (WriteStreamOnceResponse);
   // Coherent snapshots and conditional complete-file replacement are a pair.
   // Each path must provide atomic metadata and durable immutable publication.
   rpc ReadVersioned(ReadVersionedRequest) returns (ReadVersionedResponse);
@@ -195,6 +198,20 @@ message WriteResponse {
   uint64 gen = 5;
 }
 
+message WriteStreamOnceRequest {
+  string path = 1;
+  bytes content = 2;
+  string auth_token = 3;
+  bytes request_id = 4; // Stable, nonempty and scoped by server-side identity.
+}
+
+message WriteStreamOnceResponse {
+  oneof outcome {
+    uint64 offset = 1; // The original frame position. Zero is valid.
+    ConditionalContentFailure failure = 2;
+  }
+}
+
 message ReadVersionedRequest {
   string path = 1;
   string auth_token = 2;
@@ -211,7 +228,7 @@ message ConditionalContentFailure {
   enum Kind {
     KIND_UNSPECIFIED = 0;
     UNSUPPORTED = 1;
-    FAILED = 2; // The operation definitely did not publish a new file image.
+    FAILED = 2; // The operation definitely did not publish new content.
     UNKNOWN = 3; // Publication may have committed; resolve through readback.
   }
   Kind kind = 1;

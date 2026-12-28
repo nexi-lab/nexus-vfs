@@ -170,6 +170,16 @@ pub trait DistributedCoordinator: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The same content peers, for callers that cannot infer absence from an
+    /// incomplete address book. Only an authoritative roster can certify zero.
+    fn complete_zone_peers(
+        &self,
+        _kernel: &crate::kernel::Kernel,
+        _zone_id: &str,
+    ) -> CoordinatorResult<Vec<String>> {
+        Err("complete zone membership is unavailable".into())
+    }
+
     // ── Zone lifecycle ────────────────────────────────────────────────
 
     /// Create (or look up an existing) raft zone with `zone_id`.

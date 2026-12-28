@@ -64,6 +64,8 @@ impl Command {
     fn record_stream_prefix(&self) -> Option<&str> {
         match self {
             Self::AppendStreamEntry { stream_prefix, .. }
+            | Self::AppendStreamOnce { stream_prefix, .. }
+            | Self::CommitStreamFrame { stream_prefix, .. }
             | Self::SealStreamSegment { stream_prefix, .. }
             | Self::TrimStreamSegment { stream_prefix, .. } => Some(stream_prefix),
             _ => None,

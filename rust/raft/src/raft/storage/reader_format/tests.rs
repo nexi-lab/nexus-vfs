@@ -392,6 +392,39 @@ fn a_governed_store_keeps_the_released_format_until_its_node_allows_the_upgrade(
 }
 
 #[test]
+fn stream_delivery_reader_survives_compaction_without_reinterpreting_old_formats() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = RaftStorage::open(directory.path()).unwrap();
+    storage.write(LogWrite::entries(&entries(1, 4))).unwrap();
+    storage
+        .prepare_local_reader(MemberReader::StreamDelivery)
+        .unwrap();
+    let stream_only = storage.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+    assert!(stream_only.starts_with(STREAM_MEMBER_FORMAT));
+    assert_eq!(storage.membership_reader_baseline().unwrap(), 0);
+    storage
+        .prepare_local_reader(MemberReader::MetadataPresence)
+        .unwrap();
+    storage.compact(&snapshot(2), 3).unwrap();
+    drop(storage);
+    let reopened = RaftStorage::open(directory.path()).unwrap();
+    let record = reopened.state.get(KEY_FIRST_INDEX).unwrap().unwrap();
+    assert!(record.starts_with(STREAM_MEMBER_FORMAT));
+    assert_eq!(LogBoundary::decode(Some(&record)).unwrap().index, 3);
+    assert_eq!(reopened.membership_reader_baseline().unwrap(), 0);
+    assert_eq!(
+        reopened.member_reader_mask().unwrap(),
+        MemberReader::MetadataPresence as u16 | MemberReader::StreamDelivery as u16
+    );
+    let mut old = record.clone();
+    old[..8].copy_from_slice(WIDE_MEMBER_FORMAT);
+    assert!(LogBoundary::decode(Some(&old)).is_err());
+    let mut bad = record;
+    bad[9] &= !(MemberReader::StreamDelivery as u8);
+    assert!(LogBoundary::decode(Some(&bad)).is_err());
+}
+
+#[test]
 fn a_store_that_left_the_released_format_rises_further_without_permission() {
     let directory = tempfile::tempdir().unwrap();
     RaftStorage::open(directory.path())

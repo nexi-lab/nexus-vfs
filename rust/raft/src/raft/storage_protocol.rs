@@ -14,7 +14,7 @@ pub(crate) enum StorageProtocol {
     MountReferences,
     ParentMounts,
     MemberReaders,
-    MetadataPresence,
+    LogCodec(MemberReader),
 }
 
 /// Reader floors that must be prepared on every full member joining a managed group.
@@ -35,10 +35,20 @@ pub enum MemberReader {
     MountUnlink = 8192,
     MountReplacement = 16384,
     MetadataPresence = 32768,
+    /// Appended to the serialized enum. The bit is valid only in v3 reader records.
+    StreamDelivery = 128,
 }
 
 impl MemberReader {
-    pub(crate) const ALL: [Self; 14] = [
+    /// Readers that a member qualifies by offering a codec and installs only
+    /// on accepting the corresponding log selection or snapshot.
+    pub(crate) const LOG_CODECS: [Self; 2] = [Self::MetadataPresence, Self::StreamDelivery];
+
+    pub(crate) fn is_log_codec(self) -> bool {
+        Self::LOG_CODECS.contains(&self)
+    }
+
+    pub(crate) const ALL: [Self; 15] = [
         Self::Files,
         Self::MountReferences,
         Self::ParentMounts,
@@ -53,6 +63,7 @@ impl MemberReader {
         Self::MountUnlink,
         Self::MountReplacement,
         Self::MetadataPresence,
+        Self::StreamDelivery,
     ];
 
     pub(crate) fn in_mask(mask: u16) -> impl Iterator<Item = Self> {
@@ -82,6 +93,11 @@ impl Command {
         matches!(self, Self::ActivateReplicaControl { .. })
     }
 
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn is_stream_delivery(&self) -> bool {
+        self.storage_protocol() == Some(StorageProtocol::LogCodec(MemberReader::StreamDelivery))
+    }
+
     pub(crate) fn storage_protocol(&self) -> Option<StorageProtocol> {
         match self {
             Self::WriteVersionedMetadata { .. }
@@ -95,7 +111,15 @@ impl Command {
             | Self::ReserveNodeIdentity(_)
             | Self::ApplyReplicaIssuance(_)
             | Self::ActivateReplicaControl { .. } => Some(StorageProtocol::ReplicaControl),
-            Self::CreateMetadata { .. } => Some(StorageProtocol::MetadataPresence),
+            Self::CreateMetadata { .. } => {
+                Some(StorageProtocol::LogCodec(MemberReader::MetadataPresence))
+            }
+            Self::AppendStreamOnce { .. }
+            | Self::CommitStreamFrame { .. }
+            | Self::AcquireExclusiveLease { .. }
+            | Self::RenewExclusiveLease { .. } => {
+                Some(StorageProtocol::LogCodec(MemberReader::StreamDelivery))
+            }
             Self::RequireMemberReader(_) => Some(StorageProtocol::MemberReaders),
             Self::ParentMount(_) => Some(StorageProtocol::ParentMounts),
             Self::MountReference(_) => Some(StorageProtocol::MountReferences),

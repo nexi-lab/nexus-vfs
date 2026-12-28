@@ -162,6 +162,205 @@ async fn a_zone_keeps_the_released_format_until_every_member_allows_the_upgrade(
     stop(leader).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_delivery_requires_every_member_and_replays_after_learner_restart() {
+    use nexus_raft::prelude::{Command, CommandResult};
+    let founder = Node::new();
+    let member = Node::new();
+    let [leader, peer] = mixed_zone(&founder, &member).await;
+    let prefix = kernel::core::stream::wal::wal_stream_prefix("/log");
+    let request = Command::AppendStreamOnce {
+        stream_prefix: prefix.clone(),
+        request: [9; 32],
+        data: b"once".to_vec(),
+    };
+    let refused = consensus(&leader)
+        .propose(request.clone())
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("StreamDelivery"), "{refused}");
+    assert_eq!(
+        consensus(&leader)
+            .read_linearizable(|sm| sm.stream_tail(&prefix))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    for node in [&founder, &member] {
+        assert!(durable_readers(node).await.is_empty());
+    }
+    stop(peer).await;
+    let peer = member.start(vec![founder.endpoint()]).await;
+    eventually("upgradable learner to rejoin", || async {
+        consensus(&peer).leader_id() == Some(founder.id)
+    })
+    .await;
+    // Register both watches before proposing. The learner's linearizable
+    // read is an apply barrier, so neither assertion relies on a timer.
+    // A root-zone stream shares a name with the real sharedzone stream.
+    let kernel = Arc::new(kernel::kernel::Kernel::new());
+    kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    kernel.create_stream("/log", 65_536).unwrap();
+    nexus_raft::stream_wakeup::install_stream_wakeup_observer(
+        &consensus(&peer),
+        Arc::downgrade(&kernel),
+        ZONE,
+    );
+    let propose_and_observe = || {
+        let mut result = None;
+        let observed = tokio::task::block_in_place(|| {
+            kernel.watch_with_recheck("/*", 0, || {
+                let root = kernel.watch_with_recheck("/log", 0, || {
+                    tokio::runtime::Handle::current().block_on(async {
+                        result = Some(consensus(&leader).propose(request.clone()).await.unwrap());
+                        assert_eq!(
+                            consensus(&peer)
+                                .read_linearizable(|sm| sm.stream_tail(&prefix))
+                                .await
+                                .unwrap()
+                                .unwrap(),
+                            1
+                        );
+                    });
+                    None::<()>
+                });
+                assert!(matches!(root, std::ops::ControlFlow::Continue(None)));
+                None::<()>
+            })
+        });
+        (result.unwrap(), observed.continue_value().unwrap())
+    };
+    let (result, event) = propose_and_observe();
+    assert!(matches!(result, CommandResult::Value(value) if value == 0u64.to_be_bytes()));
+    let event = event.expect("fresh append wakes a replica watch");
+    assert_eq!(event.path(), "/log");
+    assert_eq!(event.zone_id(), Some(ZONE));
+    let (replay, event) = propose_and_observe();
+    assert!(matches!(replay, CommandResult::StreamReplay(0)));
+    assert!(event.is_none(), "a duplicate must not wake a replica watch");
+    // This pair uses plaintext. Forwarding a storage command without a
+    // verified member identity must fail, even if the peer really joined.
+    let consumer = [0x91; 32];
+    let resource = "/agents/receiver";
+    let lease = Command::AcquireExclusiveLease {
+        path: resource.into(),
+        lock_id: "holder".into(),
+        ttl_secs: 300,
+        holder_info: kernel::kernel::stream_delivery::StreamLease::tag(&consumer),
+        now_secs: 0,
+    };
+    let denied = consensus(&peer).propose(lease.clone()).await.unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("durable stream delivery must be forwarded by a zone member"),
+        "{denied}"
+    );
+    let renew = Command::RenewExclusiveLease {
+        path: resource.into(),
+        lock_id: "holder".into(),
+        ttl_secs: 300,
+        holder_info: kernel::kernel::stream_delivery::StreamLease::tag(&consumer),
+        now_secs: 0,
+    };
+    let denied = consensus(&peer).propose(renew).await.unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("durable stream delivery must be forwarded by a zone member"),
+        "{denied}"
+    );
+    // A fresh grant proves the failed request did not take a seat.
+    let Command::AcquireExclusiveLease {
+        path,
+        ttl_secs,
+        holder_info,
+        now_secs,
+        ..
+    } = lease
+    else {
+        unreachable!()
+    };
+    let authorized = Command::AcquireExclusiveLease {
+        path,
+        lock_id: "live".into(),
+        ttl_secs,
+        holder_info,
+        now_secs,
+    };
+    assert!(
+        matches!(consensus(&leader).propose(authorized).await.unwrap(), CommandResult::LockResult(r) if r.acquired)
+    );
+    let commit = Command::CommitStreamFrame {
+        stream_prefix: prefix.clone(),
+        consumer,
+        lock_key: resource.into(),
+        lock_id: "live".into(),
+        expected: 0,
+        now_secs: u64::MAX,
+    };
+    assert!(matches!(
+        consensus(&leader).propose(commit.clone()).await.unwrap(),
+        CommandResult::Success
+    ));
+    let codec = StorageReader::StreamDelivery as i32;
+    eventually("the learner to record the codec", || async {
+        durable_readers(&member).await.contains(&codec)
+    })
+    .await;
+    assert!(durable_readers(&founder).await.contains(&codec));
+    assert_eq!(
+        consensus(&peer)
+            .read_linearizable(|sm| sm.stream_tail(&prefix))
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    stop(peer).await;
+    let peer = member.start(vec![founder.endpoint()]).await;
+    eventually("the learner to recover the selected reader", || async {
+        consensus(&peer).leader_id() == Some(founder.id)
+    })
+    .await;
+    assert!(matches!(
+        consensus(&leader).propose(request).await.unwrap(),
+        CommandResult::StreamReplay(0)
+    ));
+    let stored = consensus(&peer)
+        .read_linearizable(|sm| {
+            (
+                sm.stream_tail(&prefix).unwrap(),
+                sm.get_stream_entry(&format!("{prefix}0")).unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored, (1, Some(b"once".to_vec())));
+    // Observe before retry so the retry cannot repair missing progress.
+    let position = consensus(&peer)
+        .read_linearizable(|sm| {
+            sm.stream_cursor(
+                &prefix,
+                &consumer,
+                resource,
+                "live",
+                kernel::lock_manager::lock_now_secs(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(position, 1);
+    assert!(matches!(
+        consensus(&leader).propose(commit).await.unwrap(),
+        CommandResult::Success
+    ));
+    stop(peer).await;
+    stop(leader).await;
+}
+
 /// A witness is a member like any other: while it may not upgrade, the zone
 /// keeps the released format, and its own store stays as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

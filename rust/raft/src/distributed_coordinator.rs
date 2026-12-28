@@ -1563,6 +1563,16 @@ fn join_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("bootstrap join runtime: {e}"))
 }
 
+/// Both lookups use the same witness and local-node exclusions. Strict
+/// callers first account for every member, even the vote-only witnesses.
+fn content_endpoints(roster: Vec<(u64, String, String, bool)>, local_id: u64) -> Vec<String> {
+    roster
+        .into_iter()
+        .filter(|(id, _, _, is_witness)| !is_witness && *id != local_id)
+        .map(|(_, _, endpoint, _)| endpoint)
+        .collect()
+}
+
 impl DistributedCoordinator for RaftDistributedCoordinator {
     fn release_mount(
         &self,
@@ -1604,11 +1614,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
     }
 
     fn zone_peers(&self, _kernel: &Kernel, zone_id: &str) -> Vec<String> {
-        // SSOT — `ZoneManager::zone_peers` enumerates the ConfState
-        // roster.  Filter out:
-        //   * The local node — it's already the caller of the
-        //     fan-out, no point fanning back to ourselves.
-        //   * Witnesses — vote-only nodes that never serve content.
+        // A best-effort fan-out can use every currently routed peer.
         let Some(zm) = self.zm() else {
             tracing::debug!(zone = %zone_id, "zone_peers: zm not available, returning empty");
             return Vec::new();
@@ -1616,11 +1622,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         let local_id = zm.node_id();
         let raw = zm.zone_peers(zone_id);
         let raw_len = raw.len();
-        let filtered: Vec<String> = raw
-            .into_iter()
-            .filter(|(id, _, _, is_witness)| !is_witness && *id != local_id)
-            .map(|(_, _, endpoint, _)| endpoint)
-            .collect();
+        let filtered = content_endpoints(raw, local_id);
         tracing::debug!(
             zone = %zone_id,
             local_id,
@@ -1630,6 +1632,23 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             "zone_peers: result"
         );
         filtered
+    }
+
+    fn complete_zone_peers(
+        &self,
+        _kernel: &Kernel,
+        zone_id: &str,
+    ) -> CoordinatorResult<Vec<String>> {
+        let manager = self.zm().ok_or("federation not active")?;
+        let node = manager
+            .try_get_node(zone_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("zone membership is unavailable")?;
+        let roster = manager.zone_peers(zone_id);
+        if !node.covers_membership(roster.iter().map(|entry| entry.0)) {
+            return Err("zone routes do not cover the current membership".into());
+        }
+        Ok(content_endpoints(roster, node.id()))
     }
 
     fn metastore_for_zone(
@@ -3558,6 +3577,210 @@ mod tests {
         let fake = Arc::new(FakeFederationGrpcOps::default());
         let dyn_arc: Arc<dyn FederationGrpcOps> = fake.clone();
         (fake, dyn_arc)
+    }
+
+    #[test]
+    fn stream_delivery_kernel_to_raft_retries_are_scoped_to_the_writer() {
+        use contracts::OperationContext;
+        use kernel::kernel::convenience::KernelConvenience;
+        use kernel::kernel::syscall::WriteMode;
+        let directory = tempfile::tempdir().unwrap();
+        let manager = crate::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+        let zone = manager.create_zone("root").unwrap();
+        assert!(zone.wait_for_leader(std::time::Duration::from_secs(10)));
+        let kernel = Arc::new(kernel::kernel::Kernel::new());
+        // Use real consensus, WAL materialization, routing and syscall dispatch.
+        // There is one replica. The unused transport must not see a peer request.
+        let (network, ops) = fake_arc();
+        Arc::new(super::RaftDistributedCoordinator::new()).install_with_kernel(
+            manager.clone(),
+            manager.runtime_handle(),
+            "127.0.0.1:0",
+            &kernel,
+            ops,
+        );
+        kernel
+            .vfs_router_arc()
+            .add_mount("/logs", "root", None, false);
+        let path = "/logs/events";
+        let mut a = OperationContext::new("user", "root", true, Some("a"), true);
+        let b = OperationContext::new("user", "root", true, Some("b"), true);
+        kernel
+            .sys_setattr(
+                path,
+                &a,
+                kernel::meta_store::DT_STREAM as i32,
+                "",
+                None,
+                None,
+                None,
+                "wal",
+                "root",
+                false,
+                65_536,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let once = WriteMode::StreamOnce(b"same-request");
+        let append = |ctx: &OperationContext, data: &[u8]| {
+            kernel.write(path, ctx, data, once).map(|w| w.size)
+        };
+        // A default store must refuse before any frame is published. Only
+        // the isolated test store is explicitly admitted below.
+        assert!(
+            matches!(append(&a, b"one"), Err(kernel::kernel::KernelError::NotCommitted(reason))
+            if reason.contains("storage upgrade not allowed"))
+        );
+        assert_eq!(kernel.stream_tail(path).unwrap(), 0);
+        manager.allow_storage_upgrade();
+        assert_eq!(append(&a, b"one").unwrap(), 0);
+        assert_eq!(append(&b, b"two").unwrap(), 1);
+        a.request_id = "unrelated audit id".into();
+        assert_eq!(append(&a, b"one").unwrap(), 0);
+        assert!(matches!(
+            append(&a, b"other"),
+            Err(kernel::kernel::KernelError::NotCommitted(_))
+        ));
+        assert_eq!(append(&b, b"two").unwrap(), 1);
+        assert_eq!(kernel.stream_tail(path).unwrap(), 2);
+        assert_eq!(kernel.stream_read_at(path, 0).unwrap().unwrap().0, b"one");
+        assert_eq!(kernel.stream_read_at(path, 1).unwrap().unwrap().0, b"two");
+        assert!(kernel.stream_read_at(path, 2).unwrap().is_none());
+        // A retry can overlap the original proposal after a transport timeout.
+        let ready = std::sync::Barrier::new(2);
+        let submit = || {
+            ready.wait();
+            kernel
+                .write(path, &a, b"race", WriteMode::StreamOnce(b"overlap"))
+                .unwrap()
+                .size
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(submit);
+            let second = scope.spawn(submit);
+            assert_eq!(first.join().unwrap(), 2);
+            assert_eq!(second.join().unwrap(), 2);
+        });
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
+        assert_eq!(kernel.stream_read_at(path, 2).unwrap().unwrap().0, b"race");
+        assert!(kernel.stream_read_at(path, 3).unwrap().is_none());
+        // Two identities consume independently. The first lease is held
+        // across all its streams, not one acquisition per frame.
+        let resource = "/logs/consumer-a";
+        let lease = kernel
+            .claim_stream_consumer(resource, &a, 300)
+            .unwrap()
+            .unwrap();
+        assert!(kernel
+            .claim_stream_consumer(resource, &a, 300)
+            .unwrap()
+            .is_none());
+        assert!(kernel.read_next(path, &b, &lease, 0).is_err());
+        let other = kernel
+            .claim_stream_consumer("/logs/consumer-b", &b, 300)
+            .unwrap()
+            .unwrap();
+        let first = kernel.read_next(path, &a, &lease, 0).unwrap().unwrap();
+        assert_eq!((first.offset(), first.data()), (0, b"one".as_slice()));
+        let second = kernel.read_next(path, &b, &other, 0).unwrap().unwrap();
+        assert_eq!(second.offset(), 0);
+        second.commit().unwrap();
+        assert_eq!(kernel.write(path, &b, b"later", 0).unwrap().size, 3);
+        first.commit().unwrap();
+        first.commit().unwrap();
+        let stale = kernel.read_next(path, &a, &lease, 0).unwrap().unwrap();
+        assert_eq!((stale.offset(), stale.data()), (1, b"two".as_slice()));
+        assert!(kernel.sys_unlock(resource, "", true).unwrap());
+        let replacement = kernel
+            .claim_stream_consumer(resource, &a, 300)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stale.commit(),
+            Err(kernel::kernel::KernelError::NotCommitted(_))
+        ));
+        assert!(kernel.read_next(path, &a, &lease, 0).is_err());
+        assert!(!lease.renew(&kernel, &a, 300).unwrap());
+        let retry = kernel
+            .read_next(path, &a, &replacement, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.offset(), 1);
+        retry.commit().unwrap();
+        let b_again = kernel.read_next(path, &b, &other, 0).unwrap().unwrap();
+        assert_eq!(b_again.offset(), 1);
+        assert_eq!(
+            kernel
+                .read_next(path, &a, &replacement, 0)
+                .unwrap()
+                .unwrap()
+                .offset(),
+            2
+        );
+        // Revoking just the authority resource must fence both a pending
+        // receipt and a heartbeat. The transcript stays readable throughout.
+        struct DenySeat;
+        impl kernel::PermissionProvider for DenySeat {
+            fn check(
+                &self,
+                name: &str,
+                _: Option<&kernel::vfs_router::RouteResult>,
+                _: kernel::Permission,
+                _: &OperationContext,
+            ) -> Result<(), kernel::kernel::KernelError> {
+                if name == "/logs/consumer-a" {
+                    return Err(kernel::kernel::KernelError::PermissionDenied(
+                        "seat revoked".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+        let ordinary = OperationContext::new("user", "root", false, Some("a"), false);
+        assert!(replacement.renew(&kernel, &ordinary, 300).unwrap());
+        let pending = kernel
+            .read_next(path, &ordinary, &replacement, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.offset(), 2);
+        kernel.set_permission_provider(Arc::new(Box::new(DenySeat)));
+        assert!(matches!(
+            kernel.claim_stream_consumer("/logs//consumer-a/", &ordinary, 300),
+            Err(kernel::kernel::KernelError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            replacement.renew(&kernel, &ordinary, 300),
+            Err(kernel::kernel::KernelError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            kernel.read_next(path, &ordinary, &replacement, 0),
+            Err(kernel::kernel::KernelError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            pending.commit(),
+            Err(kernel::kernel::KernelError::PermissionDenied(_))
+        ));
+        // The privileged context can still reconcile the untouched position.
+        assert_eq!(
+            kernel
+                .stream_consumer_position(path, &a, &replacement)
+                .unwrap(),
+            2
+        );
+        assert!(other.renew(&kernel, &b, 300).unwrap());
+        assert!(other.release().unwrap());
+        assert!(replacement.release().unwrap());
+        assert!(network.calls.lock().is_empty());
     }
 
     /// Read op via the helper.  Threads the closure shape every

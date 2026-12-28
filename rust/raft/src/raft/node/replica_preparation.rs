@@ -292,10 +292,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             if !self.storage_upgradable() {
                 return Err(RaftError::StorageUpgradeNotAllowed.into());
             }
-            if let (Some(context), true) = (
-                &self.forward_ctx,
-                reader != crate::raft::MemberReader::MetadataPresence,
-            ) {
+            if let (Some(context), true) = (&self.forward_ctx, !reader.is_log_codec()) {
                 for address in &remote {
                     // A member that may not leave the released format offers
                     // no newer codec at all.

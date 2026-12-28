@@ -177,6 +177,197 @@ impl CountingKernel {
 }
 
 #[test]
+fn first_send_and_index_wake_use_the_callers_namespace() {
+    use kernel::kernel::convenience::KernelConvenience;
+    use kernel::meta_store::LocalMetaStore;
+    use kernel::vfs_router::canonicalize_mount_path;
+
+    // Same two agents, same visible paths, different mounted stores. The root
+    // transcript must not suppress provisioning or absorb either lab index.
+    let k = Kernel::new();
+    let router = k.vfs_router_arc();
+    let root = provisioning_ctx();
+    let lab = OperationContext::new("test-owner", "lab", false, None, true);
+    for ctx in [&root, &lab] {
+        router.add_mount("/", &ctx.zone_id, None, false);
+        router.install_metastore(
+            &canonicalize_mount_path("/", &ctx.zone_id),
+            Arc::new(LocalMetaStore::in_memory().unwrap()),
+        );
+    }
+    let cid = conversation_id("win-ai", "mac-ai");
+    let path = conversation_transcript_path(&cid);
+    let directory = "/agents/win-ai/conversations";
+    ensure_conversation(&k, &root, "win-ai", "mac-ai").unwrap();
+    assert!(k.try_stat(&path, &lab.zone_id).unwrap().is_none());
+    let root_wake = k
+        .watch_directory_with_recheck(directory, &root, 0, || {
+            let lab_wake = k
+                .watch_directory_with_recheck(directory, &lab, 0, || {
+                    ensure_conversation(&k, &lab, "mac-ai", "win-ai").unwrap();
+                    None::<()>
+                })
+                .unwrap();
+            assert_eq!(lab_wake.continue_value(), Some(true));
+            None::<()>
+        })
+        .unwrap();
+    assert_eq!(root_wake.continue_value(), Some(false));
+
+    let target = format!("{CONVERSATIONS_BASE}/{cid}");
+    for ctx in [&root, &lab] {
+        let lookup = |name: &str| k.try_stat(name, &ctx.zone_id).unwrap().unwrap();
+        assert_eq!(lookup(&path).entry_type, DT_STREAM);
+        assert_eq!(lookup(directory).entry_type, DT_DIR);
+        for (actor, peer) in [("win-ai", "mac-ai"), ("mac-ai", "win-ai")] {
+            let index = lookup(&agent_conversation_link_path(actor, peer));
+            assert_eq!(index.entry_type, DT_LINK);
+            assert_eq!(index.link_target.as_deref(), Some(target.as_str()));
+        }
+        assert!(
+            KernelConvenience::write(&k, &path, ctx, ctx.zone_id.as_bytes(), 0)
+                .unwrap()
+                .hit
+        );
+    }
+    for ctx in [&lab, &root] {
+        let frame = KernelConvenience::read(&k, &path, ctx, 0, 0).unwrap();
+        assert_eq!(frame.data.as_deref(), Some(ctx.zone_id.as_bytes()));
+    }
+}
+
+fn plant_inode(
+    k: &Kernel,
+    ctx: &OperationContext,
+    path: &str,
+    kind: u8,
+    target: Option<&str>,
+) -> Result<SysSetAttrResult, KernelError> {
+    k.sys_setattr(
+        path,
+        ctx,
+        i32::from(kind),
+        "",
+        None,
+        None,
+        None,
+        "",
+        &ctx.zone_id,
+        false,
+        if kind == DT_STREAM {
+            a2a::MAILBOX_STREAM_CAPACITY
+        } else {
+            0
+        },
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        target,
+        None,
+        None,
+    )
+}
+
+#[test]
+fn metadata_creation_keeps_the_authorized_store_across_a_remount() {
+    use kernel::meta_store::{LocalMetaStore, MetaStore};
+    use kernel::vfs_router::{canonicalize_mount_path, RouteResult, VFSRouter};
+    use kernel::{Permission, PermissionProvider};
+
+    // The permission callback is the boundary between routing and mutation.
+    // Replace the mount there so the test needs neither timing nor sleeps.
+    struct Remount {
+        router: Arc<VFSRouter>,
+        original: Arc<dyn MetaStore>,
+        replacement: Arc<dyn MetaStore>,
+    }
+
+    impl PermissionProvider for Remount {
+        fn check(
+            &self,
+            _path: &str,
+            route: Option<&RouteResult>,
+            permission: Permission,
+            ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            assert!(matches!(permission, Permission::Write));
+            let selected = route.unwrap().metastore.as_ref().unwrap();
+            assert!(Arc::ptr_eq(selected, &self.original));
+            self.router.install_metastore(
+                &canonicalize_mount_path("/", &ctx.zone_id),
+                self.replacement.clone(),
+            );
+            Ok(())
+        }
+    }
+
+    let ctx = OperationContext::new("owner", "lab", false, Some("win-ai"), false);
+    for (kind, target) in [(DT_DIR, None), (DT_LINK, Some("/other")), (DT_STREAM, None)] {
+        let k = Kernel::new();
+        let router = k.vfs_router_arc();
+        let original: Arc<dyn MetaStore> = Arc::new(LocalMetaStore::in_memory().unwrap());
+        let replacement: Arc<dyn MetaStore> = Arc::new(LocalMetaStore::in_memory().unwrap());
+        router.add_mount("/", &ctx.zone_id, None, false);
+        let key = canonicalize_mount_path("/", &ctx.zone_id);
+        router.install_metastore(&key, original.clone());
+        k.set_permission_provider(Arc::new(Box::new(Remount {
+            router: router.clone(),
+            original: original.clone(),
+            replacement: replacement.clone(),
+        })));
+        let path = "/entry";
+        assert!(plant_inode(&k, &ctx, path, kind, target).unwrap().created);
+        let current = router.try_route(path, &ctx.zone_id).unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            current.metastore.as_ref().unwrap(),
+            &replacement
+        ));
+        assert_eq!(original.get(path).unwrap().unwrap().entry_type, kind);
+        assert!(replacement.get(path).unwrap().is_none());
+    }
+}
+
+#[test]
+fn malformed_participants_and_non_stream_sentinels_do_not_provision() {
+    let k = CountingKernel::new();
+    let ctx = provisioning_ctx();
+    for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+        assert!(ensure_conversation(&k, &ctx, "win-ai", bad).is_err());
+        assert!(ensure_conversation(&k, &ctx, bad, "mac-ai").is_err());
+    }
+    let path = conversation_transcript_path(&conversation_id("win-ai", "mac-ai"));
+    plant_inode(&k.inner, &ctx, &path, DT_REG, None).unwrap();
+    assert!(ensure_conversation(&k, &ctx, "win-ai", "mac-ai").is_err());
+    assert_eq!(k.setattrs(), 0);
+    assert_eq!(stat(&k.inner, &path).entry_type, DT_REG);
+    assert!(plant_inode(&k.inner, &ctx, &path, DT_LINK, Some("/another")).is_err());
+    assert_eq!(stat(&k.inner, &path).entry_type, DT_REG);
+}
+
+#[test]
+fn wrong_index_cannot_publish_a_completion_sentinel() {
+    let alias = agent_conversation_link_path("win-ai", "mac-ai");
+    let path = conversation_transcript_path(&conversation_id("win-ai", "mac-ai"));
+    for (kind, target) in [(DT_LINK, Some("/another")), (DT_DIR, None)] {
+        let k = Kernel::new();
+        plant_inode(&k, &provisioning_ctx(), &alias, kind, target).unwrap();
+        assert!(ensure_conversation(&k, &provisioning_ctx(), "win-ai", "mac-ai").is_err());
+        assert!(k
+            .try_stat(&path, contracts::ROOT_ZONE_ID)
+            .unwrap()
+            .is_none());
+        let original = stat(&k, &alias);
+        assert_eq!(original.entry_type, kind);
+        assert_eq!(original.link_target.as_deref(), target);
+    }
+}
+
+#[test]
 fn unavailable_transcript_observation_precedes_any_provisioning() {
     let kernel = CountingKernel {
         stat_unavailable: true,
@@ -188,11 +379,11 @@ fn unavailable_transcript_observation_precedes_any_provisioning() {
 
 #[allow(clippy::too_many_arguments)]
 impl KernelSyscall for CountingKernel {
-    fn sys_setattr(
+    fn sys_setattr<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: i32,
+        entry_type: impl Into<kernel::kernel::syscall::AttributeChange<'a>>,
         backend_name: &str,
         backend: Option<Arc<dyn kernel::abc::object_store::ObjectStore>>,
         metastore: Option<Arc<dyn kernel::meta_store::MetaStore>>,
@@ -258,14 +449,14 @@ impl KernelSyscall for CountingKernel {
         result.stream_next_offset = result.stream_next_offset.map(|next| next + floor);
         Ok(result)
     }
-    fn sys_write(
+    fn sys_write<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        offset: u64,
+        mode: impl Into<kernel::kernel::syscall::WriteMode<'a>>,
     ) -> Result<SysWriteResult, KernelError> {
-        KernelSyscall::sys_write(&self.inner, path, ctx, content, offset)
+        KernelSyscall::sys_write(&self.inner, path, ctx, content, mode)
     }
     fn sys_unlink(
         &self,
@@ -334,18 +525,211 @@ impl KernelSyscall for CountingKernel {
     }
 }
 
-/// The chat-list entry must be a PLAIN entry naming the shared conversation.
-///
-/// Plain, not a link. A link is what this is, and what it used to be — but
-/// only the in-process caller can create one: the gRPC `Setattr` carries no
-/// link target, so a standalone agent provisioning over that transport
-/// produced no entry at all and its recipient never learned the conversation
-/// existed. An entry type is immutable, so two provisioners disagreeing about
-/// it is permanent: whichever ran second would fail forever.
-///
-/// Asserting the TYPE and not just the path is what caught `DT_LINK = 3`
-/// (DT_PIPE's discriminant) — a wrong type still satisfies "the path exists"
-/// and every path-composition test.
+fn receiver_ctx(name: Option<&str>) -> OperationContext {
+    let mut ctx = OperationContext::new("owner", "root", false, name, false);
+    ctx.subject_type = "agent".into();
+    ctx.subject_id = ctx.agent_id.clone();
+    ctx
+}
+
+#[test]
+fn receiver_reconciles_contacts_before_sleep_and_after_timeout() {
+    let kernel = Kernel::new();
+    kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    let ctx = receiver_ctx(Some("a"));
+    let receiver = a2a::Receiver::claim(&kernel, &ctx, 60).unwrap().unwrap();
+    assert!(receiver.peers(&[], 0).unwrap().is_empty());
+    ensure_conversation(&kernel, &provisioning_ctx(), "b", "c").unwrap();
+    assert!(receiver.peers(&[], 0).unwrap().is_empty());
+    ensure_conversation(&kernel, &provisioning_ctx(), "b", "a").unwrap();
+    let first = receiver.peers(&[], 1).unwrap();
+    assert_eq!(first, ["b"]);
+    assert_eq!(receiver.peers(&first, 1).unwrap(), first);
+    ensure_conversation(&kernel, &provisioning_ctx(), "a", "c").unwrap();
+    assert_eq!(receiver.peers(&first, 1).unwrap(), ["b", "c"]);
+    assert!(receiver.release().unwrap());
+}
+
+#[test]
+fn one_actor_seat_spans_all_contacts_and_excludes_legacy_receivers() {
+    let kernel = Kernel::new();
+    kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    let a = receiver_ctx(Some("a"));
+    let b = receiver_ctx(Some("b"));
+    let legacy = "/agents/a/receiver.lock";
+    let claim = |ctx| a2a::Receiver::claim(&kernel, ctx, 60).unwrap();
+    for name in [
+        None,
+        Some(""),
+        Some(".."),
+        Some("a/b"),
+        Some("b\\a"),
+        Some("b\0x"),
+    ] {
+        assert!(a2a::Receiver::claim(&kernel, &receiver_ctx(name), 60).is_err());
+    }
+    let old = kernel.sys_lock(legacy, "", 1, 60, "v1").unwrap().unwrap();
+    assert!(claim(&a).is_none());
+    assert!(kernel.sys_unlock(legacy, &old, false).unwrap());
+    let workspace = "/agents/a/workspace/build";
+    let unrelated = kernel
+        .sys_lock(workspace, "", 1, 60, "build")
+        .unwrap()
+        .unwrap();
+    // Using the whole actor directory would conflict with this unrelated
+    // holder. Keep the common advisory seat usable in both directions.
+    assert!(kernel
+        .sys_lock("/agents/a", "", 1, 60, "parent")
+        .unwrap()
+        .is_none());
+    let receiver = claim(&a).unwrap();
+    assert!(kernel.sys_unlock(workspace, &unrelated, false).unwrap());
+    let concurrent = kernel
+        .sys_lock(workspace, "", 1, 60, "build")
+        .unwrap()
+        .unwrap();
+    assert!(kernel.sys_unlock(workspace, &concurrent, false).unwrap());
+    assert!(receiver.renew(60).unwrap());
+    assert!(claim(&a).is_none());
+    assert!(kernel.sys_lock(legacy, "", 1, 60, "v1").unwrap().is_none());
+    let other = claim(&b).unwrap();
+    for peer in ["b", "c"] {
+        ensure_conversation(&kernel, &provisioning_ctx(), "a", peer).unwrap();
+        assert_eq!(
+            stat(&kernel, &agent_conversation_link_path("a", peer)).entry_type,
+            DT_LINK
+        );
+    }
+    assert!(kernel.try_stat(legacy, "root").unwrap().is_none());
+    assert!(receiver.next("../b", 0).is_err());
+    assert!(receiver.next("a", 0).is_err());
+    assert!(receiver.release().unwrap());
+    assert!(claim(&a).unwrap().release().unwrap());
+    assert!(other.release().unwrap());
+}
+
+/// Each direction has a distinct lock name even though both indexes name
+/// the same conversation root.
+#[test]
+fn receiver_lock_keys_do_not_follow_index_links() {
+    let k = Kernel::new();
+    ensure_conversation(&k, &provisioning_ctx(), "win-ai", "mac-ai").unwrap();
+    let a = agent_conversation_link_path("win-ai", "mac-ai");
+    let b = agent_conversation_link_path("mac-ai", "win-ai");
+    let root = stat(&k, &a).link_target.unwrap();
+    assert_eq!(stat(&k, &b).link_target.as_ref(), Some(&root));
+    let acquire = |path| k.sys_lock(path, "", 1, 60, "receiver").unwrap();
+    let first = acquire(&a).unwrap();
+    assert!(acquire(&a).is_none());
+    let reverse = acquire(&b).unwrap();
+    let shared = acquire(&root).unwrap();
+    for (path, token) in [(&a, first), (&b, reverse), (&root, shared)] {
+        assert!(k.sys_unlock(path, &token, false).unwrap());
+    }
+}
+
+/// A rolling rename of the receiver lease would permit two owners. A directory
+/// lease also excludes child leases held by unrelated users of the index.
+#[test]
+fn directory_lease_contends_with_children_but_not_the_legacy_receiver_key() {
+    let k = Kernel::new();
+    let dir = "/agents/win-ai/conversations";
+    let legacy = "/agents/win-ai/receiver.lock";
+    let a = agent_conversation_link_path("win-ai", "mac-ai");
+    let b = agent_conversation_link_path("mac-ai", "win-ai");
+    let lock = |path, owner| k.sys_lock(path, "", 1, 60, owner).unwrap();
+    let old = lock(legacy, "old").unwrap();
+    let new = lock(dir, "new").unwrap();
+    assert!(lock(dir, "second").is_none());
+    assert!(lock(&a, "child").is_none());
+    let reverse = lock(&b, "peer").unwrap();
+    ensure_conversation(&k, &provisioning_ctx(), "win-ai", "mac-ai").unwrap();
+    assert_eq!(stat(&k, &a).entry_type, DT_LINK);
+    assert!(k.sys_unlock(dir, &new, false).unwrap());
+    let child = lock(&a, "child").unwrap();
+    assert!(lock(dir, "new").is_none());
+    assert!(k.sys_unlock(&a, &child, false).unwrap());
+    assert!(k.sys_unlock(&b, &reverse, false).unwrap());
+    assert!(k.sys_unlock(legacy, &old, false).unwrap());
+}
+
+#[test]
+fn discover_the_index_then_watch_the_canonical_transcript() {
+    use kernel::kernel::convenience::KernelConvenience;
+    use std::ops::ControlFlow;
+
+    let k = Kernel::new();
+    k.vfs_router_arc().add_mount("/", "root", None, false);
+    let ctx = provisioning_ctx();
+    let index = agent_conversation_link_path("win-ai", "mac-ai");
+    let cid = conversation_id("win-ai", "mac-ai");
+    let path = conversation_transcript_path(&cid);
+    let scan = || k.try_stat(&index, "root").unwrap();
+
+    let discovery = k.watch_with_recheck("/agents/win-ai/conversations/*", 0, || {
+        assert!(scan().is_none());
+        ensure_conversation(&k, &ctx, "mac-ai", "win-ai").unwrap();
+        None::<()>
+    });
+    assert!(matches!(discovery, ControlFlow::Continue(Some(event)) if event.path() == index));
+    let root = k
+        .watch_with_recheck("/agents/win-ai/conversations/*", 0, scan)
+        .break_value()
+        .unwrap()
+        .link_target
+        .unwrap();
+    assert_eq!(root, format!("{CONVERSATIONS_BASE}/{cid}"));
+
+    let wake = k.watch_with_recheck(&path, 0, || {
+        KernelConvenience::write(&k, &path, &ctx, b"message", 0).unwrap();
+        None::<()>
+    });
+    assert!(matches!(wake, ControlFlow::Continue(Some(event)) if event.path() == path));
+    let frame = KernelConvenience::read(&k, &path, &ctx, 0, 0).unwrap();
+    assert_eq!(frame.data.unwrap(), b"message");
+}
+
+#[test]
+fn tier_two_write_appends_and_wakes_a_blocking_transcript_read() {
+    use kernel::kernel::convenience::KernelConvenience;
+    use std::time::{Duration, Instant};
+
+    let k = Kernel::new();
+    k.vfs_router_arc().add_mount("/", "root", None, false);
+    let ctx = provisioning_ctx();
+    ensure_conversation(&k, &ctx, "win-ai", "mac-ai").unwrap();
+    let path = conversation_transcript_path(&conversation_id("win-ai", "mac-ai"));
+    assert_eq!(stat(&k, &path).entry_type, DT_STREAM);
+    let first = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| KernelConvenience::read(&k, &path, &ctx, 5000, 0).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while k.stream_parked_readers(&path, "root") == 0 {
+            assert!(Instant::now() < deadline, "reader did not park");
+            std::thread::yield_now();
+        }
+        assert!(
+            KernelConvenience::write(&k, &path, &ctx, b"first", 0)
+                .unwrap()
+                .hit
+        );
+        reader.join().unwrap()
+    });
+    assert_eq!(first.data.unwrap(), b"first");
+    let next = first.stream_next_offset.unwrap();
+    assert!(
+        KernelConvenience::write(&k, &path, &ctx, b"second", 0)
+            .unwrap()
+            .hit
+    );
+    let second = KernelConvenience::read(&k, &path, &ctx, 0, u64::try_from(next).unwrap()).unwrap();
+    assert_eq!(second.data.unwrap(), b"second");
+    assert!(second.stream_next_offset.unwrap() > next);
+    let replay = KernelConvenience::read(&k, &path, &ctx, 0, 0).unwrap();
+    assert_eq!(replay.data.unwrap(), b"first");
+}
+
+/// Each index is a DT_LINK to the same conversation root. Check both the
+/// stored type and the raw target so a non-link at the right name fails.
 #[test]
 fn chat_list_entry_names_the_shared_conversation() {
     let kernel = Kernel::new();

@@ -46,6 +46,7 @@ use kernel::kernel::vfs_proto::{
     StreamReadAtRequest, StreamReadAtResponse, StreamWriteRequest, StreamWriteResponse,
     UnlockRequest, UnlockResponse, WatchRequest, WatchResponse, WriteGuardedRequest,
     WriteIfVersionRequest, WriteIfVersionResponse, WriteRequest, WriteResponse,
+    WriteStreamOnceRequest, WriteStreamOnceResponse,
 };
 use kernel::kernel::vfs_proto::{
     MountedFileOwner, MountedFileReadRequest, MountedFileReadResponse, MountedPathRequest,
@@ -272,6 +273,7 @@ impl_authed_request!(
     UnlockRequest,
     WatchRequest,
     WriteRequest,
+    WriteStreamOnceRequest,
     WriteGuardedRequest,
     WriteIfVersionRequest,
 );
@@ -742,6 +744,13 @@ where
 
 #[tonic::async_trait]
 impl NexusVfsService for VfsServiceImpl {
+    async fn write_stream_once(
+        &self,
+        req: Request<WriteStreamOnceRequest>,
+    ) -> Result<Response<WriteStreamOnceResponse>, Status> {
+        self.append_stream_once(req).await
+    }
+
     async fn read_guarded(
         &self,
         req: Request<ReadGuardedRequest>,
@@ -2546,6 +2555,12 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl NexusVfsService for HubStub {
+        async fn write_stream_once(
+            &self,
+            _: Request<WriteStreamOnceRequest>,
+        ) -> Result<Response<WriteStreamOnceResponse>, Status> {
+            Err(Status::unimplemented("legacy server"))
+        }
         async fn read_native_file(
             &self,
             _: Request<NativeFileReadRequest>,
@@ -2722,7 +2737,11 @@ pub(crate) mod tests {
         }
 
         // RemoteBackend never invokes these against the hub; stub them out.
-        async fn write(&self, _: Request<WriteRequest>) -> Result<Response<WriteResponse>, Status> {
+        async fn write(
+            &self,
+            request: Request<WriteRequest>,
+        ) -> Result<Response<WriteResponse>, Status> {
+            self.writes.lock().unwrap().push(request.into_inner().path);
             Err(Status::unimplemented("hub stub"))
         }
         async fn read_from_device(
@@ -2854,6 +2873,490 @@ pub(crate) mod tests {
         ) -> Result<Response<StreamCollectAllResponse>, Status> {
             Err(Status::unimplemented("hub stub"))
         }
+    }
+
+    fn stream_client_factory(
+        service: impl NexusVfsService,
+    ) -> impl Fn(&str) -> kernel::rpc_transport::RpcTransport {
+        use kernel::rpc_transport::RpcTransport;
+        use std::time::Duration;
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let listener =
+            rt.block_on(async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let address = listener.local_addr().unwrap().to_string();
+        rt.spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(NexusVfsServiceServer::new(service))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        move |token| {
+            RpcTransport::new(rt.clone(), &address, token, None, Duration::from_secs(10)).unwrap()
+        }
+    }
+
+    #[test]
+    fn receiver_service_over_rpc_fences_replaced_proofs_and_redelivers_uncommitted_input() {
+        use a2a::{ReceiveError, RemoteReceiver};
+        use kernel::kernel::OperationContext;
+        use std::time::Duration;
+
+        struct TestAuth;
+        impl AuthProvider for TestAuth {
+            fn resolve(&self, creds: &AuthCredentials<'_>) -> Result<OperationContext, Status> {
+                let actor = match creds.token {
+                    "a1" | "a2" => "alice",
+                    "b" => "bob",
+                    "c" => "carol",
+                    "d" => "dave",
+                    _ => return Err(Status::unauthenticated("not a test agent")),
+                };
+                let mut ctx = OperationContext::new("owner", "root", false, Some(actor), false);
+                ctx.subject_type = "agent".into();
+                ctx.subject_id = Some(actor.into());
+                Ok(ctx)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let manager =
+            nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+        let zone = manager.create_zone("root").unwrap();
+        assert!(zone.wait_for_leader(Duration::from_secs(10)));
+        manager.allow_storage_upgrade();
+        let kernel = Arc::new(Kernel::new());
+        let ops = Arc::new(crate::federation::FederationClient::new(
+            kernel.runtime().handle().clone(),
+            None,
+        ));
+        Arc::new(nexus_raft::distributed_coordinator::RaftDistributedCoordinator::new())
+            .install_with_kernel(
+                manager.clone(),
+                manager.runtime_handle(),
+                "127.0.0.1:0",
+                &kernel,
+                ops,
+            );
+        kernel.vfs_router_arc().add_mount("/", "root", None, false);
+        kernel
+            .bring_up_services(vec![a2a::service_decl(true)])
+            .unwrap();
+        let ctx = OperationContext::new("owner", "root", true, None, true);
+        a2a::ensure_conversation(kernel.as_ref(), &ctx, "alice", "bob").unwrap();
+        let path = a2a::conversation_transcript_path(&a2a::conversation_id("alice", "bob"));
+        let mut svc = VfsServiceImpl::for_test(kernel.clone());
+        svc.auth = Arc::new(TestAuth);
+        let connect = stream_client_factory(svc);
+        let a1 = connect("a1");
+        let a2 = connect("a2");
+        let b = connect("b");
+        assert!(RemoteReceiver::claim(&connect("missing")).is_err());
+        let mut seat = RemoteReceiver::claim(&a1).unwrap();
+        assert!(matches!(
+            RemoteReceiver::claim(&a2),
+            Err(ReceiveError::Busy)
+        ));
+        assert_eq!(seat.peers(&[], 0).unwrap(), vec!["bob"]);
+        assert!(seat.next("bob", 0).unwrap().is_none());
+        assert!(seat.next("bob", 5).unwrap().is_none());
+        assert!(matches!(seat.next("alice", 0), Err(ReceiveError::Refused)));
+        assert!(matches!(seat.next("../bob", 0), Err(ReceiveError::Refused)));
+        assert!(matches!(
+            seat.next("bob", u64::MAX),
+            Err(ReceiveError::Refused)
+        ));
+        let first = br#"{"from":"wrong","to":"alice","body":"one"}"#;
+        let second = br#"{"from":"wrong","to":"alice","body":"two"}"#;
+        let replaced = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| seat.next("bob", 5000).unwrap().unwrap());
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while kernel.stream_parked_readers(&path, "root") == 0 {
+                assert!(std::time::Instant::now() < deadline, "reader did not park");
+                std::thread::yield_now();
+            }
+            assert_eq!(b.write_stream_once(&path, first, b"first").unwrap(), 0);
+            waiting.join().unwrap()
+        });
+        let frame = seat.next("bob", 0).unwrap().unwrap();
+        assert_eq!(frame.data(), replaced.data());
+        assert_eq!(frame.offset(), 0);
+        let envelope: serde_json::Value = serde_json::from_slice(frame.data()).unwrap();
+        assert_eq!(envelope["from"], "bob");
+        assert_eq!(envelope["body"], "one");
+        assert_eq!(replaced.commit(), Err(ReceiveError::Lost));
+        assert_eq!(b.write_stream_once(&path, second, b"second").unwrap(), 1);
+        seat.renew().unwrap();
+        frame.commit().unwrap();
+        // Treat the first success response as lost. Even a retry after
+        // reading the next record must not commit it by accident.
+        let next = seat.next("bob", 0).unwrap().unwrap();
+        assert_eq!(next.offset(), 1);
+        frame.commit().unwrap();
+        let expected = next.data().to_vec();
+        seat.release().unwrap();
+        let recovered = RemoteReceiver::claim(&a2).unwrap();
+        let replay = recovered.next("bob", 0).unwrap().unwrap();
+        assert_eq!(replay.offset(), 1);
+        assert_eq!(replay.data(), expected);
+        replay.commit().unwrap();
+        assert!(recovered.next("bob", 0).unwrap().is_none());
+        let independent = RemoteReceiver::claim(&b).unwrap();
+        assert_eq!(independent.next("alice", 0).unwrap().unwrap().offset(), 0);
+        independent.release().unwrap();
+        recovered.release().unwrap();
+
+        // Use a host's existing authenticated Call, and lose a successful
+        // commit reply. Only the host can choose to retry that exact proof.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let host = RemoteReceiver::claim_with(|method, payload| -> std::io::Result<Vec<u8>> {
+            assert_eq!(method, "a2a.receive_v1");
+            let ordinal = calls.fetch_add(1, Ordering::SeqCst);
+            let (data, failed) = b
+                .call_once(method, payload)
+                .map_err(std::io::Error::other)?;
+            assert!(!failed);
+            if ordinal == 2 {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(data)
+        })
+        .unwrap();
+        assert!(matches!(RemoteReceiver::claim(&b), Err(ReceiveError::Busy)));
+        let original = host.next("alice", 0).unwrap().unwrap();
+        assert_eq!(original.offset(), 0);
+        assert_eq!(original.commit(), Err(ReceiveError::Unknown));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        original.commit().unwrap();
+        assert_eq!(host.next("alice", 0).unwrap().unwrap().offset(), 1);
+        host.release().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(kernel.stream_tail(&path).unwrap(), 2);
+        // A host can retain evidence beyond the seat, but cannot submit it.
+        assert_eq!(original.commit(), Err(ReceiveError::Lost));
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        a2a::ensure_conversation(kernel.as_ref(), &ctx, "bob", "carol").unwrap();
+        let other_path = a2a::conversation_transcript_path(&a2a::conversation_id("bob", "carol"));
+        let c = connect("c");
+        assert_eq!(
+            c.write_stream_once(&other_path, br#"{"to":"bob","body":"three"}"#, b"third")
+                .unwrap(),
+            0
+        );
+        // Lose Alice's first commit response, commit Carol, then reconcile
+        // with Alice's exact proof. Both durable positions must advance once.
+        let attempts = AtomicUsize::new(0);
+        let inbox = RemoteReceiver::claim_with(|method, payload| -> std::io::Result<Vec<u8>> {
+            let (reply, failed) = b
+                .call_once(method, payload)
+                .map_err(std::io::Error::other)?;
+            assert!(!failed);
+            let request: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            if request.pointer("/use/action/commit").is_some()
+                && attempts.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(reply)
+        })
+        .unwrap();
+        assert_eq!(inbox.actor(), "bob");
+        let alice = inbox.next("alice", 0).unwrap().unwrap();
+        let carol = inbox.next("carol", 0).unwrap().unwrap();
+        assert_eq!((alice.offset(), carol.offset()), (1, 0));
+        assert_eq!(alice.commit(), Err(ReceiveError::Unknown));
+        carol.commit().unwrap();
+        alice.commit().unwrap();
+        carol.commit().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert!(inbox.next("alice", 0).unwrap().is_none());
+        assert!(inbox.next("carol", 0).unwrap().is_none());
+        let (position, empty) = inbox.next_with_position("alice", 0).unwrap();
+        assert!(empty.is_none());
+        assert_eq!(position, 2);
+        let (position, empty) = inbox.next_with_position("carol", 5).unwrap();
+        assert!(empty.is_none());
+        assert_eq!(position, 1);
+        inbox.release().unwrap();
+        assert_eq!(carol.commit(), Err(ReceiveError::Lost));
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+        // Hints, windows and the commit pass share one head. A late reply
+        // cannot spend the next proof, even when both messages read alike.
+        let inbound = br#"{"to":"bob","body":"same"}"#;
+        assert_eq!(b.write_stream_once(&path, second, b"echo").unwrap(), 2);
+        assert_eq!(a1.write_stream_once(&path, inbound, b"fourth").unwrap(), 3);
+        assert_eq!(a1.write_stream_once(&path, inbound, b"fifth").unwrap(), 4);
+        assert_eq!(
+            c.write_stream_once(&other_path, inbound, b"sixth").unwrap(),
+            1
+        );
+        let reads = AtomicUsize::new(0);
+        let commits = AtomicUsize::new(0);
+        let mut held = RemoteReceiver::claim_with(|method, payload| -> std::io::Result<Vec<u8>> {
+            let request: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            let (reply, failed) = b
+                .call_once(method, payload)
+                .map_err(std::io::Error::other)?;
+            assert!(!failed);
+            if request.pointer("/use/action/read").is_some() {
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if request.pointer("/use/action/commit").is_some()
+                && commits.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Ok(reply)
+        })
+        .unwrap()
+        .into_inbox();
+        assert!(!held.commit("alice", 2).unwrap());
+        assert_eq!(held.head("alice", 0).unwrap(), (3, None));
+        let body = held.head("alice", 0).unwrap().1.unwrap().to_vec();
+        held.renew().unwrap();
+        assert_eq!(held.head("alice", 0).unwrap(), (3, Some(body.as_slice())));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(!held.commit("alice", 4).unwrap());
+        assert_eq!(held.commit("alice", 3), Err(ReceiveError::Unknown));
+        assert_eq!(held.head("carol", 0).unwrap().0, 1);
+        assert!(held.commit("carol", 1).unwrap());
+        assert_eq!(held.head("alice", 0).unwrap(), (4, Some(body.as_slice())));
+        assert_eq!(commits.load(Ordering::SeqCst), 4);
+        assert!(!held.commit("alice", 3).unwrap());
+        assert_eq!(held.head("alice", 0).unwrap(), (4, Some(body.as_slice())));
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+        held.release().unwrap();
+        let mut replacement = RemoteReceiver::claim(&b).unwrap().into_inbox();
+        assert!(!replacement.commit("alice", 4).unwrap());
+        assert_eq!(
+            replacement.head("alice", 0).unwrap(),
+            (4, Some(body.as_slice()))
+        );
+        assert!(replacement.commit("alice", 4).unwrap());
+        assert_eq!(replacement.head("alice", 0).unwrap(), (5, None));
+
+        // Never present or consume a control record or a wrong destination.
+        assert_eq!(
+            a1.write_stream_once(
+                &path,
+                br#"{"to":"bob","kind":"session","body":"control"}"#,
+                b"control"
+            )
+            .unwrap(),
+            5
+        );
+        assert_eq!(
+            c.write_stream_once(
+                &other_path,
+                br#"{"to":"eve","body":"wrong"}"#,
+                b"misaddressed"
+            )
+            .unwrap(),
+            2
+        );
+        for (sender, position) in [("alice", 5), ("carol", 2)] {
+            assert_eq!(
+                replacement.head(sender, 0),
+                Err(ReceiveError::IncompatibleFrame)
+            );
+            assert!(!replacement.commit(sender, position).unwrap());
+        }
+        // A newly indexed contact and invalid frames in other conversations
+        // do not invalidate the receiver or hold up a valid third peer.
+        assert_eq!(
+            replacement.head("dave", 0),
+            Err(ReceiveError::MissingTranscript)
+        );
+        a2a::ensure_conversation(kernel.as_ref(), &ctx, "bob", "dave").unwrap();
+        let third_path = a2a::conversation_transcript_path(&a2a::conversation_id("bob", "dave"));
+        assert_eq!(
+            connect("d")
+                .write_stream_once(&third_path, inbound, b"seventh")
+                .unwrap(),
+            0
+        );
+        assert!(replacement.head("dave", 0).unwrap().1.is_some());
+        assert!(replacement.commit("dave", 0).unwrap());
+        replacement.release().unwrap();
+
+        let remote = RemoteReceiver::claim(&b).unwrap();
+        for sender in ["alice", "carol"] {
+            assert!(matches!(
+                remote.next(sender, 0),
+                Err(ReceiveError::IncompatibleFrame)
+            ));
+        }
+        remote.release().unwrap();
+        // Check the original positions independently through the embedded
+        // API. No rejected record was retired by either remote reader.
+        let bob = TestAuth.resolve(&AuthCredentials::from_token("b")).unwrap();
+        let raw = a2a::Receiver::claim(&kernel, &bob, 60).unwrap().unwrap();
+        assert_eq!(raw.next("alice", 0).unwrap().unwrap().offset(), 5);
+        assert_eq!(raw.next("carol", 0).unwrap().unwrap().offset(), 2);
+        assert!(raw.next("dave", 0).unwrap().is_none());
+        assert!(raw.release().unwrap());
+
+        // The server did renew, but the host cannot establish that result.
+        // No cached input or subsequent commit may survive this ambiguity.
+        let offered = AtomicUsize::new(0);
+        let claim_without_renewal_reply = || {
+            RemoteReceiver::claim_with(|method, payload| -> std::io::Result<Vec<u8>> {
+                offered.fetch_add(1, Ordering::SeqCst);
+                let request: serde_json::Value = serde_json::from_slice(payload).unwrap();
+                let (reply, failed) = a1
+                    .call_once(method, payload)
+                    .map_err(std::io::Error::other)?;
+                assert!(!failed);
+                if request.pointer("/use/action/renew").is_some() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Ok(reply)
+            })
+            .unwrap()
+        };
+        let mut uncertain = claim_without_renewal_reply().into_inbox();
+        let (before, frame) = uncertain.head("bob", 0).unwrap();
+        assert_eq!(before, 2);
+        assert!(frame.is_some());
+        assert_eq!(uncertain.renew(), Err(ReceiveError::Unknown));
+        assert_eq!(uncertain.head("bob", 0), Err(ReceiveError::Lost));
+        assert_eq!(uncertain.commit("bob", before), Err(ReceiveError::Lost));
+        assert_eq!(offered.load(Ordering::SeqCst), 3);
+        uncertain.release().unwrap();
+        assert_eq!(offered.load(Ordering::SeqCst), 4);
+
+        // Keep the raw proof while the service renews the actual lease.
+        // The lost response must prevent dispatch even though that service
+        // would still accept the proof. Cleanup can release the old handle.
+        let mut uncertain = claim_without_renewal_reply();
+        let original = uncertain.next("bob", 0).unwrap().unwrap();
+        assert_eq!(original.offset(), before);
+        assert_eq!(uncertain.renew(), Err(ReceiveError::Unknown));
+        assert_eq!(original.commit(), Err(ReceiveError::Lost));
+        assert!(matches!(uncertain.next("bob", 0), Err(ReceiveError::Lost)));
+        assert_eq!(uncertain.peers(&[], 0), Err(ReceiveError::Lost));
+        assert_eq!(offered.load(Ordering::SeqCst), 7);
+        uncertain.release().unwrap();
+        assert_eq!(offered.load(Ordering::SeqCst), 8);
+
+        // The successor sees the exact same frame. Giving the seat to
+        // its inbox retires the earlier raw proof before the first rescan.
+        let successor = RemoteReceiver::claim(&a2).unwrap();
+        let raw = successor.next("bob", 0).unwrap().unwrap();
+        assert_eq!(raw.offset(), before);
+        assert_eq!(raw.data(), original.data());
+        let mut retry = successor.into_inbox();
+        assert_eq!(raw.commit(), Err(ReceiveError::Lost));
+        assert!(!retry.commit("bob", before).unwrap());
+        assert_eq!(retry.head("bob", 0).unwrap().0, before);
+        assert_eq!(retry.head("bob", 0).unwrap().1, Some(original.data()));
+        assert!(retry.commit("bob", before).unwrap());
+        retry.release().unwrap();
+        let observer = RemoteReceiver::claim(&a1).unwrap();
+        assert_eq!(observer.next_with_position("bob", 0).unwrap().0, before + 1);
+        observer.release().unwrap();
+    }
+
+    #[test]
+    fn stream_delivery_rpc_replays_zero_and_never_falls_back_to_an_unkeyed_write() {
+        use kernel::kernel::conditional_content::ConditionalContentError;
+        use kernel::rpc_transport::RpcTransport;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        fn connect(service: impl NexusVfsService) -> RpcTransport {
+            stream_client_factory(service)("")
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let manager =
+            nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+        let zone = manager.create_zone("root").unwrap();
+        assert!(zone.wait_for_leader(Duration::from_secs(10)));
+        manager.allow_storage_upgrade();
+        let kernel = Arc::new(Kernel::new());
+        let ops = Arc::new(crate::federation::FederationClient::new(
+            kernel.runtime().handle().clone(),
+            None,
+        ));
+        Arc::new(nexus_raft::distributed_coordinator::RaftDistributedCoordinator::new())
+            .install_with_kernel(
+                manager.clone(),
+                manager.runtime_handle(),
+                "127.0.0.1:0",
+                &kernel,
+                ops,
+            );
+        kernel
+            .vfs_router_arc()
+            .add_mount("/logs", "root", None, false);
+        let path = "/logs/events";
+        let ctx = kernel::kernel::OperationContext::new("owner", "root", true, None, true);
+        kernel
+            .sys_setattr(
+                path,
+                &ctx,
+                kernel::meta_store::DT_STREAM as i32,
+                "",
+                None,
+                None,
+                None,
+                "wal",
+                "root",
+                false,
+                65_536,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let client = connect(VfsServiceImpl::for_test(kernel.clone()));
+        assert!(client.write_stream_once(path, b"frame", b"").is_err());
+        assert!(client
+            .write_stream_once("/logs/missing", b"frame", b"k")
+            .is_err());
+        assert!(kernel.try_stat("/logs/missing", "root").unwrap().is_none());
+        assert_eq!(client.write_stream_once(path, b"frame", b"k").unwrap(), 0);
+        drop(client);
+        let new_client = connect(VfsServiceImpl::for_test(kernel.clone()));
+        assert_eq!(
+            new_client
+                .write_stream_once(path, b"next", b"another")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            new_client.write_stream_once(path, b"frame", b"k").unwrap(),
+            0
+        );
+        assert!(matches!(
+            new_client.write_stream_once(path, b"changed", b"k"),
+            Err(ConditionalContentError::Failed(_))
+        ));
+        assert_eq!(kernel.stream_tail(path).unwrap(), 2);
+        let hub = HubStub::default();
+        let legacy = connect(hub.clone());
+        assert!(matches!(
+            legacy.write_stream_once(path, b"frame", b"k"),
+            Err(ConditionalContentError::Unsupported)
+        ));
+        assert!(hub.write_paths().is_empty());
     }
 
     /// Compare a server-received path ignoring an optional leading slash.

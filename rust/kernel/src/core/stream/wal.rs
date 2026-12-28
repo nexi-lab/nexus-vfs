@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use crate::abc::meta_store::{MetaStore, MetaStoreError, StreamSegment};
+use crate::abc::meta_store::{MetaStore, MetaStoreError, StreamAppend, StreamSegment};
 use crate::extensions::conditional_metadata::ConditionalMetadataError;
 use crate::extensions::guarded_records::RecordIoGuard;
 use crate::stream::{StreamBackend, StreamError};
@@ -374,6 +374,14 @@ impl WalStreamCore {
     /// DT_STREAM exists to REPLICATE, so a write that can't commit fails loud
     /// rather than buffering and dropping.
     pub fn write_sync(&self, data: &[u8]) -> Result<u64, MetaStoreError> {
+        self.append_frame(data, None).map(|r| r.offset)
+    }
+
+    fn append_frame(
+        &self,
+        data: &[u8],
+        request: Option<[u8; 32]>,
+    ) -> Result<StreamAppend, MetaStoreError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(MetaStoreError::IOError(format!(
                 "WAL stream {} is closed",
@@ -382,31 +390,40 @@ impl WalStreamCore {
         }
         let _io = self.record_io().map_err(record_storage_error)?;
         if let Some(owner) = self.record_owner.as_ref() {
+            if request.is_some() {
+                return Err(MetaStoreError::NotCommitted(
+                    "guarded records do not support idempotent appends".into(),
+                ));
+            }
             return self
                 .store
                 .as_guarded_records()
                 .ok_or_else(|| record_storage_error(ConditionalMetadataError::Unsupported))?
                 .append_guarded_record(&owner.path, data, &owner.version)
+                .map(StreamAppend::fresh)
                 .map_err(record_storage_error);
         }
         // Keep the store's error kind: whether the entry may have committed
         // is what the caller acts on.
         let at = |why: String| format!("append_stream_entry({}): {why}", self.prefix);
-        self.store
-            .append_stream_entry(&self.prefix, data)
-            .map_err(|e| match e {
-                MetaStoreError::Visibility(mut error) => {
-                    error.message = at(error.message);
-                    MetaStoreError::Visibility(error)
-                }
-                MetaStoreError::Unavailable(why) => MetaStoreError::Unavailable(at(why)),
-                MetaStoreError::NotCommitted(why) => MetaStoreError::NotCommitted(at(why)),
-                MetaStoreError::OutcomeUnknown(why) => MetaStoreError::OutcomeUnknown(at(why)),
-                MetaStoreError::IOError(why) => MetaStoreError::IOError(at(why)),
-                other @ MetaStoreError::NotFound(_) => {
-                    MetaStoreError::IOError(at(other.to_string()))
-                }
-            })
+        match request {
+            Some(id) => self.store.append_stream_once(&self.prefix, id, data),
+            None => self
+                .store
+                .append_stream_entry(&self.prefix, data)
+                .map(StreamAppend::fresh),
+        }
+        .map_err(|e| match e {
+            MetaStoreError::Visibility(mut error) => {
+                error.message = at(error.message);
+                MetaStoreError::Visibility(error)
+            }
+            MetaStoreError::Unavailable(why) => MetaStoreError::Unavailable(at(why)),
+            MetaStoreError::NotCommitted(why) => MetaStoreError::NotCommitted(at(why)),
+            MetaStoreError::OutcomeUnknown(why) => MetaStoreError::OutcomeUnknown(at(why)),
+            MetaStoreError::IOError(why) => MetaStoreError::IOError(at(why)),
+            other @ MetaStoreError::NotFound(_) => MetaStoreError::IOError(at(other.to_string())),
+        })
     }
 
     /// Read the entry at `seq`.  `Ok(Some(bytes))` if present;
@@ -747,8 +764,41 @@ fn maybe_trim(
 // standard stream syscalls.
 // ---------------------------------------------------------------------------
 
+impl WalStreamCore {
+    fn check_delivery_support(&self) -> Result<(), MetaStoreError> {
+        if self.record_owner.is_some() || self.closed.load(Ordering::Acquire) {
+            return Err(MetaStoreError::NotCommitted(
+                "unavailable or owner-guarded stream".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl StreamBackend for WalStreamCore {
+    fn append_offset(&self, request: [u8; 32]) -> Result<Option<u64>, MetaStoreError> {
+        self.check_delivery_support()?;
+        self.store.stream_append_offset(&self.prefix, request)
+    }
+
+    fn progress(
+        &self,
+        lease: &crate::kernel::stream_delivery::StreamLease,
+        expected: Option<u64>,
+    ) -> Result<u64, MetaStoreError> {
+        self.check_delivery_support()?;
+        self.store.stream_progress(&self.prefix, lease, expected)
+    }
+
     fn push(&self, data: &[u8]) -> Result<usize, StreamError> {
+        self.push_frame(data, None).map(|r| r.offset as usize)
+    }
+
+    fn push_frame(
+        &self,
+        data: &[u8],
+        request: Option<[u8; 32]>,
+    ) -> Result<StreamAppend, StreamError> {
         // Universal empty-push no-op — mirrors the `MemoryStreamBackend` /
         // `SharedMemoryStreamBackend` short-circuit and matches the
         // `StreamBackend::last_append_ms` trait contract (POSIX `st_mtime`:
@@ -761,7 +811,12 @@ impl StreamBackend for WalStreamCore {
             let _io = self.record_io().map_err(|error| {
                 StreamError::NotReplicated(record_storage_error(error).to_string())
             })?;
-            return Ok(self.tail() as usize);
+            if request.is_some() {
+                return Err(StreamError::NotReplicated(
+                    "empty keyed stream frame".into(),
+                ));
+            }
+            return Ok(StreamAppend::fresh(self.tail()));
         }
         // Durable + fail-loud. A wal DT_STREAM exists to REPLICATE, so a push
         // waits for the raft commit and surfaces failure (no reachable leader /
@@ -769,8 +824,10 @@ impl StreamBackend for WalStreamCore {
         // and any "a sibling replica must see this" contract — needs it. The
         // syscall handler already blocks on this same propose for file writes,
         // so it is no new blocking surface.
-        match self.write_sync(data) {
-            Ok(seq) => {
+        match self.append_frame(data, request) {
+            Ok(receipt) if receipt.replayed => Ok(receipt),
+            Ok(receipt) => {
+                let seq = receipt.offset;
                 // The tail is now `seq + 1`. Consider rolling the hot tail into a
                 // cold segment — off the hot path (this returns immediately; the
                 // seal, if any, runs on a background thread).
@@ -786,7 +843,7 @@ impl StreamBackend for WalStreamCore {
                 // between clock-read and stamp can otherwise commit a
                 // stale value.  `fetch_max` closes it.
                 crate::stream::stamp_now_monotonic(&self.last_append_ms);
-                Ok(seq as usize)
+                Ok(receipt)
             }
             Err(e) => {
                 // The error says which: refused (nothing appended), or sent and

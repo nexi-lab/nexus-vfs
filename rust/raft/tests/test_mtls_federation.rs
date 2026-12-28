@@ -88,6 +88,134 @@ fn write_tls_bundle(dir: &Path, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) 
     }
 }
 
+#[path = "common/zone_cluster.rs"]
+mod cluster;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_delivery_forwarded_by_an_authenticated_learner_uses_leader_time() {
+    use cluster::{await_leader, consensus, eventually, stop, Node, ZONE};
+    use nexus_raft::prelude::{Command, CommandResult};
+    let founder = Node::new();
+    let member = Node::new();
+    let (ca, signing_key) = generate_zone_ca(ZONE).unwrap();
+    let start = |node: &Node, seeds| {
+        let (cert, key) = generate_node_cert(node.id, ZONE, &ca, &signing_key, &[], None).unwrap();
+        let tls = write_tls_bundle(node.dir.path(), &ca, &cert, &key);
+        let manager = ZoneManager::with_node_id_opts(
+            "stream-test",
+            node.id,
+            node.dir.path().to_str().unwrap(),
+            seeds,
+            &node.bind,
+            Some(tls),
+            Some(format!("https://{}", node.bind)),
+            None,
+            nexus_raft::ZoneLoadPolicy::OnDemand,
+            true,
+        )
+        .unwrap();
+        (
+            manager,
+            TlsConfig {
+                ca_pem: ca.clone(),
+                cert_pem: cert,
+                key_pem: key,
+            },
+        )
+    };
+    let (leader, _) = start(&founder, vec![]);
+    leader.found_federation_zone(ZONE).unwrap();
+    await_leader(&leader, founder.id).await;
+    let endpoint = format!("https://{}", founder.bind);
+    let (peer, tls) = start(&member, vec![format!("{}@{}", founder.id, founder.bind)]);
+    peer.join_zone(ZONE, true).unwrap();
+    let joined = call_join_zone_rpc(
+        &endpoint,
+        ZONE,
+        member.id,
+        &format!("https://{}", member.bind),
+        true,
+        Some(tls),
+        30,
+    )
+    .await
+    .unwrap();
+    assert!(joined.success, "{:?}", joined.error);
+    eventually("mTLS learner to see its leader", || async {
+        consensus(&peer).leader_id() == Some(founder.id)
+    })
+    .await;
+    let prefix = kernel::core::stream::wal::wal_stream_prefix("/log");
+    let append = Command::AppendStreamOnce {
+        stream_prefix: prefix.clone(),
+        request: [1; 32],
+        data: b"data".to_vec(),
+    };
+    let via_peer = consensus(&peer);
+    assert!(
+        matches!(via_peer.propose(append.clone()).await.unwrap(), CommandResult::Value(offset) if offset == 0u64.to_be_bytes())
+    );
+    assert!(matches!(
+        via_peer.propose(append).await.unwrap(),
+        CommandResult::StreamReplay(0)
+    ));
+    let consumer = [7; 32];
+    let resource = "/resource";
+    let lease = Command::AcquireExclusiveLease {
+        path: resource.into(),
+        lock_id: "holder".into(),
+        ttl_secs: 300,
+        holder_info: kernel::kernel::stream_delivery::StreamLease::tag(&consumer),
+        now_secs: 0,
+    };
+    assert!(
+        matches!(via_peer.propose(lease).await.unwrap(), CommandResult::LockResult(r) if r.acquired)
+    );
+    // The forwarding clock cannot expire a valid lease. The leader stamps
+    // the renewal exactly as it stamps the claim and subsequent commit.
+    let renew = Command::RenewExclusiveLease {
+        path: resource.into(),
+        lock_id: "holder".into(),
+        ttl_secs: 300,
+        holder_info: kernel::kernel::stream_delivery::StreamLease::tag(&consumer),
+        now_secs: u64::MAX,
+    };
+    assert!(matches!(
+        via_peer.propose(renew).await.unwrap(), CommandResult::LockResult(r) if r.acquired
+    ));
+    let commit = Command::CommitStreamFrame {
+        stream_prefix: prefix.clone(),
+        consumer,
+        lock_key: resource.into(),
+        lock_id: "holder".into(),
+        expected: 0,
+        now_secs: u64::MAX,
+    };
+    assert!(matches!(
+        via_peer.propose(commit).await.unwrap(),
+        CommandResult::Success
+    ));
+    for manager in [&leader, &peer] {
+        let offset = consensus(manager)
+            .read_linearizable(|sm| {
+                sm.stream_cursor(
+                    &prefix,
+                    &consumer,
+                    resource,
+                    "holder",
+                    kernel::lock_manager::lock_now_secs(),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(offset, 1);
+    }
+    drop(via_peer);
+    stop(peer).await;
+    stop(leader).await;
+}
+
 async fn make_tls_node(node_id: u64, dir: &Path, tls: TlsFiles) -> (Arc<ZoneManager>, String) {
     let bind_str = common::node_bind_addr();
 

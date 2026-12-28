@@ -54,6 +54,26 @@ impl DistributedLocks {
     }
 }
 
+impl DistributedLocks {
+    fn submit_acquisition(&self, path: &str, cmd: Command) -> Result<bool, String> {
+        let result = self
+            .runtime
+            .block_on(self.node.propose(cmd))
+            .map_err(|e| format!("DistributedLocks.acquire({path}): {e}"))?;
+        // `propose` answers once this replica has applied the acquire, so the
+        // holder is in `shared_state` for the next local read. An acquire
+        // that committed but is not applied here yet is an error the caller
+        // may reconcile. A renewal must stay a renewal on any retry.
+        match result {
+            CommandResult::LockResult(state) => Ok(state.acquired),
+            CommandResult::Error(e) => {
+                Err(format!("DistributedLocks.acquire({path}) rejected: {e}"))
+            }
+            _ => Err("DistributedLocks.acquire: unexpected result type".into()),
+        }
+    }
+}
+
 impl Locks for DistributedLocks {
     fn acquire(
         &self,
@@ -71,21 +91,43 @@ impl Locks for DistributedLocks {
             holder_info: holder_info.to_string(),
             now_secs: now_secs(),
         };
-        let result = self
-            .runtime
-            .block_on(self.node.propose(cmd))
-            .map_err(|e| format!("DistributedLocks.acquire({path}): {e}"))?;
-        // `propose` answers once this replica has applied the acquire, so the
-        // holder is in `shared_state` for the next local read. An acquire
-        // that committed but is not applied here yet is an error the caller
-        // may retry: re-acquiring under the same lock_id is idempotent.
-        match result {
-            CommandResult::LockResult(state) => Ok(state.acquired),
-            CommandResult::Error(e) => {
-                Err(format!("DistributedLocks.acquire({path}) rejected: {e}"))
-            }
-            _ => Err("DistributedLocks.acquire: unexpected result type".into()),
-        }
+        self.submit_acquisition(path, cmd)
+    }
+
+    fn acquire_exclusive_lease(
+        &self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        holder_info: &str,
+    ) -> Result<bool, String> {
+        self.submit_acquisition(
+            path,
+            Command::AcquireExclusiveLease {
+                path: path.into(),
+                lock_id: lock_id.into(),
+                ttl_secs,
+                holder_info: holder_info.into(),
+                now_secs: 0,
+            },
+        )
+    }
+
+    fn renew_exclusive_lease(
+        &self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        holder_info: &str,
+    ) -> Result<bool, String> {
+        let cmd = Command::RenewExclusiveLease {
+            path: path.into(),
+            lock_id: lock_id.into(),
+            ttl_secs,
+            holder_info: holder_info.into(),
+            now_secs: 0,
+        };
+        self.submit_acquisition(path, cmd)
     }
 
     fn release(&self, path: &str, lock_id: &str) -> Result<bool, String> {

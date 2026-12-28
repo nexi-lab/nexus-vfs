@@ -83,13 +83,9 @@ impl Kernel {
             }
             None => Ok(()),
         };
-        if self.trie.lookup(path).is_some() {
+        if let Some(special) = self.synthetic_stat_target(path) {
             authorize(None)?;
-            return Ok(StatTarget::Observed(None));
-        }
-        if let Some(stat) = self.zones_view_stat(path) {
-            authorize(None)?;
-            return Ok(StatTarget::Observed(Some(stat)));
+            return Ok(special);
         }
         match self.locate_file_path(path, zone) {
             Ok(PathLocation::Remote(mount)) => Ok(StatTarget::Remote(mount)),
@@ -108,6 +104,14 @@ impl Kernel {
         }
     }
 
+    fn synthetic_stat_target(&self, path: &str) -> Option<StatTarget> {
+        if self.trie.lookup(path).is_some() {
+            return Some(StatTarget::Observed(None));
+        }
+        self.zones_view_stat(path)
+            .map(|stat| StatTarget::Observed(Some(stat)))
+    }
+
     /// Stat answers with the entry the mounted zone keeps at the path. The
     /// root of a zone has no entry of its own and answers as the mount.
     fn mounted_stat_target(&self, path: &str, route: RouteResult) -> StatTarget {
@@ -118,32 +122,55 @@ impl Kernel {
     }
 
     pub fn try_stat(&self, path: &str, zone: &str) -> Result<Option<StatResult>, KernelError> {
-        self.observe_stat(path, zone, namespace_stats, |p, route, lookup| {
-            self.finish_stat(p, zone, route, lookup, true)
-        })
+        self.observe_point_stat(path, zone, self.stat_target(path, zone, None)?, true)
+    }
+
+    /// Inspect a validated I/O target in its selected installation. Preserve
+    /// virtual paths, native views and implicit directories without rerouting.
+    pub(super) fn io_entry_type(
+        &self,
+        path: &str,
+        zone: &str,
+        route: Option<RouteResult>,
+        stored: Option<u8>,
+        store: &dyn MetaStore,
+    ) -> Result<Option<u8>, KernelError> {
+        let target = match (self.synthetic_stat_target(path), route) {
+            (Some(special), _) => special,
+            (None, Some(r)) => self.mounted_stat_target(path, r),
+            // The link walk already looked up the global entry in this store.
+            (None, None) if stored.is_some() => return Ok(stored),
+            (None, None) => StatTarget::Observed(Self::unmounted_stat_miss(store, path)?),
+        };
+        let observed = match target {
+            // The link walk has already read this inode. Ordinary stream
+            // classification needs no second metadata, lock or tail lookup.
+            StatTarget::Mount(r) if stored == Some(DT_STREAM) => {
+                let Some(view) = open_read_view(&r)? else {
+                    return Ok(stored);
+                };
+                self.stat_in_file_view(path, zone, r, view.as_ref())?
+            }
+            other => self.observe_point_stat(path, zone, other, true)?,
+        };
+        Ok(observed.map(|stat| stat.entry_type))
     }
 
     /// A peer probe observes this host without forwarding to another peer.
     pub fn stat_for_peer(&self, path: &str, zone: &str) -> Result<Option<StatResult>, KernelError> {
-        self.observe_stat(path, zone, namespace_stats, |p, route, lookup| {
-            self.finish_stat(p, zone, route, lookup, false)
-        })
+        self.observe_point_stat(path, zone, self.stat_target(path, zone, None)?, false)
     }
 
-    fn observe_stat<L: From<StatLookup>, T: StatObservation>(
+    fn observe_point_stat(
         &self,
         path: &str,
         zone: &str,
-        lookup_misses: impl Fn(&dyn MetaStore, &[&str]) -> Result<Vec<L>, MetaStoreError>,
-        finish: impl Fn(&str, RouteResult, L) -> Result<T, KernelError>,
-    ) -> Result<T, KernelError> {
-        self.observe_stat_target(
-            path,
-            zone,
-            self.stat_target(path, zone, None)?,
-            lookup_misses,
-            finish,
-        )
+        target: StatTarget,
+        fan_out: bool,
+    ) -> Result<Option<StatResult>, KernelError> {
+        self.observe_stat_target(path, zone, target, namespace_stats, |p, route, lookup| {
+            self.finish_stat(p, zone, route, lookup, fan_out)
+        })
     }
 
     fn observe_stat_target<L: From<StatLookup>, T: StatObservation>(
@@ -337,7 +364,14 @@ impl Kernel {
         if let Some(entry) = store.get(path).map_err(store_error)? {
             return Ok(Some(entry.into()));
         }
-        Ok(match resolve_miss(store.as_ref(), path)? {
+        Self::unmounted_stat_miss(store.as_ref(), path)
+    }
+
+    fn unmounted_stat_miss(
+        store: &dyn MetaStore,
+        path: &str,
+    ) -> Result<Option<StatResult>, KernelError> {
+        Ok(match resolve_miss(store, path)? {
             StatLookup::Entry(entry) => Some((*entry).into()),
             // Outside the mount table only explicit global records are addressable.
             StatLookup::Directory | StatLookup::Missing => None,

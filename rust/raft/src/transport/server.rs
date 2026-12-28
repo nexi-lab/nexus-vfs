@@ -523,6 +523,11 @@ fn command_result_to_proto(result: &CommandResult) -> RaftResponse {
             error: None,
             result: Some(ProtoResponseResultVariant::ValueResult(v.clone())),
         },
+        CommandResult::StreamReplay(offset) => RaftResponse {
+            success: true,
+            error: None,
+            result: Some(ProtoResponseResultVariant::StreamReplay(*offset)),
+        },
         CommandResult::LockResult(lock_state) => {
             let first_holder = lock_state.holders.first();
             RaftResponse {
@@ -691,9 +696,10 @@ async fn prepare_replica_control_reader<S: crate::raft::StateMachine + Send + Sy
 fn log_codecs(node_id: u64, upgradable: bool) -> Response<super::proto::GetLogCodecsResponse> {
     Response::new(super::proto::GetLogCodecsResponse {
         node_id,
-        readers: upgradable
-            .then_some(super::proto::StorageReader::MetadataPresence as i32)
+        readers: crate::raft::MemberReader::LOG_CODECS
             .into_iter()
+            .filter(|_| upgradable)
+            .map(|reader| super::proto::StorageReader::from(reader) as i32)
             .collect(),
     })
 }
@@ -716,6 +722,7 @@ fn requested_storage_reader(
                         | crate::raft::MemberReader::FoundingMountGrants
                         | crate::raft::MemberReader::OriginalMountReconciliation
                         | crate::raft::MemberReader::MetadataPresence
+                        | crate::raft::MemberReader::StreamDelivery
                 ))
                 && StorageReader::from(reader) as i32 == requested
         })
@@ -1591,6 +1598,12 @@ impl ZoneApiService for ZoneApiServiceImpl {
             if !req.forwarded || !caller.is_some_and(|id| node.is_replication_member(id)) {
                 return Err(Status::permission_denied(
                     "file proposals must be forwarded by a zone member",
+                ));
+            }
+        } else if cmd.is_stream_delivery() {
+            if !req.forwarded || !caller.is_some_and(|id| node.is_replication_member(id)) {
+                return Err(Status::permission_denied(
+                    "durable stream delivery must be forwarded by a zone member",
                 ));
             }
         } else if cmd.storage_protocol().is_some() && !matches!(cmd, Command::CreateMetadata { .. })
@@ -3924,6 +3937,20 @@ impl ZoneTransportService for WitnessServiceImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_delivery_zero_offset_replay_survives_forwarding() {
+        use prost::Message;
+        let result = command_result_to_proto(&CommandResult::StreamReplay(0));
+        let wire = RaftResponse::decode(result.encode_to_vec().as_slice()).unwrap();
+        assert!(matches!(
+            super::super::proto_result_to_command_result(Some(wire)),
+            CommandResult::StreamReplay(0)
+        ));
+        let offered = log_codecs(1, true).into_inner().readers;
+        assert!(offered.contains(&(super::super::proto::StorageReader::StreamDelivery as i32)));
+        assert!(log_codecs(1, false).into_inner().readers.is_empty());
+    }
 
     #[test]
     fn older_comparison_responses_preserve_their_status_without_a_version() {

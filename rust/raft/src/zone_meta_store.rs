@@ -99,7 +99,7 @@ fn require_metadata_success(
 }
 
 use kernel::meta_store::{
-    FileMetadata as KernelFileMetadata, MetaStore, MetaStoreError, StreamSegment,
+    FileMetadata as KernelFileMetadata, MetaStore, MetaStoreError, StreamAppend, StreamSegment,
 };
 
 /// ``kernel::MetaStore`` impl backed by a single ``ZoneConsensus``.
@@ -244,6 +244,62 @@ enum ZoneBinding {
 }
 
 impl ZoneMetaStore {
+    fn append_frame(
+        &self,
+        stream_prefix: &str,
+        data: &[u8],
+        request: Option<[u8; 32]>,
+    ) -> Result<StreamAppend, MetaStoreError> {
+        // Stream entries skip the zone-key translation `put` does for
+        // FileMetadata — `stream_prefix` is the full WAL identity prefix
+        // (`__wal_stream__/<id>/` or `__wal_pipe__/<id>/`) and the side-table is
+        // zone-scoped at the raft state-machine layer (this `ZoneMetaStore` is
+        // bound to a single zone via `node`).
+        //
+        // Always proposed through raft (strong consistency): a DT_STREAM is an
+        // ordered log, so its offsets need a single serialization point — the
+        // state machine assigns the offset at apply and returns it here. The EC
+        // plane is for LWW metadata registers (`zone_handle::set_metadata`),
+        // never streams.
+        let prefix = stream_prefix.to_string();
+        let data = data.to_vec();
+        let cmd = match request {
+            None => Command::AppendStreamEntry {
+                stream_prefix: prefix,
+                data,
+            },
+            Some(request) => Command::AppendStreamOnce {
+                stream_prefix: prefix,
+                request,
+                data,
+            },
+        };
+        let result = match bridge_block_on(&self.runtime, self.node()?.propose(cmd)) {
+            Ok(result) => result,
+            // Committed at its offset. A stream reader on this replica reads
+            // an offset it has not applied yet as not-yet-written and waits,
+            // so the lag needs no error — and an error here would read as a
+            // refusal and append the entry twice on retry.
+            Err(RaftError::CommittedNotVisible { result, .. }) => *result,
+            Err(error) => {
+                return Err(proposal_error(
+                    format_args!("ZoneMetaStore.append_stream_entry({stream_prefix})"),
+                    &error,
+                ))
+            }
+        };
+        match result {
+            CommandResult::StreamReplay(offset) if request.is_some() => Ok(StreamAppend {
+                offset,
+                replayed: true,
+            }),
+            CommandResult::Error(reason) if request.is_some() => {
+                Err(MetaStoreError::NotCommitted(reason))
+            }
+            other => append_offset(stream_prefix, other).map(StreamAppend::fresh),
+        }
+    }
+
     fn selects_file_publication(
         &self,
         node: &ZoneConsensus<FullStateMachine>,
@@ -943,36 +999,94 @@ impl MetaStore for ZoneMetaStore {
     }
 
     fn append_stream_entry(&self, stream_prefix: &str, data: &[u8]) -> Result<u64, MetaStoreError> {
-        // Stream entries skip the zone-key translation `put` does for
-        // FileMetadata — `stream_prefix` is the full WAL identity prefix
-        // (`__wal_stream__/<id>/` or `__wal_pipe__/<id>/`) and the side-table is
-        // zone-scoped at the raft state-machine layer (this `ZoneMetaStore` is
-        // bound to a single zone via `node`).
-        //
-        // Always proposed through raft (strong consistency): a DT_STREAM is an
-        // ordered log, so its offsets need a single serialization point — the
-        // state machine assigns the offset at apply and returns it here. The EC
-        // plane is for LWW metadata registers (`zone_handle::set_metadata`),
-        // never streams.
-        let cmd = Command::AppendStreamEntry {
-            stream_prefix: stream_prefix.to_string(),
-            data: data.to_vec(),
+        self.append_frame(stream_prefix, data, None)
+            .map(|receipt| receipt.offset)
+    }
+
+    fn append_stream_once(
+        &self,
+        stream_prefix: &str,
+        request: [u8; 32],
+        data: &[u8],
+    ) -> Result<StreamAppend, MetaStoreError> {
+        self.append_frame(stream_prefix, data, Some(request))
+    }
+
+    fn stream_append_offset(
+        &self,
+        stream_prefix: &str,
+        request: [u8; 32],
+    ) -> Result<Option<u64>, MetaStoreError> {
+        let node = self.node()?;
+        bridge_block_on(
+            &self.runtime,
+            node.confirmed_read(|sm| sm.stream_append_offset(stream_prefix, &request)),
+        )
+        .map_err(|e| MetaStoreError::IOError(format!("stream receipt read: {e}")))
+    }
+
+    fn stream_progress(
+        &self,
+        stream_prefix: &str,
+        lease: &kernel::kernel::stream_delivery::StreamLease,
+        expected: Option<u64>,
+    ) -> Result<u64, MetaStoreError> {
+        let node = self.node()?;
+        let consumer = lease.consumer();
+        let read = || {
+            bridge_block_on(
+                &self.runtime,
+                node.confirmed_read(|sm| {
+                    sm.stream_cursor(
+                        stream_prefix,
+                        &consumer,
+                        lease.key(),
+                        lease.id(),
+                        kernel::lock_manager::lock_now_secs(),
+                    )
+                }),
+            )
+            .map_err(|e| match e {
+                RaftError::UnsupportedOperation(reason) => {
+                    MetaStoreError::NotCommitted(reason.into())
+                }
+                other => MetaStoreError::IOError(format!("stream cursor read: {other}")),
+            })
         };
-        let result = match bridge_block_on(&self.runtime, self.node()?.propose(cmd)) {
+        let Some(expected) = expected else {
+            return read();
+        };
+        let next = expected
+            .checked_add(1)
+            .ok_or_else(|| MetaStoreError::NotCommitted("stream position exhausted".into()))?;
+        let command = Command::CommitStreamFrame {
+            stream_prefix: stream_prefix.to_owned(),
+            consumer,
+            lock_key: lease.key().to_owned(),
+            lock_id: lease.id().to_owned(),
+            expected,
+            now_secs: 0, // leader admission stamps this field
+        };
+        let result = match bridge_block_on(&self.runtime, node.propose(command)) {
             Ok(result) => result,
-            // Committed at its offset. A stream reader on this replica reads
-            // an offset it has not applied yet as not-yet-written and waits,
-            // so the lag needs no error — and an error here would read as a
-            // refusal and append the entry twice on retry.
             Err(RaftError::CommittedNotVisible { result, .. }) => *result,
-            Err(error) => {
-                return Err(proposal_error(
-                    format_args!("ZoneMetaStore.append_stream_entry({stream_prefix})"),
-                    &error,
-                ))
+            Err(e) => {
+                let error = proposal_error(format_args!("commit stream frame {stream_prefix}"), &e);
+                if matches!(error, MetaStoreError::OutcomeUnknown(_))
+                    && read().is_ok_and(|position| position >= next)
+                {
+                    return Ok(next);
+                }
+                return Err(error);
             }
         };
-        append_offset(stream_prefix, result)
+        match result {
+            CommandResult::Success => Ok(next),
+            CommandResult::Error(reason) => Err(MetaStoreError::NotCommitted(reason)),
+            _ => Err(MetaStoreError::OutcomeUnknown(
+                "unexpected stream commit result".into(),
+            )),
+        }
     }
 
     fn get_stream_entry(&self, key: &str) -> Result<Option<Vec<u8>>, MetaStoreError> {

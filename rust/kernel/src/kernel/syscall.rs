@@ -43,6 +43,7 @@ use std::sync::Arc;
 use contracts::OperationContext;
 
 use crate::core::dispatch::FileEvent;
+use crate::kernel::stream_delivery::StreamReceipt;
 use crate::kernel::{
     KernelError, StatResult, SysCopyResult, SysReadResult, SysRenameResult, SysSetAttrResult,
     SysUnlinkResult, SysWriteResult,
@@ -75,6 +76,77 @@ pub struct ReaddirOpts {
     pub limit: Option<usize>,
 }
 
+/// Tier 1 metadata intent. Existing entry codes keep their meaning.
+/// Only an opaque receipt from a stream read can advance a consumer.
+pub enum AttributeChange<'a> {
+    Entry(i32),
+    Commit(&'a StreamReceipt),
+}
+
+impl From<i32> for AttributeChange<'_> {
+    fn from(kind: i32) -> Self {
+        Self::Entry(kind)
+    }
+}
+
+/// Tier 1 write intent. A keyed write is valid only on a durable DT_STREAM.
+/// Its caller chooses a stable request id, never the assigned stream offset.
+/// The kernel derives the writer scope independently of audit correlation.
+#[derive(Clone, Copy, Debug)]
+pub enum WriteMode<'a> {
+    Offset(u64),
+    StreamOnce(&'a [u8]),
+}
+
+impl From<u64> for WriteMode<'_> {
+    fn from(offset: u64) -> Self {
+        Self::Offset(offset)
+    }
+}
+
+impl WriteMode<'_> {
+    pub(super) fn scoped_request(
+        self,
+        ctx: &OperationContext,
+    ) -> Result<Option<[u8; 32]>, KernelError> {
+        let Self::StreamOnce(id) = self else {
+            return Ok(None);
+        };
+        if id.is_empty() {
+            return Err(KernelError::NotCommitted(
+                "missing stream request id".into(),
+            ));
+        }
+        let mut hash = stream_identity(ctx, "nexus-vfs stream writer request v1");
+        hash.update(id);
+        Ok(Some(*hash.finalize().as_bytes()))
+    }
+}
+
+pub(super) fn stream_identity(ctx: &OperationContext, domain: &'static str) -> blake3::Hasher {
+    let mut hash = blake3::Hasher::new_derive_key(domain);
+    // Prefix each identity component with its length. Missing and empty
+    // identities are distinct. Mount aliases resolve to the same WAL scope.
+    for field in [
+        ctx.trust_domain.as_deref(),
+        Some(ctx.user_id.as_str()),
+        ctx.agent_id.as_deref(),
+        Some(ctx.subject_type.as_str()),
+        ctx.subject_id.as_deref(),
+    ] {
+        match field {
+            Some(s) => {
+                hash.update(&(s.len() as u64).to_be_bytes());
+                hash.update(s.as_bytes());
+            }
+            None => {
+                hash.update(&u64::MAX.to_be_bytes());
+            }
+        }
+    }
+    hash
+}
+
 /// Canonical syscall surface that every Rust service uses to reach
 /// the kernel.
 ///
@@ -93,12 +165,12 @@ pub trait KernelSyscall: Send + Sync + 'static {
     ) -> Result<SysReadResult, KernelError>;
 
     /// Returns success only when the destination accepted the write.
-    fn sys_write(
+    fn sys_write<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        offset: u64,
+        mode: impl Into<WriteMode<'a>>,
     ) -> Result<SysWriteResult, KernelError>;
 
     fn sys_unlink(
@@ -108,19 +180,20 @@ pub trait KernelSyscall: Send + Sync + 'static {
         recursive: bool,
     ) -> Result<SysUnlinkResult, KernelError>;
 
-    /// Full inherent `sys_setattr` signature (22 params). Kernel-internal
+    /// Pass the integer entry code for ordinary metadata or use
+    /// [`StreamReceipt::commit`] to submit the proof of a stream read.
+    /// The full inherent `sys_setattr` signature includes kernel-internal
     /// types (`Arc<dyn ObjectStore>`, `Arc<dyn MetaStore>`, `Box<dyn
-    /// Any + Send + Sync>`) appear here because the trait lives in
-    /// the kernel crate. Service callers that don't touch DT_MOUNT
+    /// Any + Send + Sync>`). Service callers that don't touch DT_MOUNT
     /// pass `""` / `None` for the mount-only params; production
     /// labelling (`/* backend */ None`, `/* metastore */ None`, …)
     /// keeps callsites readable.
     #[allow(clippy::too_many_arguments)]
-    fn sys_setattr(
+    fn sys_setattr<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: i32,
+        entry_type: impl Into<AttributeChange<'a>>,
         backend_name: &str,
         backend: Option<Arc<dyn crate::abc::object_store::ObjectStore>>,
         metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
@@ -238,14 +311,14 @@ impl KernelSyscall for crate::kernel::Kernel {
         )
     }
 
-    fn sys_write(
+    fn sys_write<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        offset: u64,
+        mode: impl Into<WriteMode<'a>>,
     ) -> Result<SysWriteResult, KernelError> {
-        let written = self.sys_write_with_link_depth(path, ctx, content, offset, 1)?;
+        let written = self.sys_write_with_link_depth(path, ctx, content, mode, 1)?;
         if written.hit {
             Ok(written)
         } else {
@@ -264,11 +337,11 @@ impl KernelSyscall for crate::kernel::Kernel {
         self.sys_unlink_single(path, ctx, recursive)
     }
 
-    fn sys_setattr(
+    fn sys_setattr<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: i32,
+        entry_type: impl Into<AttributeChange<'a>>,
         backend_name: &str,
         backend: Option<Arc<dyn crate::abc::object_store::ObjectStore>>,
         metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,

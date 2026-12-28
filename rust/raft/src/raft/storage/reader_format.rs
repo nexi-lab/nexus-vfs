@@ -14,7 +14,7 @@ const LEGACY_READERS: u16 = BOTH
     | MemberReader::MountReceipts as u16
     | MemberReader::MountDeclarations as u16
     | MemberReader::MountWithdrawals as u16;
-const ALL_READERS: u16 = LEGACY_READERS
+const WIDE_READERS: u16 = LEGACY_READERS
     | MemberReader::PrivateMounts as u16
     | MemberReader::OriginalMountTarget as u16
     | MemberReader::OriginalMountAdoption as u16
@@ -23,9 +23,11 @@ const ALL_READERS: u16 = LEGACY_READERS
     | MemberReader::MountUnlink as u16
     | MemberReader::MountReplacement as u16
     | MemberReader::MetadataPresence as u16;
+const ALL_READERS: u16 = WIDE_READERS | MemberReader::StreamDelivery as u16;
 const BOTH: u16 = REPLICA_CONTROL | FILE_BODIES;
 const MEMBER_FORMAT: &[u8; 8] = b"NXRMEM01";
 const WIDE_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM02";
+const STREAM_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM03";
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
 #[derive(Clone, Copy)]
@@ -51,9 +53,14 @@ impl LogBoundary {
                 LEGACY_READERS,
                 &bytes[10..],
             ))
-        } else if bytes.len() == 20 && bytes.starts_with(WIDE_MEMBER_FORMAT) {
+        } else if bytes.len() == 20
+            && (bytes.starts_with(WIDE_MEMBER_FORMAT) || bytes.starts_with(STREAM_MEMBER_FORMAT))
+        {
             let required = u16::from_be_bytes([bytes[8], bytes[9]]);
-            if required & !LEGACY_READERS == 0 {
+            let stream = bytes.starts_with(STREAM_MEMBER_FORMAT);
+            if required & !LEGACY_READERS == 0
+                || MemberReader::StreamDelivery.included(required) != stream
+            {
                 return Err(RaftError::Storage(
                     "invalid wide membership reader format".into(),
                 ));
@@ -61,7 +68,7 @@ impl LogBoundary {
             Some((
                 required,
                 u16::from_be_bytes([bytes[10], bytes[11]]),
-                ALL_READERS,
+                if stream { ALL_READERS } else { WIDE_READERS },
                 &bytes[12..],
             ))
         } else {
@@ -123,7 +130,13 @@ impl LogBoundary {
         let mut bytes = Vec::with_capacity(18);
         if let Some(legacy) = self.legacy_membership {
             if self.requirements & !LEGACY_READERS != 0 {
-                bytes.extend_from_slice(WIDE_MEMBER_FORMAT);
+                bytes.extend_from_slice(
+                    if MemberReader::StreamDelivery.included(self.requirements) {
+                        STREAM_MEMBER_FORMAT
+                    } else {
+                        WIDE_MEMBER_FORMAT
+                    },
+                );
                 bytes.extend_from_slice(&self.requirements.to_be_bytes());
                 bytes.extend_from_slice(&legacy.to_be_bytes());
             } else {

@@ -62,6 +62,17 @@ fn applied_row<'a>(
     }
 }
 
+impl super::AppliedEntry<'_> {
+    /// Share the projection's success checks. A committed refusal, deletion
+    /// or unrelated command cannot announce a published child.
+    pub(crate) fn published_metadata_key(&self) -> Option<&str> {
+        match applied_row(self.command, self.result) {
+            Some((path, Some(_))) if path.starts_with('/') => Some(path),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn publish_row(sink: &MountSink, command: &Command, result: &CommandResult) {
     if let Some((path, value)) = applied_row(command, result) {
         if path.starts_with('/') {

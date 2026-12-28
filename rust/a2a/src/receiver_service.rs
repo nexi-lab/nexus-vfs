@@ -1,0 +1,1208 @@
+//! Authenticated service for host adapters. Durable state stays in the VFS.
+//! The service retains only bounded, short-lived capabilities. A service
+//! restart loses the capabilities, never a durable consumer position.
+
+use super::Receiver;
+use contracts::lock_state::LeaseWindow;
+use contracts::{RustCallError, RustService};
+use kernel::kernel::stream_delivery::{StreamLease, StreamReceipt};
+use kernel::kernel::{Kernel, KernelError, OperationContext};
+use kernel::rpc_transport::RpcTransport;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+const SERVICE: &str = "a2a";
+const METHOD: &str = "receive_v1";
+const TTL: u32 = 60;
+const MAX_WAIT_MS: u64 = 10_000;
+const MAX_SEATS: usize = 4096;
+const MAX_PENDING: usize = 128;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Request {
+    Claim {},
+    Use { handle: String, action: Action },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Action {
+    Renew {},
+    Release {},
+    Peers {
+        previous: Vec<String>,
+        timeout_ms: u64,
+    },
+    Read {
+        peer: String,
+        timeout_ms: u64,
+    },
+    Commit {
+        receipt: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Reply {
+    Claimed {
+        zone: String,
+        actor: String,
+        handle: String,
+    },
+    Renewed {},
+    Released {},
+    Peers {
+        peers: Vec<String>,
+    },
+    Frame {
+        receipt: String,
+        offset: u64,
+        body: String,
+    },
+    Committed {
+        receipt: String,
+    },
+    Empty {
+        position: u64,
+    },
+    // Only the authenticated seat's proof table is full. A lock conflict
+    // or a wait that would outlast the lease is still a transient Busy.
+    PendingLimit {},
+}
+
+impl From<KernelError> for ReceiveError {
+    fn from(error: KernelError) -> Self {
+        match error {
+            KernelError::PermissionDenied(_) | KernelError::InvalidPath(_) => ReceiveError::Refused,
+            _ => ReceiveError::Unknown,
+        }
+    }
+}
+
+struct Proof {
+    token: String,
+    receipt: StreamReceipt,
+}
+
+struct Seat {
+    zone: String,
+    lease: StreamLease,
+    window: LeaseWindow,
+    pending: HashMap<String, Proof>,
+    // One retry per recently committed contact. A commit for a different
+    // peer must not immediately invalidate a reply still in flight.
+    committed: VecDeque<(String, Proof)>,
+}
+
+fn token() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn has_room<T>(pending: &HashMap<String, T>, peer: &str) -> bool {
+    pending.len() < MAX_PENDING || pending.contains_key(peer)
+}
+
+fn require_live(window: &mut LeaseWindow) -> Result<Duration, ReceiveError> {
+    let remaining = window.remaining();
+    if remaining.is_zero() {
+        return Err(ReceiveError::Lost);
+    }
+    Ok(remaining)
+}
+
+fn check_wait(remaining: Duration, timeout_ms: u64) -> Result<(), ReceiveError> {
+    if timeout_ms > MAX_WAIT_MS {
+        return Err(ReceiveError::Refused);
+    }
+    if Duration::from_millis(timeout_ms) >= remaining {
+        return Err(ReceiveError::Busy);
+    }
+    Ok(())
+}
+
+fn renew_window(
+    window: &mut LeaseWindow,
+    renew: impl FnOnce() -> Result<(), ReceiveError>,
+) -> Result<(), ReceiveError> {
+    require_live(window)?;
+    // A late or ambiguous renewal cannot extend the local cache.
+    window.invalidate();
+    let mut next = LeaseWindow::start(TTL);
+    renew()?;
+    require_live(&mut next)?;
+    *window = next;
+    Ok(())
+}
+
+impl Seat {
+    fn apply(
+        &mut self,
+        kernel: &Kernel,
+        ctx: &OperationContext,
+        action: Action,
+    ) -> Result<Reply, ReceiveError> {
+        if self.zone != ctx.zone_id {
+            return Err(ReceiveError::Refused);
+        }
+        let receiver = Receiver::resume(kernel, ctx, &self.lease)?;
+        match action {
+            Action::Release {} => {
+                require_live(&mut self.window)?;
+                self.window.invalidate();
+                if !receiver.release()? {
+                    return Err(ReceiveError::Lost);
+                }
+                Ok(Reply::Released {})
+            }
+            Action::Renew {} => {
+                renew_window(&mut self.window, || {
+                    if !receiver.renew(TTL)? {
+                        return Err(ReceiveError::Lost);
+                    }
+                    Ok(())
+                })?;
+                Ok(Reply::Renewed {})
+            }
+            Action::Peers {
+                previous,
+                timeout_ms,
+            } => {
+                check_wait(require_live(&mut self.window)?, timeout_ms)?;
+                let peers = receiver.peers(&previous, timeout_ms)?;
+                require_live(&mut self.window)?;
+                Ok(Reply::Peers { peers })
+            }
+            Action::Read { peer, timeout_ms } => {
+                check_wait(require_live(&mut self.window)?, timeout_ms)?;
+                if !has_room(&self.pending, &peer) {
+                    return Ok(Reply::PendingLimit {});
+                }
+                let (position, frame) = match receiver.next_with_position(&peer, timeout_ms) {
+                    // An index can be visible before its transcript. Only the
+                    // absence of this exact transcript is a contact-local gap.
+                    Err(KernelError::FileNotFound(path))
+                        if path
+                            == crate::conversation_transcript_path(&crate::conversation_id(
+                                receiver.actor(),
+                                &peer,
+                            )) =>
+                    {
+                        return Err(ReceiveError::MissingTranscript)
+                    }
+                    result => result?,
+                };
+                let Some(frame) = frame else {
+                    require_live(&mut self.window)?;
+                    // A successful reread supersedes even a proof whose VFS
+                    // commit took effect but whose result was uncertain.
+                    self.pending.remove(&peer);
+                    return Ok(Reply::Empty { position });
+                };
+                // A non-peer record must not consume a pending slot or
+                // authorize progress. A raw RPC caller gets no commit proof
+                // for it either. Preserve the input for offline recovery.
+                super::receiver::ordinary_record([receiver.actor(), &peer], frame.data())
+                    .map_err(|_| ReceiveError::IncompatibleFrame)?;
+                let offset = frame.offset();
+                let (data, receipt) = frame.into_parts();
+                let body = String::from_utf8(data).map_err(|_| ReceiveError::Refused)?;
+                // Rereading rotates the token. A delayed commit for an older
+                // delivery must never acknowledge its replacement.
+                let id = token();
+                require_live(&mut self.window)?;
+                self.pending.insert(
+                    peer,
+                    Proof {
+                        token: id.clone(),
+                        receipt,
+                    },
+                );
+                Ok(Reply::Frame {
+                    receipt: id,
+                    offset,
+                    body,
+                })
+            }
+            Action::Commit { receipt } => {
+                require_live(&mut self.window)?;
+                if let Some((_, proof)) = self.committed.iter().find(|(_, p)| p.token == receipt) {
+                    // Even a retry must pass live VFS fencing and permission checks.
+                    proof.receipt.commit(kernel, ctx)?;
+                } else {
+                    let Some((peer, proof)) = self.pending.iter().find(|(_, p)| p.token == receipt)
+                    else {
+                        return Err(ReceiveError::Lost);
+                    };
+                    proof.receipt.commit(kernel, ctx)?;
+                    let (peer, proof) = self
+                        .pending
+                        .remove_entry(&peer.clone())
+                        .ok_or(ReceiveError::Lost)?;
+                    self.committed.retain(|(other, _)| other != &peer);
+                    if self.committed.len() == MAX_PENDING {
+                        self.committed.pop_front();
+                    }
+                    self.committed.push_back((peer, proof));
+                }
+                Ok(Reply::Committed { receipt })
+            }
+        }
+    }
+}
+
+struct Service {
+    kernel: Weak<Kernel>,
+    seats: Mutex<HashMap<String, Arc<Mutex<Seat>>>>,
+}
+
+impl Service {
+    fn execute(
+        &self,
+        kernel: &Kernel,
+        ctx: &OperationContext,
+        request: Request,
+    ) -> Result<Reply, ReceiveError> {
+        match request {
+            Request::Claim {} => {
+                let mut window = LeaseWindow::start(TTL);
+                let Some(receiver) = Receiver::claim(kernel, ctx, TTL)? else {
+                    return Err(ReceiveError::Busy);
+                };
+                let mut seats = self.seats.lock().map_err(|_| ReceiveError::Unknown)?;
+                seats.retain(|_, seat| match seat.try_lock() {
+                    Ok(mut s) => !s.window.remaining().is_zero(),
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                    Err(_) => false,
+                });
+                if seats.len() >= MAX_SEATS || window.remaining().is_zero() {
+                    drop(seats);
+                    receiver.release()?;
+                    return Err(ReceiveError::Busy);
+                }
+                let actor = receiver.actor().to_owned();
+                let handle = token();
+                seats.insert(
+                    handle.clone(),
+                    Arc::new(Mutex::new(Seat {
+                        zone: ctx.zone_id.clone(),
+                        lease: receiver.into_lease(),
+                        window,
+                        pending: HashMap::new(),
+                        committed: VecDeque::new(),
+                    })),
+                );
+                Ok(Reply::Claimed {
+                    actor,
+                    handle,
+                    zone: ctx.zone_id.clone(),
+                })
+            }
+            Request::Use { handle, action } => {
+                // Neither blocking reads nor Raft operations hold the table lock.
+                let seat = self
+                    .seats
+                    .lock()
+                    .map_err(|_| ReceiveError::Unknown)?
+                    .get(&handle)
+                    .cloned()
+                    .ok_or(ReceiveError::Lost)?;
+                let mut current = seat.try_lock().map_err(|e| match e {
+                    std::sync::TryLockError::WouldBlock => ReceiveError::Busy,
+                    std::sync::TryLockError::Poisoned(_) => ReceiveError::Unknown,
+                })?;
+                current.apply(kernel, ctx, action)
+            }
+        }
+    }
+}
+
+impl RustService for Service {
+    fn name(&self) -> &str {
+        SERVICE
+    }
+    fn exports(&self) -> Vec<String> {
+        vec![METHOD.to_owned()]
+    }
+
+    fn dispatch_with_context(
+        &self,
+        ctx: &OperationContext,
+        method: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, RustCallError> {
+        if method != METHOD {
+            return Err(RustCallError::NotFound);
+        }
+        if super::receiver::authenticated_agent(ctx).is_none() {
+            return Err(RustCallError::PermissionDenied(
+                "authenticated local agent required".into(),
+            ));
+        }
+        let request = serde_json::from_slice(payload)
+            .map_err(|_| RustCallError::InvalidArgument("invalid receive operation".into()))?;
+        let kernel = self
+            .kernel
+            .upgrade()
+            .ok_or_else(|| RustCallError::Internal("receiver offline".into()))?;
+        let result = self.execute(&kernel, ctx, request);
+        serde_json::to_vec(&result).map_err(|e| RustCallError::Internal(e.to_string()))
+    }
+}
+
+pub(super) fn install(kernel: &Arc<Kernel>) -> Result<(), String> {
+    let service = Arc::new(Service {
+        kernel: Arc::downgrade(kernel),
+        seats: Mutex::default(),
+    });
+    kernel.register_rust_service(SERVICE, service.clone(), service.exports())
+}
+
+/// Failure of this attempt. A lost proof does not decide a previous attempt.
+/// Reconcile with durable host input before processing a redelivery.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveError {
+    Busy,
+    /// The index exists before its canonical transcript is available.
+    MissingTranscript,
+    /// This contact's head is outside the ordinary peer protocol.
+    /// The service issued no receipt and did not move the position.
+    IncompatibleFrame,
+    Refused,
+    Lost,
+    Unknown,
+}
+
+type Invoke<'a> = dyn Fn(Action) -> Result<Reply, ReceiveError> + Send + Sync + 'a;
+
+/// One local admission point for the receiver and every proof it issued.
+/// An outstanding commit can outlive the borrow of the receiver. Serialize
+/// that commit with renewal, release and transfer of the original grant.
+struct Grant<'a> {
+    window: LeaseWindow,
+    invoke: Box<Invoke<'a>>,
+}
+
+struct Authority<'a>(Mutex<Option<Grant<'a>>>);
+
+impl<'a> Authority<'a> {
+    fn new(grant: Option<Grant<'a>>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(grant)))
+    }
+
+    // Moving the grant, including its remaining time, leaves all old proofs
+    // without a target. Only an already executing bounded call can delay it.
+    fn take(&self) -> Option<Grant<'a>> {
+        self.0.lock().ok()?.take()
+    }
+
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Grant<'a>) -> Result<T, ReceiveError>,
+    ) -> Result<T, ReceiveError> {
+        let mut current = self.0.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => ReceiveError::Busy,
+            std::sync::TryLockError::Poisoned(_) => ReceiveError::Lost,
+        })?;
+        f(current.as_mut().ok_or(ReceiveError::Lost)?)
+    }
+
+    fn read(
+        &self,
+        timeout_ms: u64,
+        action: impl FnOnce() -> Action,
+    ) -> Result<Reply, ReceiveError> {
+        self.with(|grant| {
+            check_wait(require_live(&mut grant.window)?, timeout_ms)?;
+            let reply = (grant.invoke)(action())?;
+            require_live(&mut grant.window)?;
+            Ok(reply)
+        })
+    }
+}
+
+/// Host-side adapter. Keep one connection to the issuing runtime. On failure
+/// never fall back to legacy cursor files or an unconditional commit.
+pub struct RemoteReceiver<'a> {
+    zone: String,
+    actor: String,
+    authority: Arc<Authority<'a>>,
+}
+
+impl<'a> RemoteReceiver<'a> {
+    pub const LEASE_SECONDS: u32 = TTL;
+    pub const MAX_WAIT_MS: u64 = MAX_WAIT_MS;
+
+    pub fn claim(rpc: &'a RpcTransport) -> Result<Self, ReceiveError> {
+        Self::claim_with(
+            move |method, payload| match rpc.call_once(method, payload) {
+                Ok((data, false)) => Ok(data),
+                _ => Err(()),
+            },
+        )
+    }
+
+    /// Reuse an authenticated host connection. The callback must issue one
+    /// bounded Call on the same runtime and principal, without transport
+    /// retries. Pass through only successful payloads. A transport or service
+    /// error is ambiguous, including when the server may have accepted a claim.
+    /// Method selection, request encoding and receipts stay inside A2A.
+    pub fn claim_with<E>(
+        call_once: impl Fn(&str, &[u8]) -> Result<Vec<u8>, E> + Send + Sync + 'a,
+    ) -> Result<Self, ReceiveError> {
+        let method = format!("{SERVICE}.{METHOD}");
+        let call = move |request: Request| -> Result<Reply, ReceiveError> {
+            let bytes = serde_json::to_vec(&request).map_err(|_| ReceiveError::Refused)?;
+            let data = call_once(&method, &bytes).map_err(|_| ReceiveError::Unknown)?;
+            serde_json::from_slice(&data).map_err(|_| ReceiveError::Unknown)?
+        };
+        let mut window = LeaseWindow::start(TTL);
+        let Reply::Claimed {
+            zone,
+            actor,
+            handle,
+        } = call(Request::Claim {})?
+        else {
+            return Err(ReceiveError::Unknown);
+        };
+        if zone.is_empty()
+            || !crate::addresses::valid_agent_segment(&actor)
+            || uuid::Uuid::parse_str(&handle).is_err()
+        {
+            return Err(ReceiveError::Unknown);
+        }
+        require_live(&mut window)?;
+        Ok(Self {
+            actor,
+            zone,
+            authority: Authority::new(Some(Grant {
+                window,
+                invoke: Box::new(move |action| {
+                    call(Request::Use {
+                        handle: handle.clone(),
+                        action,
+                    })
+                }),
+            })),
+        })
+    }
+
+    /// Choose the ordinary peer policy immediately after checking the claim
+    /// binding. A dispatcher and a raw reader cannot share one seat. Any
+    /// retained raw frames lose commit authority, even before the next read.
+    pub fn into_inbox(mut self) -> RemoteInbox<'a> {
+        self.authority = Authority::new(self.authority.take());
+        RemoteInbox {
+            seat: self,
+            pending: HashMap::new(),
+        }
+    }
+
+    /// Actor derived from the authenticated grant, never from a request field.
+    /// Compare with the destination binding before reading or offering input.
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    /// The authenticated caller's zone on the issuing runtime.
+    pub fn zone(&self) -> &str {
+        &self.zone
+    }
+
+    pub fn renew(&mut self) -> Result<(), ReceiveError> {
+        self.authority.with(|Grant { window, invoke }| {
+            renew_window(window, || match invoke(Action::Renew {})? {
+                Reply::Renewed {} => Ok(()),
+                _ => Err(ReceiveError::Unknown),
+            })
+        })
+    }
+
+    pub fn release(self) -> Result<(), ReceiveError> {
+        // A retired grant can still relinquish its original server handle.
+        let grant = self.authority.take().ok_or(ReceiveError::Lost)?;
+        match (grant.invoke)(Action::Release {})? {
+            Reply::Released {} => Ok(()),
+            _ => Err(ReceiveError::Unknown),
+        }
+    }
+
+    pub fn peers(&self, previous: &[String], timeout_ms: u64) -> Result<Vec<String>, ReceiveError> {
+        match self.authority.read(timeout_ms, || Action::Peers {
+            previous: previous.to_vec(),
+            timeout_ms,
+        })? {
+            Reply::Peers { peers } => Ok(peers),
+            _ => Err(ReceiveError::Unknown),
+        }
+    }
+
+    /// A new read of the same peer replaces its prior uncommitted receipt.
+    /// Keep the original frame for retries when only a commit reply was lost.
+    pub fn next(
+        &self,
+        peer: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<RemoteFrame<'a>>, ReceiveError> {
+        self.next_with_position(peer, timeout_ms)
+            .map(|(_, frame)| frame)
+    }
+
+    /// Also expose the observed position of an empty conversation. The host
+    /// can distinguish a retired frame from an unknown one without a second
+    /// call or an application-side cursor. The same replacement rule applies.
+    pub fn next_with_position(
+        &self,
+        peer: &str,
+        timeout_ms: u64,
+    ) -> Result<(u64, Option<RemoteFrame<'a>>), ReceiveError> {
+        // Raw readers can still hold the full set of outstanding proofs.
+        self.read_head(peer, timeout_ms, ReceiveError::Busy)
+    }
+
+    fn read_head(
+        &self,
+        peer: &str,
+        timeout_ms: u64,
+        on_limit: ReceiveError,
+    ) -> Result<(u64, Option<RemoteFrame<'a>>), ReceiveError> {
+        match self.authority.read(timeout_ms, || Action::Read {
+            peer: peer.to_owned(),
+            timeout_ms,
+        })? {
+            Reply::Frame {
+                receipt,
+                offset,
+                body,
+            } if offset < u64::MAX && uuid::Uuid::parse_str(&receipt).is_ok() => Ok((
+                offset,
+                Some(RemoteFrame {
+                    authority: Arc::downgrade(&self.authority),
+                    receipt,
+                    offset,
+                    body,
+                }),
+            )),
+            Reply::Empty { position } => Ok((position, None)),
+            Reply::PendingLimit {} => Err(on_limit),
+            _ => Err(ReceiveError::Unknown),
+        }
+    }
+}
+
+/// Complete transcript bytes. The adapter still has to validate the envelope,
+/// direction and kind before deciding whether this is a peer input.
+pub struct RemoteFrame<'a> {
+    // A host can keep a frame alongside its issuing seat without a
+    // self-reference. Keeping evidence never keeps the seat alive.
+    authority: Weak<Authority<'a>>,
+    receipt: String,
+    offset: u64,
+    body: String,
+}
+
+impl RemoteFrame<'_> {
+    pub fn data(&self) -> &[u8] {
+        self.body.as_bytes()
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Only call after durable, complete input acceptance at the destination.
+    pub fn commit(&self) -> Result<(), ReceiveError> {
+        let authority = self.authority.upgrade().ok_or(ReceiveError::Lost)?;
+        authority.with(|grant| {
+            require_live(&mut grant.window)?;
+            match (grant.invoke)(Action::Commit {
+                receipt: self.receipt.clone(),
+            })? {
+                Reply::Committed { receipt } if receipt == self.receipt => Ok(()),
+                _ => Err(ReceiveError::Unknown),
+            }
+        })
+    }
+}
+
+/// An ordinary-peer dispatcher. Own the receiver so no other reader can
+/// rotate a proof between a hint, a windowed presentation and host acceptance.
+/// A dispatcher retains no cursor files and never infers consumption from a read.
+pub struct RemoteInbox<'a> {
+    seat: RemoteReceiver<'a>,
+    pending: HashMap<String, Head<'a>>,
+}
+
+struct Head<'a> {
+    proof: RemoteFrame<'a>,
+    // Set only for the receiver's own output, or after an explicit commit.
+    // A lost reply must be reconciled before this contact is presented again.
+    committing: bool,
+}
+
+impl<'a> RemoteInbox<'a> {
+    fn live(&self) -> Result<Duration, ReceiveError> {
+        self.seat
+            .authority
+            .with(|grant| require_live(&mut grant.window))
+    }
+
+    /// Renew even when the host has pending input. A failed renewal retires
+    /// the dispatcher locally even if the server's outcome is unknown.
+    pub fn renew(&mut self) -> Result<(), ReceiveError> {
+        self.seat.renew()
+    }
+
+    pub fn release(self) -> Result<(), ReceiveError> {
+        self.seat.release()
+    }
+
+    fn observed<T>(&mut self, result: Result<T, ReceiveError>) -> Result<T, ReceiveError> {
+        if matches!(result, Err(ReceiveError::Lost | ReceiveError::Refused)) {
+            // Even previously cached inputs must no longer be presented.
+            self.seat.authority.with(|grant| {
+                grant.window.invalidate();
+                Ok(())
+            })?;
+        }
+        result
+    }
+
+    pub fn peers(
+        &mut self,
+        previous: &[String],
+        timeout_ms: u64,
+    ) -> Result<Vec<String>, ReceiveError> {
+        // A locally invalid wait says nothing about the server's authority.
+        check_wait(self.live()?, timeout_ms)?;
+        let result = self.seat.peers(previous, timeout_ms);
+        self.observed(result)
+    }
+
+    /// True when this contact can be inspected without displacing another
+    /// unconfirmed input. A full dispatcher can still serve all prior offers.
+    pub fn has_capacity_for(&self, peer: &str) -> bool {
+        has_room(&self.pending, peer)
+    }
+
+    fn finish(&mut self, peer: &str) -> Result<(), ReceiveError> {
+        self.live()?;
+        let head = self.pending.get_mut(peer).ok_or(ReceiveError::Lost)?;
+        head.committing = true;
+        let result = head.proof.commit();
+        self.observed(result)?;
+        self.pending.remove(peer);
+        Ok(())
+    }
+
+    /// Confirm only a previously returned, complete head. A mismatch has
+    /// no side effect, including when a caller names the next unread offset.
+    /// The offset correlates the offer locally. The server receives only
+    /// the original opaque proof, never a host-supplied cursor.
+    pub fn commit(&mut self, peer: &str, position: u64) -> Result<bool, ReceiveError> {
+        self.live()?;
+        if self
+            .pending
+            .get(peer)
+            .is_none_or(|h| h.proof.offset() != position)
+        {
+            return Ok(false);
+        }
+        self.finish(peer)?;
+        Ok(true)
+    }
+
+    /// Present at most one complete inbound record. Return the position even
+    /// on an empty scan. Consume one outbound frame per step so the dispatcher
+    /// can yield to renewals and other peers during continuous outbound traffic.
+    pub fn head(
+        &mut self,
+        peer: &str,
+        timeout_ms: u64,
+    ) -> Result<(u64, Option<&[u8]>), ReceiveError> {
+        check_wait(self.live()?, timeout_ms)?;
+        if self.pending.get(peer).is_some_and(|head| head.committing) {
+            self.finish(peer)?;
+            check_wait(self.live()?, timeout_ms)?;
+        }
+        if !self.has_capacity_for(peer) {
+            return Err(ReceiveError::Busy);
+        }
+        if !self.pending.contains_key(peer) {
+            // We have room. If the server does not, at least one proof was
+            // stranded by a lost read reply or a previous raw reader. Waiting
+            // cannot restore it. Retire this grant and rescan on a fresh one.
+            let result = self.seat.read_head(peer, timeout_ms, ReceiveError::Lost);
+            let (position, proof) = self.observed(result)?;
+            self.live()?;
+            let Some(proof) = proof else {
+                return Ok((position, None));
+            };
+            let (writer, _) =
+                super::receiver::ordinary_record([self.seat.actor(), peer], proof.data())
+                    .map_err(|_| ReceiveError::IncompatibleFrame)?;
+            self.pending.insert(
+                peer.to_owned(),
+                Head {
+                    proof,
+                    committing: writer == 0,
+                },
+            );
+            if writer == 0 {
+                self.finish(peer)?;
+                return Ok((position + 1, None));
+            }
+        }
+        self.live()?;
+        let head = self.pending.get(peer).ok_or(ReceiveError::Lost)?;
+        Ok((head.proof.offset(), Some(head.proof.data())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actor(name: &str) -> OperationContext {
+        let mut ctx = OperationContext::new("owner", "root", false, Some(name), false);
+        ctx.subject_type = "agent".into();
+        ctx.subject_id = Some(name.into());
+        ctx
+    }
+
+    fn execute(
+        kernel: &Kernel,
+        ctx: &OperationContext,
+        request: Request,
+    ) -> Result<Reply, ReceiveError> {
+        let result = kernel
+            .dispatch_rust_call_ctx(ctx, SERVICE, METHOD, &serde_json::to_vec(&request).unwrap())
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&result).unwrap()
+    }
+
+    #[test]
+    fn wait_must_leave_room_before_the_local_deadline() {
+        let remaining = Duration::from_millis(7);
+        assert_eq!(check_wait(remaining, 6), Ok(()));
+        assert_eq!(check_wait(remaining, 7), Err(ReceiveError::Busy));
+        assert_eq!(check_wait(remaining, 8), Err(ReceiveError::Busy));
+        assert_eq!(check_wait(remaining, u64::MAX), Err(ReceiveError::Refused));
+    }
+
+    #[test]
+    fn converting_to_an_inbox_never_revives_an_uncertain_renewal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let mut raw = RemoteReceiver::claim_with(|_, payload| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            match serde_json::from_slice::<Request>(payload).unwrap() {
+                Request::Claim {} => {
+                    Ok(serde_json::to_vec(&Ok::<_, ReceiveError>(Reply::Claimed {
+                        actor: "alice".into(),
+                        zone: "root".into(),
+                        handle: token(),
+                    }))
+                    .unwrap())
+                }
+                Request::Use {
+                    action: Action::Renew {},
+                    ..
+                } => Err(std::io::ErrorKind::TimedOut),
+                _ => panic!("retired receiver dispatched a new operation"),
+            }
+        })
+        .unwrap();
+        assert_eq!(raw.renew(), Err(ReceiveError::Unknown));
+        let mut inbox = raw.into_inbox();
+        assert_eq!(inbox.peers(&[], 0), Err(ReceiveError::Lost));
+        assert_eq!(inbox.head("bob", 0), Err(ReceiveError::Lost));
+        assert_eq!(inbox.renew(), Err(ReceiveError::Lost));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    // A successful operation at the service is insufficient if its reply is
+    // lost. Count wire calls so a refusal by the far end cannot mask a leak.
+    fn recorded<'a>(
+        calls: &'a Mutex<Vec<&'static str>>,
+        renew: impl Fn() -> Result<(), std::io::ErrorKind> + Send + Sync + 'a,
+    ) -> RemoteReceiver<'a> {
+        RemoteReceiver::claim_with(move |_, payload| -> Result<_, std::io::ErrorKind> {
+            let mut calls = calls.lock().unwrap();
+            let reply = match serde_json::from_slice::<Request>(payload).unwrap() {
+                Request::Claim {} => {
+                    calls.push("claim");
+                    Reply::Claimed {
+                        actor: "alice".into(),
+                        zone: "root".into(),
+                        handle: token(),
+                    }
+                }
+                Request::Use { action, .. } => match action {
+                    Action::Read { peer, .. } => {
+                        calls.push("read");
+                        Reply::Frame {
+                            offset: 0,
+                            receipt: token(),
+                            body: serde_json::json!({"from":peer,"to":"alice","body":"one"})
+                                .to_string(),
+                        }
+                    }
+                    Action::Renew {} => {
+                        calls.push("renew");
+                        drop(calls);
+                        renew()?;
+                        Reply::Renewed {}
+                    }
+                    Action::Commit { receipt } => {
+                        calls.push("commit");
+                        Reply::Committed { receipt }
+                    }
+                    Action::Peers { .. } => {
+                        calls.push("peers");
+                        Reply::Peers {
+                            peers: vec!["bob".into()],
+                        }
+                    }
+                    Action::Release {} => {
+                        calls.push("release");
+                        Reply::Released {}
+                    }
+                },
+            };
+            Ok(serde_json::to_vec(&Ok::<_, ReceiveError>(reply)).unwrap())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn uncertain_renewal_retires_raw_operations_and_outstanding_proofs() {
+        let calls = Mutex::new(Vec::new());
+        let mut raw = recorded(&calls, || Err(std::io::ErrorKind::TimedOut));
+        let frame = raw.next("bob", 0).unwrap().unwrap();
+        assert_eq!(raw.renew(), Err(ReceiveError::Unknown));
+        assert_eq!(frame.commit(), Err(ReceiveError::Lost));
+        assert_eq!(raw.peers(&[], 0), Err(ReceiveError::Lost));
+        assert!(matches!(raw.next("bob", 0), Err(ReceiveError::Lost)));
+        assert_eq!(raw.renew(), Err(ReceiveError::Lost));
+        raw.release().unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["claim", "read", "renew", "release"]
+        );
+    }
+
+    #[test]
+    fn inbox_handoff_retires_only_previous_proofs() {
+        let calls = Mutex::new(Vec::new());
+        let raw = recorded(&calls, || Ok(()));
+        let prior = raw.next("bob", 0).unwrap().unwrap();
+        // A scheduled commit could have upgraded the weak reference already
+        // but not yet entered the critical section when the handoff happens.
+        let delayed = prior.authority.upgrade().unwrap();
+        let mut inbox = raw.into_inbox();
+        assert_eq!(inbox.peers(&[], u64::MAX), Err(ReceiveError::Refused));
+        assert_eq!(prior.commit(), Err(ReceiveError::Lost));
+        drop(delayed);
+        assert!(!inbox.commit("bob", 0).unwrap());
+        assert_eq!(inbox.head("bob", 0).unwrap(), (0, Some(prior.data())));
+        inbox.renew().unwrap();
+        assert!(inbox.commit("bob", 0).unwrap());
+        assert_eq!(prior.commit(), Err(ReceiveError::Lost));
+        inbox.release().unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["claim", "read", "read", "renew", "commit", "release"]
+        );
+    }
+
+    #[test]
+    fn confirmed_renewal_keeps_the_raw_proof_and_nonblocking_limits() {
+        let calls = Mutex::new(Vec::new());
+        let mut raw = recorded(&calls, || Ok(()));
+        assert_eq!(raw.peers(&[], u64::MAX), Err(ReceiveError::Refused));
+        assert!(matches!(
+            raw.next("bob", u64::MAX),
+            Err(ReceiveError::Refused)
+        ));
+        let frame = raw.next("bob", 0).unwrap().unwrap();
+        raw.renew().unwrap();
+        frame.commit().unwrap();
+        raw.release().unwrap();
+        assert_eq!(frame.commit(), Err(ReceiveError::Lost));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["claim", "read", "renew", "commit", "release"]
+        );
+    }
+
+    #[test]
+    fn a_proof_cannot_run_during_a_renewal_that_later_loses_its_reply() {
+        use std::sync::mpsc;
+        let (entered, start) = mpsc::sync_channel(1);
+        let (finish, release) = mpsc::sync_channel(1);
+        let release = Mutex::new(release);
+        let calls = Mutex::new(Vec::new());
+        let mut raw = recorded(&calls, || {
+            entered.send(()).unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Err(std::io::ErrorKind::TimedOut)
+        });
+        let frame = raw.next("bob", 0).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let renewing = scope.spawn(|| raw.renew());
+            start.recv_timeout(Duration::from_secs(5)).unwrap();
+            let overlap = frame.commit();
+            finish.send(()).unwrap();
+            assert_eq!(renewing.join().unwrap(), Err(ReceiveError::Unknown));
+            assert_eq!(overlap, Err(ReceiveError::Busy));
+        });
+        assert_eq!(frame.commit(), Err(ReceiveError::Lost));
+        raw.release().unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["claim", "read", "renew", "release"]
+        );
+    }
+
+    #[test]
+    fn host_claim_uses_one_call_and_keeps_ambiguous_outcomes_unknown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for reply in [
+            Err(std::io::ErrorKind::TimedOut),
+            Ok(b"not a reply".to_vec()),
+            Ok(br#"{"Ok":{"claimed":{"handle":"bad"}}}"#.to_vec()),
+            Ok(br#"{"Ok":{"claimed":{"zone":"root","actor":"alice","handle":"bad"}}}"#.to_vec()),
+            Ok(serde_json::to_vec(&Ok::<_, ReceiveError>(Reply::Claimed {
+                actor: "../alice".into(),
+                zone: "root".into(),
+                handle: token(),
+            }))
+            .unwrap()),
+            Ok(serde_json::to_vec(&Ok::<_, ReceiveError>(Reply::Released {})).unwrap()),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let claim = RemoteReceiver::claim_with(|method, payload| {
+                assert_eq!(method, "a2a.receive_v1");
+                assert_eq!(payload, br#"{"claim":{}}"#);
+                calls.fetch_add(1, Ordering::SeqCst);
+                reply.clone()
+            });
+            assert!(matches!(claim, Err(ReceiveError::Unknown)));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn only_an_unaccounted_proof_limit_retires_the_dispatcher() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let raw = RemoteReceiver::claim_with(|_, payload| -> Result<_, ()> {
+            let reply = match serde_json::from_slice::<Request>(payload).unwrap() {
+                Request::Claim {} => Ok(Reply::Claimed {
+                    actor: "alice".into(),
+                    zone: "root".into(),
+                    handle: token(),
+                }),
+                Request::Use {
+                    action: Action::Read { peer, .. },
+                    ..
+                } => {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    match peer.as_str() {
+                        "busy" => Err(ReceiveError::Busy),
+                        "full" => Ok(Reply::PendingLimit {}),
+                        "lost-response" => return Err(()),
+                        _ => Ok(Reply::Frame {
+                            offset: 0,
+                            receipt: token(),
+                            body: serde_json::json!({"from":peer,"to":"alice","body":"one"})
+                                .to_string(),
+                        }),
+                    }
+                }
+                Request::Use {
+                    action: Action::Release {},
+                    ..
+                } => Ok(Reply::Released {}),
+                _ => panic!("unexpected call after dispatcher retirement"),
+            };
+            Ok(serde_json::to_vec(&reply).unwrap())
+        })
+        .unwrap();
+        assert!(matches!(raw.next("full", 0), Err(ReceiveError::Busy)));
+        let mut inbox = raw.into_inbox();
+        assert_eq!(inbox.head("busy", 0), Err(ReceiveError::Busy));
+        assert!(inbox.head("bob", 0).unwrap().1.is_some());
+        assert_eq!(inbox.head("lost-response", 0), Err(ReceiveError::Unknown));
+        assert!(inbox.head("bob", 0).unwrap().1.is_some());
+        assert!(inbox.has_capacity_for("full"));
+        assert_eq!(inbox.head("full", 0), Err(ReceiveError::Lost));
+        assert_eq!(inbox.head("bob", 0), Err(ReceiveError::Lost));
+        assert_eq!(inbox.commit("bob", 0), Err(ReceiveError::Lost));
+        assert_eq!(inbox.renew(), Err(ReceiveError::Lost));
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        inbox.release().unwrap();
+    }
+
+    #[test]
+    fn locally_full_dispatcher_defers_only_new_contacts() {
+        let calls = Mutex::new(Vec::new());
+        let mut inbox = recorded(&calls, || Ok(())).into_inbox();
+        let (_, bytes) = inbox.head("bob", 0).unwrap();
+        let bytes = bytes.unwrap().to_vec();
+        for n in 1..MAX_PENDING {
+            assert!(inbox.head(&format!("peer{n}"), 0).unwrap().1.is_some());
+        }
+        assert!(inbox.has_capacity_for("bob"));
+        assert!(!inbox.has_capacity_for("carol"));
+        assert_eq!(inbox.head("carol", 0), Err(ReceiveError::Busy));
+        assert_eq!(inbox.head("bob", 0).unwrap(), (0, Some(bytes.as_slice())));
+        assert!(inbox.commit("bob", 0).unwrap());
+        assert!(inbox.has_capacity_for("carol"));
+        inbox.release().unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.iter().filter(|call| **call == "read").count(),
+            MAX_PENDING
+        );
+        assert_eq!(&calls[MAX_PENDING + 1..], ["commit", "release"]);
+    }
+
+    #[test]
+    fn only_authenticated_dispatch_can_claim_and_never_for_a_named_target() {
+        let no_auth = Arc::new(Kernel::new());
+        no_auth
+            .bring_up_services(vec![crate::service_decl(false)])
+            .unwrap();
+        let ctx = actor("alice");
+        let claim = br#"{"claim":{}}"#;
+        assert!(no_auth
+            .dispatch_rust_call_ctx(&ctx, SERVICE, METHOD, claim)
+            .is_none());
+        let kernel = Arc::new(Kernel::new());
+        kernel
+            .bring_up_services(vec![crate::service_decl(true)])
+            .unwrap();
+        assert!(matches!(
+            kernel.dispatch_rust_call(SERVICE, METHOD, claim, &ctx),
+            Some(Err(RustCallError::NotFound))
+        ));
+        for payload in [
+            r#"{"claim":{"actor":"alice"}}"#,
+            r#"{"use":{"handle":"x","action":{"commit":{"receipt":"old","next_offset":90}}}}"#,
+            r#"{"use":{"handle":"x","action":{"read":{"peer":"bob","timeout_ms":0,"path":"/other"}}}}"#,
+        ] {
+            assert!(matches!(
+                kernel.dispatch_rust_call_ctx(&ctx, SERVICE, METHOD, payload.as_bytes()),
+                Some(Err(RustCallError::InvalidArgument(_)))
+            ));
+        }
+        let mut invalid = vec![ctx; 9];
+        invalid[0].agent_id = None;
+        invalid[1].subject_id = Some("other".into());
+        invalid[2].is_system = true;
+        invalid[3].trust_domain = Some("external".into());
+        invalid[4].subject_type = "user".into();
+        invalid[5].subject_id = None;
+        invalid[6].user_id.clear();
+        invalid[7].agent_id = Some("../alice".into());
+        invalid[7].subject_id = invalid[7].agent_id.clone();
+        invalid[8] = OperationContext::new("owner", "root", false, Some("alice"), false);
+        for caller in invalid {
+            assert!(matches!(
+                Receiver::claim(&kernel, &caller, TTL),
+                Err(KernelError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                kernel.dispatch_rust_call_ctx(&caller, SERVICE, METHOD, claim),
+                Some(Err(RustCallError::PermissionDenied(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn leaked_handles_cannot_renew_release_or_commit_as_another_identity() {
+        let kernel = Arc::new(Kernel::new());
+        kernel.vfs_router_arc().add_mount("/", "root", None, false);
+        kernel
+            .bring_up_services(vec![crate::service_decl(true)])
+            .unwrap();
+        let alice = actor("alice");
+        let Ok(Reply::Claimed {
+            handle,
+            actor: claimed,
+            zone,
+        }) = execute(&kernel, &alice, Request::Claim {})
+        else {
+            panic!("claim failed")
+        };
+        assert_eq!(claimed, "alice");
+        assert_eq!(zone, "root");
+        let invoke = |ctx: &OperationContext, action| {
+            execute(
+                &kernel,
+                ctx,
+                Request::Use {
+                    handle: handle.clone(),
+                    action,
+                },
+            )
+        };
+        let mut other_owner = actor("alice");
+        other_owner.user_id = "another".into();
+        let mut other_zone = actor("alice");
+        other_zone.zone_id = "another".into();
+        for caller in [actor("bob"), other_owner, other_zone] {
+            for action in [
+                Action::Renew {},
+                Action::Release {},
+                Action::Commit {
+                    receipt: "unknown".into(),
+                },
+                Action::Read {
+                    peer: "bob".into(),
+                    timeout_ms: 0,
+                },
+                Action::Peers {
+                    previous: vec![],
+                    timeout_ms: 0,
+                },
+            ] {
+                assert!(matches!(
+                    invoke(&caller, action),
+                    Err(ReceiveError::Refused)
+                ));
+            }
+        }
+        assert!(matches!(
+            invoke(
+                &alice,
+                Action::Commit {
+                    receipt: "fake".into()
+                }
+            ),
+            Err(ReceiveError::Lost)
+        ));
+        assert!(matches!(
+            invoke(&alice, Action::Renew {}),
+            Ok(Reply::Renewed {})
+        ));
+        assert!(matches!(
+            invoke(&alice, Action::Release {}),
+            Ok(Reply::Released {})
+        ));
+        assert!(matches!(
+            invoke(&alice, Action::Renew {}),
+            Err(ReceiveError::Lost)
+        ));
+    }
+}

@@ -111,20 +111,90 @@ impl Kernel {
     /// sys_watch — block until a file event matching the pattern arrives, or timeout.
     /// Tier 1 syscall (inotify equivalent). Returns matching FileEvent or None on timeout.
     pub fn sys_watch(&self, pattern: &str, timeout_ms: u64) -> Option<FileEvent> {
-        if self
+        self.watch_with_recheck(pattern, timeout_ms, || None::<()>)
+            .continue_value()
+            .flatten()
+    }
+
+    /// Embedded form of the same one-shot watch. Re-read authorized state
+    /// after registration and before sleeping, without any registry mutex
+    /// held. Return Some(value) to finish immediately, including on an error
+    /// reading state. Otherwise wait for a hint under the original deadline.
+    /// A caller must reconcile durable state again after a wake or timeout.
+    pub fn watch_with_recheck<T>(
+        &self,
+        pattern: &str,
+        timeout_ms: u64,
+        recheck: impl FnOnce() -> Option<T>,
+    ) -> std::ops::ControlFlow<T, Option<FileEvent>> {
+        let stream = self
             .sys_stat(pattern, contracts::ROOT_ZONE_ID)
-            .is_some_and(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
-        {
-            let key = self.stream_address(pattern, contracts::ROOT_ZONE_ID).key();
-            return self
+            .filter(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
+            .map(|_| self.stream_address(pattern, contracts::ROOT_ZONE_ID));
+        let watch = match &stream {
+            Some(address) => self
                 .file_watches
-                .wait_for_event(&key, timeout_ms)
-                .map(|mut event| {
-                    event.path = pattern.to_owned();
-                    event
-                });
+                .arm_stream(&address.zone, &address.path, timeout_ms),
+            None => self.file_watches.arm(pattern, timeout_ms),
+        };
+        let mut event = watch.wait_with_recheck(recheck)?;
+        if let (Some(_), Some(event)) = (stream, event.as_mut()) {
+            event.path = pattern.to_owned();
         }
-        self.file_watches.wait_for_event(pattern, timeout_ms)
+        std::ops::ControlFlow::Continue(event)
+    }
+
+    /// Scoped form of the one-shot watch for newly published child metadata.
+    /// The directory need not have an inode yet. Authorize the literal name,
+    /// arm in its owning zone and recheck before parking. A hint never names
+    /// a child or authorizes a read. Reconcile on wake, timeout and reconnect.
+    pub fn watch_directory_with_recheck<T>(
+        &self,
+        directory: &str,
+        ctx: &OperationContext,
+        timeout_ms: u64,
+        recheck: impl FnOnce() -> Option<T>,
+    ) -> Result<std::ops::ControlFlow<T, bool>, super::KernelError> {
+        use super::{KernelError, StreamAddress};
+        let resolve = || {
+            Self::validate_metadata_access(directory, ctx)?;
+            let route = self
+                .vfs_router
+                .try_route(directory, &ctx.zone_id)
+                .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?
+                .ok_or_else(|| {
+                    KernelError::NotCommitted("watch directory is not mounted".into())
+                })?;
+            self.check_metadata_permission_at(
+                directory,
+                Some(&route),
+                crate::Permission::Read,
+                ctx,
+            )?;
+            Ok::<_, KernelError>(StreamAddress::from_route(
+                directory,
+                &ctx.zone_id,
+                Some(&route),
+            ))
+        };
+        let address = resolve()?;
+        let watch =
+            self.file_watches
+                .arm_directory(address.zone.clone(), address.path.clone(), timeout_ms);
+        let outcome = watch.wait_with_recheck(recheck);
+        let current = resolve()?;
+        if current.zone != address.zone || current.path != address.path {
+            return Err(KernelError::NotCommitted(
+                "watch directory was remounted".into(),
+            ));
+        }
+        Ok(outcome.map_continue(|hint| hint.is_some()))
+    }
+
+    /// Signal only the directory waiters for this applied, zone-local key.
+    /// Do not resolve mounts, read metadata or run hooks on the apply thread.
+    pub fn wake_directory_waiters_in_zone(&self, key: &str, zone: &str) {
+        self.file_watches.notify_publication(zone, key);
     }
 
     /// Wake any `sys_watch` parked on `path` — one of the two replica-side
@@ -151,8 +221,17 @@ impl Kernel {
     /// on the path. Cheap when no watcher matches (single RwLock read +
     /// iter filter).
     pub fn wake_file_watch(&self, path: &str) {
-        self.file_watches
-            .notify_match(&FileEvent::new(FileEventType::FileWrite, path));
+        self.wake_file_watch_in_zone(path, contracts::ROOT_ZONE_ID);
+    }
+
+    pub(super) fn wake_file_watch_in_zone(&self, path: &str, zone: &str) {
+        // Avoid allocating an event ID, timestamp and path on unwatched writes.
+        if self.file_watches.len() == 0 {
+            return;
+        }
+        let mut event = FileEvent::new(FileEventType::FileWrite, path);
+        event.zone_id = Some(zone.to_owned());
+        self.file_watches.notify_match(&event);
     }
 
     /// Wake any `StreamReadAt`-blocking reader parked on the DT_STREAM at
@@ -182,7 +261,185 @@ impl Kernel {
         }
         .key();
         self.stream_manager.wake_waiters(&key);
-        self.file_watches
-            .notify_match(&FileEvent::new(FileEventType::FileWrite, &key));
+        self.wake_file_watch_in_zone(path, zone);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::syscall::KernelSyscall;
+    use std::time::{Duration, Instant};
+
+    fn watch_during(k: &Kernel, pattern: &str, mutate: impl FnOnce()) -> FileEvent {
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| k.sys_watch(pattern, 5000).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while k.file_watches.len() == 0 {
+                assert!(Instant::now() < deadline, "watch never registered");
+                std::thread::yield_now();
+            }
+            mutate();
+            let event = watcher.join().unwrap();
+            assert_eq!(k.file_watches.len(), 0);
+            event
+        })
+    }
+
+    #[test]
+    fn watch_index_only_wakes_for_a_committed_new_link() {
+        let k = Kernel::new();
+        let ctx = OperationContext::new("owner", "root", false, None, true);
+        let link = |path, target| k.setattr_create_link(path, &ctx, target);
+        assert!(link("/index/old", "/objects/1").unwrap().created);
+        let event = watch_during(&k, "/index/*", || {
+            assert!(!link("/index/old", "/objects/1").unwrap().created);
+            assert!(link("/index/old", "/objects/2").is_err());
+            assert!(link("/index/bad", "relative").is_err());
+            assert!(link("/elsewhere/other", "/objects/3").unwrap().created);
+            assert!(link("/index/new", "/objects/4").unwrap().created);
+        });
+        assert_eq!(event.path(), "/index/new");
+        assert_eq!(event.zone_id.as_deref(), Some("root"));
+        assert_eq!(event.event_type, FileEventType::MetadataChange);
+    }
+
+    #[test]
+    fn index_recheck_closes_both_sides_of_the_registration_gap() {
+        use std::ops::ControlFlow;
+
+        let k = Kernel::new();
+        let ctx = OperationContext::new("owner", "root", false, None, true);
+        assert!(k.sys_stat("/index/a", "root").is_none());
+        // Created between the first scan and registration. No event is cached.
+        k.setattr_create_link("/index/a", &ctx, "/objects/a")
+            .unwrap();
+        let early = k.watch_with_recheck("/index/*", 0, || {
+            assert_eq!(k.file_watches.len(), 1);
+            k.sys_stat("/index/a", "root")
+                .and_then(|entry| entry.link_target)
+        });
+        assert_eq!(early.break_value().as_deref(), Some("/objects/a"));
+        assert_eq!(k.file_watches.len(), 0);
+
+        // Created after a negative recheck but before actually parking.
+        let during = k.watch_with_recheck("/index/*", 0, || {
+            assert!(k.sys_stat("/index/b", "root").is_none());
+            k.setattr_create_link("/index/b", &ctx, "/objects/b")
+                .unwrap();
+            None::<()>
+        });
+        assert!(matches!(during, ControlFlow::Continue(Some(event)) if event.path() == "/index/b"));
+        assert_eq!(k.file_watches.len(), 0);
+    }
+
+    #[test]
+    fn directory_watch_is_literal_authorized_and_rechecked_after_a_remount() {
+        let k = Kernel::new();
+        let router = k.vfs_router_arc();
+        router.add_mount("/", "root", None, false);
+        let ctx = OperationContext::new("owner", "root", false, Some("a"), false);
+        let dir = "/index/[a]";
+        let watch = |run: &dyn Fn()| {
+            k.watch_directory_with_recheck(dir, &ctx, 0, || {
+                run();
+                None::<()>
+            })
+        };
+        let unrelated = watch(&|| {
+            k.wake_directory_waiters_in_zone("/index/[a]/b", "other");
+            k.wake_directory_waiters_in_zone("/index/a/b", "root");
+            k.wake_directory_waiters_in_zone("/index/[a]/b/c", "root");
+            k.wake_directory_waiters_in_zone("/index/[a]/", "root");
+        })
+        .unwrap();
+        assert_eq!(unrelated.continue_value(), Some(false));
+        let local = watch(&|| {
+            k.setattr_create_link("/index/[a]/b", &ctx, "/objects/b")
+                .unwrap();
+        })
+        .unwrap();
+        assert_eq!(local.continue_value(), Some(true));
+        let unchanged = watch(&|| {
+            assert!(
+                !k.setattr_create_link("/index/[a]/b", &ctx, "/objects/b")
+                    .unwrap()
+                    .created
+            );
+            assert!(k
+                .setattr_create_link("/index/[a]/b", &ctx, "/objects/c")
+                .is_err());
+        })
+        .unwrap();
+        assert_eq!(unchanged.continue_value(), Some(false));
+        assert!(k
+            .watch_directory_with_recheck::<()>("/__sys__/locks", &ctx, 0, || panic!(
+                "unauthorized recheck"
+            ))
+            .is_err());
+        let replaced = watch(&|| {
+            router.add_federation_mount("/index", "root", None, "other", "/index", false);
+        });
+        assert!(matches!(
+            replaced,
+            Err(super::super::KernelError::NotCommitted(_))
+        ));
+        assert_eq!(k.file_watches.len(), 0);
+    }
+
+    #[test]
+    fn resolved_stream_watch_matches_only_its_zone_and_literal_path() {
+        let k = Kernel::new();
+        k.vfs_router_arc().add_mount("/", "root", None, false);
+        let path = "/objects/messages[1]";
+        k.create_stream(path, 65_536).unwrap();
+        let wrong = k.watch_with_recheck(path, 0, || {
+            k.wake_stream_waiters_in_zone(path, "other");
+            k.wake_stream_waiters_in_zone("/objects/messages1", "root");
+            None::<()>
+        });
+        assert!(matches!(wrong, std::ops::ControlFlow::Continue(None)));
+        let right = k
+            .watch_with_recheck(path, 0, || {
+                k.wake_stream_waiters_in_zone(path, "root");
+                None::<()>
+            })
+            .continue_value()
+            .flatten()
+            .unwrap();
+        assert_eq!(right.path(), path);
+        assert_eq!(right.zone_id.as_deref(), Some("root"));
+        // A pre-inode pattern retains the legacy path notification.
+        let before = k
+            .watch_with_recheck("/pending/*", 0, || {
+                k.wake_stream_waiters_in_zone("/pending/new", "other");
+                None::<()>
+            })
+            .continue_value()
+            .flatten()
+            .unwrap();
+        assert_eq!(before.path(), "/pending/new");
+        assert_eq!(before.zone_id.as_deref(), Some("other"));
+        assert_eq!(k.file_watches.len(), 0);
+    }
+
+    #[test]
+    fn watch_local_stream_wakes_on_both_write_paths() {
+        let k = Kernel::new();
+        k.vfs_router_arc().add_mount("/", "root", None, false);
+        let path = "/objects/messages";
+        k.create_stream(path, 64 * 1024).unwrap();
+        let ctx = OperationContext::new("test", "root", true, None, true);
+        for via_syscall in [true, false] {
+            let event = watch_during(&k, path, || {
+                if via_syscall {
+                    KernelSyscall::sys_write(&k, path, &ctx, b"frame", 0).unwrap();
+                } else {
+                    k.stream_write_nowait(path, b"frame", &ctx).unwrap();
+                }
+            });
+            assert_eq!(event.path(), path);
+            assert_eq!(event.event_type, FileEventType::FileWrite);
+        }
     }
 }

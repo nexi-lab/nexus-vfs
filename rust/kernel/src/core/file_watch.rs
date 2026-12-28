@@ -6,10 +6,10 @@
 //! In-tree Rust callers (sudocode `spawn_task`, the matrix-adapter
 //! `/sync` long-poll fallback, managed-agent watch use cases) reach
 //! the registry through the `sys_watch(pattern, timeout)` syscall:
-//! [`Self::wait_for_event`] registers a temporary watch with a
-//! `WatchNotify` backing, parks the caller on a condition variable
-//! until a matching event arrives or the timeout fires, and
-//! unregisters the temp watch on return. [`Self::notify_match`]
+//! [`FileWatchRegistry::arm`] registers a temporary watch before the
+//! state recheck. [`ArmedWatch::wait`] parks until a matching event
+//! or timeout. Dropping the watch always unregisters it.
+//! [`FileWatchRegistry::notify_match`]
 //! (called from `dispatch_observers` on every mutation) wakes
 //! blocked waiters whose pattern matches.
 
@@ -26,21 +26,47 @@ use crate::dispatch::FileEvent;
 /// the waiter has actually parked on the condvar, so a notify racing
 /// in just after registration isn't dropped on the floor.
 ///
-/// Lifetime is scoped to a single `wait_for_event` call — on return,
+/// Lifetime is scoped to a single armed watch. On return,
 /// the temp watch is unregistered and any unconsumed events are
 /// dropped along with the [`WatchNotify`].
 struct WatchNotify {
-    inbox: Mutex<Vec<FileEvent>>,
+    // One-shot semantics need at most one event even during an append burst.
+    inbox: Mutex<Option<FileEvent>>,
     condvar: Condvar,
+}
+
+enum WatchTarget {
+    Pattern(GlobMatcher),
+    Stream { zone: String, path: String },
+    // Direct child publications are routed by their owning zone, independently
+    // of the legacy glob namespace. The waiter only receives a rescan hint.
+    Directory { zone: String, path: String },
+}
+
+impl WatchTarget {
+    fn pattern(pattern: &str) -> Self {
+        let glob =
+            Glob::new(pattern).unwrap_or_else(|_| Glob::new(&globset::escape(pattern)).unwrap());
+        Self::Pattern(glob.compile_matcher())
+    }
+
+    fn matches(&self, event: &FileEvent) -> bool {
+        match self {
+            Self::Pattern(glob) => glob.is_match(event.path()),
+            Self::Directory { .. } => false,
+            Self::Stream { zone, path } => {
+                zone == event.zone_id.as_deref().unwrap_or(contracts::ROOT_ZONE_ID)
+                    && path == event.path()
+            }
+        }
+    }
 }
 
 /// A registered file watch entry.
 struct WatchEntry {
     id: u64,
-    #[allow(dead_code)]
-    pattern: String,
-    matcher: GlobMatcher,
-    /// Notification channel populated by [`FileWatchRegistry::wait_for_event`]
+    target: WatchTarget,
+    /// Notification channel populated by [`FileWatchRegistry::arm`]
     /// at temp-watch registration time. The `dispatch_observers` push
     /// path uses this to wake the parked waiter.
     notify: Arc<WatchNotify>,
@@ -60,18 +86,9 @@ impl FileWatchRegistry {
         }
     }
 
-    fn register_with_notify(&self, pattern: &str, notify: Arc<WatchNotify>) -> u64 {
+    fn register_with_notify(&self, target: WatchTarget, notify: Arc<WatchNotify>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        // Build glob matcher — fallback to literal match if glob parse fails
-        let matcher = Glob::new(pattern)
-            .unwrap_or_else(|_| Glob::new(&globset::escape(pattern)).unwrap())
-            .compile_matcher();
-        self.watches.write().push(WatchEntry {
-            id,
-            pattern: pattern.to_string(),
-            matcher,
-            notify,
-        });
+        self.watches.write().push(WatchEntry { id, target, notify });
         id
     }
 
@@ -87,15 +104,14 @@ impl FileWatchRegistry {
     }
 
     /// Number of registered watches.
-    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
         self.watches.read().len()
     }
 
-    /// Notify every blocking `wait_for_event` waiter whose pattern
+    /// Notify every armed waiter whose pattern
     /// matches `event.path`. Called by the kernel's
     /// `dispatch_observers` (observability.rs) on every successful
-    /// mutation, so any thread parked in [`Self::wait_for_event`]
+    /// mutation, so any thread parked in [`ArmedWatch::wait`]
     /// wakes within a single mutation latency.
     ///
     /// Snapshot-then-drop-lock pattern — collect `Arc<WatchNotify>`
@@ -104,79 +120,136 @@ impl FileWatchRegistry {
     /// `Mutex::lock` on `WatchNotify::inbox` would deadlock with a
     /// concurrent `register_with_notify` writer.
     pub(crate) fn notify_match(&self, event: &FileEvent) {
-        let path = event.path();
+        self.notify_where(|target| target.matches(event), || event.clone());
+    }
+
+    /// The applied key is zone-local. Never send it to a legacy glob, which
+    /// matches a visible spelling and does not carry a caller's zone.
+    pub(crate) fn notify_publication(&self, zone: &str, key: &str) {
+        let Some((parent, leaf)) = key.rsplit_once('/') else {
+            return;
+        };
+        if !key.starts_with('/') || leaf.is_empty() {
+            return;
+        }
+        let parent = if parent.is_empty() { "/" } else { parent };
+        self.notify_where(
+            |target| matches!(target, WatchTarget::Directory { zone: z, path } if z == zone && path == parent),
+            || FileEvent::with_zone(crate::dispatch::FileEventType::MetadataChange, parent, zone),
+        );
+    }
+
+    fn notify_where(
+        &self,
+        matches: impl Fn(&WatchTarget) -> bool,
+        event: impl FnOnce() -> FileEvent,
+    ) {
         let notifies: Vec<Arc<WatchNotify>> = {
             let guard = self.watches.read();
             guard
                 .iter()
-                .filter(|w| w.matcher.is_match(path))
+                .filter(|w| matches(&w.target))
                 .map(|w| Arc::clone(&w.notify))
                 .collect()
         };
+        if notifies.is_empty() {
+            return;
+        }
+        let event = event();
         for notify in notifies {
-            notify.inbox.lock().push(event.clone());
-            notify.condvar.notify_one();
+            let mut inbox = notify.inbox.lock();
+            if inbox.is_none() {
+                *inbox = Some(event.clone());
+                notify.condvar.notify_one();
+            }
         }
     }
 
-    /// Block until a file event matching `pattern` fires, or
-    /// `timeout_ms` elapses.
-    ///
-    /// `timeout_ms == 0` is a non-blocking try — returns immediately
-    /// with whatever's already in the freshly-armed inbox (always
-    /// `None` because the temporary watch was just registered).
-    /// Callers that want unbounded blocking pass a large timeout
-    /// (e.g. `u64::MAX / 2`); there's no separate sentinel for
-    /// "wait forever" because every real caller has some upper
-    /// bound (matrix `/sync` 30s default, sudocode `spawn_task`'s
-    /// poll interval, …).
-    ///
-    /// Cleanup is unconditional — the temporary watch is
-    /// unregistered on every return path (event arrival, timeout,
-    /// or panic via the implicit drop) so leaked watch entries
-    /// can't accumulate.
-    pub(crate) fn wait_for_event(&self, pattern: &str, timeout_ms: u64) -> Option<FileEvent> {
+    /// Register before the caller rechecks current state. Dropping the guard
+    /// unregisters on all exits, including a failed check or unwinding.
+    pub(crate) fn arm(&self, pattern: &str, timeout_ms: u64) -> ArmedWatch<'_> {
+        self.arm_target(WatchTarget::pattern(pattern), timeout_ms)
+    }
+
+    /// A resolved stream is an exact resource, including when its name contains
+    /// glob metacharacters. No path-only wake from another zone may match it.
+    pub(crate) fn arm_stream(&self, zone: &str, path: &str, timeout_ms: u64) -> ArmedWatch<'_> {
+        self.arm_target(
+            WatchTarget::Stream {
+                zone: zone.to_owned(),
+                path: path.to_owned(),
+            },
+            timeout_ms,
+        )
+    }
+
+    pub(crate) fn arm_directory(
+        &self,
+        zone: String,
+        path: String,
+        timeout_ms: u64,
+    ) -> ArmedWatch<'_> {
+        self.arm_target(WatchTarget::Directory { zone, path }, timeout_ms)
+    }
+
+    fn arm_target(&self, target: WatchTarget, timeout_ms: u64) -> ArmedWatch<'_> {
         let notify = Arc::new(WatchNotify {
-            inbox: Mutex::new(Vec::new()),
+            inbox: Mutex::new(None),
             condvar: Condvar::new(),
         });
-        let watch_id = self.register_with_notify(pattern, Arc::clone(&notify));
-
-        // RAII guard so the temporary watch is unregistered even
-        // on the panic path. Functionally equivalent to a defer
-        // block in Go.
-        struct UnregisterOnDrop<'a> {
-            registry: &'a FileWatchRegistry,
-            id: u64,
-        }
-        impl Drop for UnregisterOnDrop<'_> {
-            fn drop(&mut self) {
-                self.registry.unregister(self.id);
-            }
-        }
-        let _guard = UnregisterOnDrop {
-            registry: self,
-            id: watch_id,
-        };
-
+        let id = self.register_with_notify(target, Arc::clone(&notify));
         let timeout = Duration::from_millis(timeout_ms);
-        let deadline = Instant::now().checked_add(timeout);
+        ArmedWatch {
+            registry: self,
+            id,
+            notify,
+            timeout,
+            deadline: Instant::now().checked_add(timeout),
+        }
+    }
+}
 
-        let mut inbox = notify.inbox.lock();
+pub(crate) struct ArmedWatch<'a> {
+    registry: &'a FileWatchRegistry,
+    id: u64,
+    notify: Arc<WatchNotify>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+}
+
+impl Drop for ArmedWatch<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister(self.id);
+    }
+}
+
+impl ArmedWatch<'_> {
+    pub(crate) fn wait_with_recheck<T>(
+        self,
+        check: impl FnOnce() -> Option<T>,
+    ) -> std::ops::ControlFlow<T, Option<FileEvent>> {
+        if let Some(ready) = check() {
+            return std::ops::ControlFlow::Break(ready);
+        }
+        std::ops::ControlFlow::Continue(self.wait())
+    }
+
+    /// A zero timeout still observes an event delivered during the recheck.
+    pub(crate) fn wait(self) -> Option<FileEvent> {
+        let Self {
+            deadline, timeout, ..
+        } = self;
+        let mut inbox = self.notify.inbox.lock();
         // Spurious-wake-tolerant loop: parking_lot's `wait_for`
         // can return early without a notify, so we re-check the
         // inbox + remaining-timeout each iteration. Returns the
-        // first event (FIFO); additional events that fired while
-        // we were parked are dropped when the `UnregisterOnDrop`
-        // guard tears down the temp watch on return. Callers that
+        // first event. Additional events coalesce. Callers that
         // need to consume successive events re-arm with another
         // `sys_watch` call — each call is its own independent
         // one-shot window with a fresh inbox.
         loop {
-            if let Some(first) = inbox.first() {
-                let event = first.clone();
-                inbox.remove(0);
-                return Some(event);
+            if inbox.is_some() {
+                return inbox.take();
             }
             let remaining = match deadline {
                 Some(d) => d.checked_duration_since(Instant::now())?,
@@ -185,8 +258,8 @@ impl FileWatchRegistry {
             if remaining.is_zero() {
                 return None;
             }
-            let wake = notify.condvar.wait_for(&mut inbox, remaining);
-            if wake.timed_out() && inbox.is_empty() {
+            let wake = self.notify.condvar.wait_for(&mut inbox, remaining);
+            if wake.timed_out() && inbox.is_none() {
                 return None;
             }
         }
@@ -236,7 +309,8 @@ mod tests {
         );
 
         let event = registry
-            .wait_for_event("/proc/p1/status", 5_000)
+            .arm("/proc/p1/status", 5_000)
+            .wait()
             .expect("notify should have woken the waiter");
         assert_eq!(event.path(), "/proc/p1/status");
         waker.join().unwrap();
@@ -246,9 +320,25 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_watch_retains_only_the_first_matching_event() {
+        let registry = FileWatchRegistry::new();
+        let notify = Arc::new(WatchNotify {
+            inbox: Mutex::new(None),
+            condvar: Condvar::new(),
+        });
+        let id =
+            registry.register_with_notify(WatchTarget::pattern("/index/*"), Arc::clone(&notify));
+        for path in ["/index/first", "/index/second", "/index/third"] {
+            registry.notify_match(&FileEvent::new(FileEventType::FileWrite, path));
+        }
+        assert_eq!(notify.inbox.lock().as_ref().unwrap().path(), "/index/first");
+        assert!(registry.unregister(id));
+    }
+
+    #[test]
     fn wait_for_event_returns_none_on_timeout() {
         let registry = FileWatchRegistry::new();
-        let result = registry.wait_for_event("/proc/p1/status", 50);
+        let result = registry.arm("/proc/p1/status", 50).wait();
         assert!(result.is_none());
         // Cleanup: temporary watch dropped on return.
         assert_eq!(registry.len(), 0);
@@ -258,7 +348,7 @@ mod tests {
     fn wait_for_event_zero_timeout_is_non_blocking() {
         let registry = FileWatchRegistry::new();
         let started = Instant::now();
-        let result = registry.wait_for_event("/proc/p1/status", 0);
+        let result = registry.arm("/proc/p1/status", 0).wait();
         // Should return immediately (well under the 50ms a real
         // condvar wait would take). Allow generous slack for slow
         // CI runners.
@@ -279,7 +369,8 @@ mod tests {
         );
 
         let event = registry
-            .wait_for_event("/proc/p1/status", 5_000)
+            .arm("/proc/p1/status", 5_000)
+            .wait()
             .expect("only the matching path should wake the waiter");
         assert_eq!(event.path(), "/proc/p1/status");
         waker.join().unwrap();

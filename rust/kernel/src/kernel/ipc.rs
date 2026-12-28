@@ -217,9 +217,26 @@ impl Kernel {
             }
             Ok(())
         })?;
-        self.stream_manager
-            .write_nowait(&address.key(), replacement.as_deref().unwrap_or(data))
+        self.append_authorized_frame(&address, replacement.as_deref().unwrap_or(data), None)
+            .map(|receipt| receipt.offset as usize)
             .map_err(stream_mgr_err)
+    }
+
+    /// Both write entry points have already authorized and stamped the frame.
+    /// StreamManager wakes blocking reads. A watch uses a separate registry,
+    /// keyed exactly as it is on replica apply. Wakeups may coalesce or repeat.
+    pub(super) fn append_authorized_frame(
+        &self,
+        address: &super::StreamAddress,
+        data: &[u8],
+        request: Option<[u8; 32]>,
+    ) -> Result<crate::meta_store::StreamAppend, crate::stream_manager::StreamManagerError> {
+        let key = address.key();
+        let receipt = self.stream_manager.write_frame(&key, data, request)?;
+        if !receipt.replayed {
+            self.wake_file_watch_in_zone(&address.path, &address.zone);
+        }
+        Ok(receipt)
     }
 
     /// A [`StreamSink`] that appends as `ctx`, for a producer outside this

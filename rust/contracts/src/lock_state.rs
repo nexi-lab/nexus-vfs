@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,61 @@ impl HolderInfo {
     /// The expiry second itself is already available to a new holder.
     pub fn is_unexpired_at(&self, now_secs: u64) -> bool {
         self.expires_at > now_secs
+    }
+}
+
+/// Local upper bound for reusing an exclusive lease without a round trip.
+/// Start this before requesting the grant or renewal. It never authorizes
+/// storage mutations, which must verify the live holder independently.
+pub struct LeaseWindow {
+    started: Instant,
+    wall: SystemTime,
+    last_wall: SystemTime,
+    duration: Duration,
+}
+
+impl LeaseWindow {
+    pub fn start(ttl_secs: u32) -> Self {
+        Self::at(Instant::now(), SystemTime::now(), ttl_secs)
+    }
+
+    fn at(started: Instant, wall: SystemTime, ttl_secs: u32) -> Self {
+        Self {
+            started,
+            wall,
+            last_wall: wall,
+            // The authority adds the TTL to a whole Unix second. Admission
+            // can fall just before the next tick, on a different machine.
+            duration: Duration::from_secs(ttl_secs.saturating_sub(1).into()),
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.duration = Duration::ZERO;
+    }
+
+    /// Some monotonic clocks pause during suspend. Use the longer elapsed
+    /// time and retire the window on rollback or expiry. Only a fresh
+    /// confirmed grant or renewal can install another window.
+    pub fn remaining(&mut self) -> Duration {
+        self.remaining_at(Instant::now(), SystemTime::now())
+    }
+
+    fn remaining_at(&mut self, now: Instant, wall: SystemTime) -> Duration {
+        let remaining = match (
+            now.checked_duration_since(self.started),
+            wall.duration_since(self.wall),
+        ) {
+            (Some(active), Ok(elapsed)) if wall >= self.last_wall => {
+                self.duration.saturating_sub(active.max(elapsed))
+            }
+            _ => Duration::ZERO,
+        };
+        self.last_wall = wall;
+        if remaining.is_zero() {
+            self.invalidate();
+        }
+        remaining
     }
 }
 
@@ -135,6 +191,38 @@ impl LockState {
         });
     }
 
+    /// Expire only conflicting paths, under the same guard as acquisition.
+    /// Exact-path expiry is already handled by `apply_acquire`. Keep this
+    /// opt-in for local locks and versioned replicated acquisitions.
+    /// Replaying an existing AcquireLock
+    /// command must give old and new nodes the same decision.
+    pub fn expire_hierarchy(&mut self, path: &str, now_secs: u64) {
+        for ancestor in ancestors(path) {
+            if let Some(entry) = self.locks.get_mut(ancestor) {
+                entry.holders.retain(|h| h.is_unexpired_at(now_secs));
+                if !entry.is_empty() {
+                    return;
+                }
+                self.locks.remove(ancestor);
+            }
+        }
+
+        // Stop at the first live conflict. Remove expired entries so a late
+        // renewal cannot resurrect an old child under the new parent.
+        let (lo, hi) = descendant_range(path);
+        let mut empty = Vec::new();
+        for (key, entry) in self.locks.range_mut(lo..hi) {
+            entry.holders.retain(|h| h.is_unexpired_at(now_secs));
+            if !entry.is_empty() {
+                break;
+            }
+            empty.push(key.clone());
+        }
+        for key in empty {
+            self.locks.remove(&key);
+        }
+    }
+
     /// Any holder on a strict ancestor blocks descendant acquires.
     /// Hierarchical lock = "I'm using this subtree, leave it alone."
     fn ancestor_conflict(&self, path: &str) -> bool {
@@ -172,6 +260,67 @@ impl LockState {
             max_holders,
             holders: Vec::new(),
         }
+    }
+
+    /// Only the live, sole holder of a mutex may spend an exclusive lease.
+    /// A semaphore with one occupied slot does not confer that authority.
+    pub fn holds_exclusive_lease(
+        &self,
+        path: &str,
+        lock_id: &str,
+        holder_info: &str,
+        now_secs: u64,
+    ) -> bool {
+        !path.is_empty()
+            && !lock_id.is_empty()
+            && self.locks.get(path).is_some_and(|entry| {
+                entry.max_holders == 1
+                    && matches!(entry.holders.as_slice(), [h]
+                        if h.lock_id == lock_id && h.holder_info == holder_info
+                            && h.acquired_at <= now_secs && h.is_unexpired_at(now_secs))
+            })
+    }
+
+    /// Local and versioned replicated lease grants share this transition.
+    /// Never reinterpret an old advisory acquire during log replay. Its
+    /// same-ID fast path alone does not check the owner tag or lock shape.
+    pub fn apply_exclusive_lease(
+        &mut self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        holder_info: &str,
+        now_secs: u64,
+    ) -> LockAcquireResult {
+        if path.is_empty() || lock_id.is_empty() || ttl_secs == 0 || now_secs == u64::MAX {
+            return Self::empty_result(1);
+        }
+        if let Some(entry) = self.locks.get(path) {
+            if entry.holders.iter().any(|h| h.is_unexpired_at(now_secs))
+                && !self.holds_exclusive_lease(path, lock_id, holder_info, now_secs)
+            {
+                return Self::to_result(entry, false);
+            }
+        }
+        self.expire_hierarchy(path, now_secs);
+        self.apply_acquire(path, lock_id, 1, ttl_secs, holder_info, now_secs)
+    }
+
+    /// A late heartbeat is never a new grant. The check and update share
+    /// the same guard and admission time, even on a forwarded request.
+    pub fn renew_exclusive_lease(
+        &mut self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        holder_info: &str,
+        now_secs: u64,
+    ) -> LockAcquireResult {
+        if ttl_secs == 0 || !self.holds_exclusive_lease(path, lock_id, holder_info, now_secs) {
+            return Self::empty_result(1);
+        }
+        // Still holding the guard. The existing holder path only refreshes TTL.
+        self.apply_acquire(path, lock_id, 1, ttl_secs, holder_info, now_secs)
     }
 
     /// Acquire (or re-acquire) an advisory lock holder.
@@ -370,6 +519,31 @@ pub trait Locks: Send + Sync {
         holder_info: &str,
     ) -> Result<bool, String>;
 
+    /// Acquire one exclusive seat, expiring stale hierarchy conflicts as
+    /// part of the same decision. Replicated backends must use the versioned
+    /// command. Backends without the exclusive transition must refuse.
+    fn acquire_exclusive_lease(
+        &self,
+        _path: &str,
+        _lock_id: &str,
+        _ttl_secs: u32,
+        _holder_info: &str,
+    ) -> Result<bool, String> {
+        Err("exclusive leases are unsupported by this lock backend".into())
+    }
+
+    /// Refresh only an existing, matching exclusive lease. Never fall back
+    /// to an ordinary ID-only extend or to acquiring a new seat.
+    fn renew_exclusive_lease(
+        &self,
+        _path: &str,
+        _lock_id: &str,
+        _ttl_secs: u32,
+        _holder_info: &str,
+    ) -> Result<bool, String> {
+        Err("exclusive lease renewal is unsupported by this lock backend".into())
+    }
+
     /// Release a specific holder. Returns ``Ok(true)`` if found.
     fn release(&self, path: &str, lock_id: &str) -> Result<bool, String>;
 
@@ -410,6 +584,247 @@ mod tests {
 
     fn acq(state: &mut LockState, path: &str, id: &str, max: u32, ttl: u32) -> LockAcquireResult {
         state.apply_acquire(path, id, max, ttl, "agent", 1000)
+    }
+
+    #[test]
+    fn exclusive_lease_rejects_same_id_with_another_owner_or_shape() {
+        for (capacity, owner) in [(2, "alice"), (1, "bob")] {
+            let mut state = LockState::new();
+            assert!(
+                state
+                    .apply_acquire("/seat", "a", capacity, 5, owner, 100)
+                    .acquired
+            );
+            let before = state.get_lock("/seat");
+            assert!(!state.holds_exclusive_lease("/seat", "a", "alice", 101));
+            assert!(
+                !state
+                    .apply_exclusive_lease("/seat", "a", 60, "alice", 101)
+                    .acquired
+            );
+            assert_eq!(state.get_lock("/seat"), before);
+            // Preserve the legacy command's deterministic replay behaviour.
+            let mut legacy = state.clone();
+            assert!(
+                legacy
+                    .apply_acquire("/seat", "a", 1, 60, "alice", 101)
+                    .acquired
+            );
+            assert_eq!(legacy.get_lock("/seat").unwrap().holders[0].expires_at, 161);
+            assert!(
+                state
+                    .apply_exclusive_lease("/seat", "b", 60, "alice", 105)
+                    .acquired
+            );
+            assert!(state.holds_exclusive_lease("/seat", "b", "alice", 105));
+            assert!(!state.holds_exclusive_lease("/seat", "a", owner, 105));
+        }
+    }
+
+    #[test]
+    fn exclusive_lease_checks_the_whole_time_interval_and_exact_resource() {
+        let mut state = LockState::new();
+        for (path, id, ttl, now) in [
+            ("", "a", 5, 100),
+            ("/seat", "", 5, 100),
+            ("/seat", "a", 0, 100),
+            ("/seat", "a", 1, u64::MAX),
+        ] {
+            assert!(
+                !state
+                    .apply_exclusive_lease(path, id, ttl, "alice", now)
+                    .acquired
+            );
+        }
+        assert!(state.locks.is_empty());
+        assert!(
+            state
+                .apply_exclusive_lease("/seat", "a", 5, "alice", 100)
+                .acquired
+        );
+        let before = state.get_lock("/seat");
+        assert!(
+            !state
+                .apply_exclusive_lease("/seat", "a", 60, "alice", 99)
+                .acquired
+        );
+        assert!(
+            !state
+                .apply_exclusive_lease("/seat", "b", 60, "alice", 102)
+                .acquired
+        );
+        assert_eq!(state.get_lock("/seat"), before);
+        for now in [99, 105] {
+            assert!(!state.holds_exclusive_lease("/seat", "a", "alice", now));
+        }
+        assert!(!state.holds_exclusive_lease("/other", "a", "alice", 101));
+        assert!(state.holds_exclusive_lease("/seat", "a", "alice", 100));
+        assert!(
+            state
+                .apply_exclusive_lease("/seat", "a", 5, "alice", 104)
+                .acquired
+        );
+        assert!(state.holds_exclusive_lease("/seat", "a", "alice", 108));
+        assert!(!state.apply_extend("/seat", "a", 60, 109));
+        assert!(!state.holds_exclusive_lease("/seat", "a", "alice", 109));
+    }
+
+    #[test]
+    fn exclusive_lease_expires_related_locks_at_the_boundary() {
+        for (old, new) in [("/a", "/a/b"), ("/a/b", "/a")] {
+            let mut state = LockState::new();
+            assert!(state.apply_acquire(old, "old", 1, 5, "one", 100).acquired);
+            assert!(
+                !state
+                    .apply_exclusive_lease(new, "new", 20, "two", 104)
+                    .acquired
+            );
+            assert!(
+                state
+                    .apply_exclusive_lease(new, "new", 20, "two", 105)
+                    .acquired
+            );
+            assert!(!state.apply_extend(old, "old", 60, 104));
+            assert!(state.holds_exclusive_lease(new, "new", "two", 106));
+        }
+    }
+
+    #[test]
+    fn heartbeat_never_grants_a_missing_expired_or_replaced_seat() {
+        let mut state = LockState::new();
+        let renew = |s: &mut LockState, at| {
+            s.renew_exclusive_lease("/seat", "a", 20, "alice", at)
+                .acquired
+        };
+        assert!(!renew(&mut state, 99));
+        assert!(state.locks.is_empty());
+        assert!(
+            state
+                .apply_exclusive_lease("/seat", "a", 5, "alice", 100)
+                .acquired
+        );
+        let before = state.get_lock("/seat");
+        assert!(!renew(&mut state, 99));
+        assert!(
+            !state
+                .renew_exclusive_lease("/seat", "a", 0, "alice", 101)
+                .acquired
+        );
+        assert!(
+            !state
+                .renew_exclusive_lease("/seat", "a", 50, "bob", 101)
+                .acquired
+        );
+        assert_eq!(state.get_lock("/seat"), before);
+        assert!(renew(&mut state, 104));
+        assert!(state.holds_exclusive_lease("/seat", "a", "alice", 123));
+        assert!(!renew(&mut state, 124));
+        assert!(
+            state
+                .apply_exclusive_lease("/seat", "b", 5, "alice", 124)
+                .acquired
+        );
+        let replacement = state.get_lock("/seat");
+        assert!(!renew(&mut state, 125));
+        assert_eq!(state.get_lock("/seat"), replacement);
+        assert!(state.apply_release("/seat", "b"));
+        assert!(!renew(&mut state, 126));
+        assert!(state.locks.is_empty());
+        assert!(
+            state
+                .apply_acquire("/seat", "a", 2, 5, "alice", 127)
+                .acquired
+        );
+        assert!(!renew(&mut state, 128));
+        assert_eq!(state.get_lock("/seat").unwrap().holders[0].expires_at, 132);
+    }
+
+    #[test]
+    fn cached_lease_cannot_outlive_the_first_legal_handoff() {
+        let mut state = LockState::new();
+        let started = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_millis(100_999);
+        let mut grant = LeaseWindow::at(started, wall, 60);
+        assert!(
+            state
+                .apply_exclusive_lease("/seat", "a", 60, "one", 100)
+                .acquired
+        );
+        assert!(
+            !state
+                .apply_exclusive_lease("/seat", "b", 60, "two", 159)
+                .acquired
+        );
+        assert!(
+            state
+                .apply_exclusive_lease("/seat", "b", 60, "two", 160)
+                .acquired
+        );
+        let handoff = Duration::from_millis(59_001);
+        assert!(grant
+            .remaining_at(started + handoff, wall + handoff)
+            .is_zero());
+        assert!(!state.holds_exclusive_lease("/seat", "a", "one", 160));
+        assert!(state.holds_exclusive_lease("/seat", "b", "two", 160));
+    }
+
+    #[test]
+    fn cached_renewal_charges_transit_and_never_recovers_from_expiry() {
+        let started = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let mut renewal = LeaseWindow::at(started, wall, 60);
+        let delay = Duration::from_secs(49);
+        assert_eq!(
+            renewal.remaining_at(started + delay, wall + delay),
+            Duration::from_secs(10)
+        );
+        let boundary = Duration::from_secs(59);
+        assert!(renewal
+            .remaining_at(started + boundary, wall + boundary)
+            .is_zero());
+        assert!(renewal.remaining_at(started, wall).is_zero());
+        for ttl in [0, 1] {
+            assert!(LeaseWindow::at(started, wall, ttl)
+                .remaining_at(started, wall)
+                .is_zero());
+        }
+    }
+
+    #[test]
+    fn suspended_or_rewound_client_cannot_reuse_a_cached_lease() {
+        let started = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let expired = Duration::from_secs(60);
+        for (now, observed) in [
+            (started, wall + expired),
+            (started + expired, wall),
+            (started, wall - Duration::from_secs(1)),
+        ] {
+            let mut window = LeaseWindow::at(started, wall, 60);
+            assert!(window.remaining_at(now, observed).is_zero());
+            assert!(window.remaining_at(started, wall).is_zero());
+        }
+        let mut window = LeaseWindow::at(started, wall, 60);
+        window.invalidate();
+        assert!(window.remaining_at(started, wall).is_zero());
+    }
+
+    #[test]
+    fn correcting_the_wall_clock_after_suspend_does_not_restore_spent_time() {
+        let started = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let mut window = LeaseWindow::at(started, wall, 60);
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            window.remaining_at(started + second, wall + second * 55),
+            second * 4
+        );
+        assert!(window
+            .remaining_at(started + second * 2, wall + second * 3)
+            .is_zero());
+        assert!(window
+            .remaining_at(started + second * 3, wall + second * 56)
+            .is_zero());
     }
 
     #[test]
@@ -462,6 +877,24 @@ mod tests {
         assert!(acq(&mut s, "/a", "r1", 3, 60).acquired);
         // Second acquire with a different max_holders is rejected.
         assert!(!acq(&mut s, "/a", "w1", 1, 60).acquired);
+    }
+
+    #[test]
+    fn hierarchy_expiry_preserves_live_holders_and_unrelated_paths() {
+        let mut s = LockState::new();
+        assert!(s.apply_acquire("/a/b", "first", 2, 1, "", 100).acquired);
+        assert!(s.apply_acquire("/a/b", "other", 2, 5, "", 100).acquired);
+        assert!(s.apply_acquire("/ab", "sibling", 1, 1, "", 100).acquired);
+        s.expire_hierarchy("/a", 101);
+        assert!(!s.apply_acquire("/a", "parent", 1, 5, "", 101).acquired);
+        assert_eq!(s.get_lock("/a/b").unwrap().holders.len(), 1);
+        s.expire_hierarchy("/a", 105);
+        assert!(s.apply_acquire("/a", "parent", 1, 5, "", 105).acquired);
+        assert!(!s.apply_extend("/a/b", "other", 10, 104));
+        assert!(s.get_lock("/ab").is_some());
+        s.expire_hierarchy("/a/b/c", 110);
+        assert!(s.apply_acquire("/a/b/c", "child", 1, 5, "", 110).acquired);
+        assert!(s.get_lock("/a").is_none());
     }
 
     #[test]

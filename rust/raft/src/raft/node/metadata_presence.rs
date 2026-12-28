@@ -1,11 +1,12 @@
-//! Admission of create-only metadata comparisons on the owning leader.
+//! Admission of data-log codecs on the owning leader.
 
 use super::*;
 use crate::raft::MembershipPolicy;
 
 impl<S: StateMachine + 'static> ZoneConsensus<S> {
-    pub(super) async fn submit_metadata_create(
+    pub(super) async fn submit_log_command(
         &self,
+        reader: MemberReader,
         command: &Command,
         deadline: tokio::time::Instant,
     ) -> Result<oneshot::Receiver<Result<CommandResult>>> {
@@ -14,21 +15,20 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 leader_hint: self.leader_hint_addr(),
             });
         }
-        tokio::time::timeout_at(deadline, self.prepare_metadata_presence())
+        tokio::time::timeout_at(deadline, self.prepare_log_reader(reader))
             .await
             .map_err(|_| {
-                RaftError::ProposalRejected("metadata reader preparation timed out".into())
+                RaftError::ProposalRejected(format!("{reader:?} reader preparation timed out"))
             })?
             .map_err(RaftError::before_storage_submission)?;
         self.submit_storage(StorageSubmission {
-            protocol: StorageProtocol::MetadataPresence,
+            protocol: StorageProtocol::LogCodec(reader),
             command: command.clone(),
             configuration: None,
         })
     }
 
-    async fn prepare_metadata_presence(&self) -> Result<()> {
-        let reader = MemberReader::MetadataPresence;
+    async fn prepare_log_reader(&self, reader: MemberReader) -> Result<()> {
         // Wide readers cannot enter the legacy per-disk membership baseline. In a
         // managed group this bit is published by apply or snapshot installation.
         let fixed = self.config.membership_policy == MembershipPolicy::FixedLocal;
@@ -71,9 +71,9 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             })?;
             match receipt.await.map_err(|_| RaftError::ChannelClosed)?? {
                 CommandResult::Success => Ok(()),
-                _ => Err(RaftError::ProposalRejected(
-                    "metadata reader selection failed".into(),
-                )),
+                _ => Err(RaftError::ProposalRejected(format!(
+                    "{reader:?} reader selection failed"
+                ))),
             }
         }
     }
@@ -83,17 +83,24 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
     /// Only a Ready accepted by raft-rs can change the local log format. An obsolete
     /// AppendEntries or a capability observation leaves a previously flat disk alone.
     pub(super) fn prepare_metadata_log(&mut self, entries: &[Entry]) -> Result<()> {
-        let reader = MemberReader::MetadataPresence;
-        if !reader.included(self.member_reader_mask.load(Ordering::Acquire)) {
-            static SELECTION: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-                bincode::serialize(&Command::RequireMemberReader(
-                    MemberReader::MetadataPresence,
-                ))
-                .expect("fixed membership command is serializable")
+        static SELECTIONS: std::sync::LazyLock<Vec<(MemberReader, Vec<u8>)>> =
+            std::sync::LazyLock::new(|| {
+                MemberReader::LOG_CODECS
+                    .into_iter()
+                    .map(|reader| {
+                        let bytes = bincode::serialize(&Command::RequireMemberReader(reader))
+                            .expect("fixed membership command is serializable");
+                        (reader, bytes)
+                    })
+                    .collect()
             });
+        for &(reader, ref selection) in SELECTIONS.iter() {
+            if reader.included(self.member_reader_mask.load(Ordering::Acquire)) {
+                continue;
+            }
             if entries.iter().any(|entry| {
                 entry.get_entry_type() == EntryType::EntryNormal
-                    && entry.data.get(8..) == Some(SELECTION.as_slice())
+                    && entry.data.get(8..) == Some(selection.as_slice())
             }) {
                 self.prepare_reader_store(reader, true)?;
             }

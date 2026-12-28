@@ -11,7 +11,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use super::syscall::KernelSyscall;
+use super::syscall::{KernelSyscall, WriteMode};
 use super::{
     Kernel, KernelError, OperationContext, StatResult, SysMkdirResult, SysReadResult,
     SysRmdirResult, SysSetAttrResult, SysUnlinkResult, SysWriteResult,
@@ -144,15 +144,16 @@ pub trait KernelConvenience: KernelSyscall {
         self.sys_read(path, ctx, timeout_ms, offset)
     }
 
-    /// Create or replace through the same completed write as the syscall surface.
-    fn write(
+    /// Write at an offset, or pass `WriteMode::StreamOnce(id)` to recover
+    /// the original stream offset on a retry of the same authenticated frame.
+    fn write<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        offset: u64,
+        mode: impl Into<WriteMode<'a>>,
     ) -> Result<SysWriteResult, KernelError> {
-        self.sys_write(path, ctx, content, offset)
+        self.sys_write(path, ctx, content, mode)
     }
 
     /// Tier 2 `mkdir` — create a directory.

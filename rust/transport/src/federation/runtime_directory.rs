@@ -37,7 +37,12 @@ struct DirectoryService {
 }
 
 impl DirectoryService {
-    fn peer_endpoints(&self, kernel: &Kernel, zone: &str) -> Result<Vec<String>, RustCallError> {
+    fn peer_endpoints(
+        &self,
+        kernel: &Kernel,
+        zone: &str,
+        require_complete: bool,
+    ) -> Result<Vec<String>, RustCallError> {
         // Metadata authorization and host namespace routing are separate.
         // A pure agent uses node-local root; its mailbox can live in a shared
         // zone. The mount table and coordinator remain the routing SSOT.
@@ -46,10 +51,23 @@ impl DirectoryService {
             .route(&self.namespace, zone)
             .ok_or_else(|| RustCallError::Internal("runtime namespace is unroutable".into()))?
             .zone_id;
-        let mut peers = kernel
-            .distributed_coordinator()
-            .zone_peers(kernel, &peer_zone);
+        let coordinator = kernel.distributed_coordinator();
+        let mut peers = if require_complete {
+            coordinator
+                .complete_zone_peers(kernel, &peer_zone)
+                .map_err(RustCallError::Internal)?
+        } else {
+            coordinator.zone_peers(kernel, &peer_zone)
+        };
         peers.sort();
+        if require_complete
+            && (peers.iter().any(|endpoint| endpoint.trim().is_empty())
+                || peers.windows(2).any(|pair| pair[0] == pair[1]))
+        {
+            return Err(RustCallError::Internal(
+                "ambiguous runtime peer routes".into(),
+            ));
+        }
         peers.dedup();
         Ok(peers)
     }
@@ -130,18 +148,18 @@ impl RustService for DirectoryService {
             .upgrade()
             .ok_or_else(|| RustCallError::Internal("runtime host retired".into()))?;
         let mut inventories = vec![kernel.agent_registry().runtime_inventory(None, &zone)];
-        let peers = self.peer_endpoints(&kernel, &zone)?;
-        // Peers answer the node plane for every owner; only names leave this call.
-        // A peer that does not answer contributes no names: not seen online.
+        let peers = self.peer_endpoints(&kernel, &zone, request.require_complete)?;
+        // Both modes use one bounded fan-out. Only legacy queries may return
+        // names from the subset of peers that responded successfully.
         inventories.extend(self.client.block_on_safely(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            stream::iter(peers)
+            stream::iter(&peers)
                 .map(|endpoint| {
                     let zone = &zone;
                     async move {
                         tokio::time::timeout_at(
                             deadline,
-                            self.client.runtime_inventory(&endpoint, zone),
+                            self.client.runtime_inventory(endpoint, zone),
                         )
                         .await
                         .ok()
@@ -153,6 +171,20 @@ impl RustService for DirectoryService {
                 .collect::<Vec<_>>()
                 .await
         }));
+        if request.require_complete {
+            let registries: std::collections::BTreeSet<_> = inventories
+                .iter()
+                .map(|inventory| inventory.scope.registry_id.as_str())
+                .collect();
+            if registries.len() != peers.len() + 1
+                || registries.contains("")
+                || peers != self.peer_endpoints(&kernel, &zone, true)?
+            {
+                return Err(RustCallError::Internal(
+                    "incomplete runtime presence".into(),
+                ));
+            }
+        }
         let online = OnlineAgents {
             version: 1,
             online: online_agent_names(&inventories),

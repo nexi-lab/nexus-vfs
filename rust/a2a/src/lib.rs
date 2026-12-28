@@ -30,6 +30,10 @@
 //! only the daemon calls [`install_a2a_stamp_hook`].
 
 pub mod addresses;
+mod receiver;
+mod receiver_service;
+pub use receiver::{is_peer_message, migration, Receiver};
+pub use receiver_service::{ReceiveError, RemoteFrame, RemoteInbox, RemoteReceiver};
 #[cfg(feature = "experimental-domain-join")]
 pub mod collaboration_admin;
 #[cfg(feature = "experimental-domain-join")]
@@ -71,12 +75,9 @@ use kernel::kernel::{Kernel, OperationContext};
 
 use kernel::meta_store::{DT_DIR, DT_LINK, DT_REG, DT_STREAM};
 
-/// Provision `agent_name`'s attention-state stream as a DT_STREAM, idempotently
-/// — the sibling of its inbox under the same replicated `/agents/{name}`
-/// presence (see [`agent_state_path`]). Same host rule as the inbox: a node only
-/// provisions the state streams of the agents IT hosts. Best-effort at the call
-/// site — a std / non-stream deployment simply has no reader, and the agent runs
-/// unaffected.
+/// Compatibility helper for clients that explicitly provision a legacy state
+/// stream. Managed sessions report attention through their own registry entry
+/// and no longer create or append to this stream.
 pub fn ensure_agent_state_stream<K: KernelSyscall>(
     kernel: &K,
     ctx: &OperationContext,
@@ -123,6 +124,9 @@ pub fn ensure_conversation<K: KernelSyscall>(
     agent_name: &str,
     peer_name: &str,
 ) -> Result<(), String> {
+    if !addresses::valid_agent_segment(agent_name) || !addresses::valid_agent_segment(peer_name) {
+        return Err("conversation participants must each be one valid agent name".into());
+    }
     let cid = conversation_id(agent_name, peer_name);
     let conversation_root = format!("{CONVERSATIONS_BASE}/{cid}");
     let transcript = conversation_transcript_path(&cid);
@@ -139,11 +143,13 @@ pub fn ensure_conversation<K: KernelSyscall>(
     // it is the point of the conversation) would let a run interrupted between
     // the stream and the links leave a transcript with no index, and this
     // early return would then skip repairing it forever.
-    if kernel
-        .try_stat(&transcript, contracts::ROOT_ZONE_ID)
+    if let Some(existing) = kernel
+        .try_stat(&transcript, &ctx.zone_id)
         .map_err(|error| error.to_string())?
-        .is_some()
     {
+        if existing.entry_type != DT_STREAM {
+            return Err(format!("{transcript} exists but is not a DT_STREAM"));
+        }
         return Ok(());
     }
 
@@ -166,11 +172,7 @@ pub fn ensure_conversation<K: KernelSyscall>(
     // derive the wrong transcript.
     for (name, peer) in [(agent_name, peer_name), (peer_name, agent_name)] {
         ensure_dir(kernel, ctx, &format!("{A2A_INBOX_BASE}/{name}"))?;
-        ensure_dir(
-            kernel,
-            ctx,
-            &format!("{A2A_INBOX_BASE}/{name}{AGENT_CONVERSATIONS_SEGMENT}"),
-        )?;
+        ensure_dir(kernel, ctx, &addresses::conversation_index(name))?;
         index_conversation(
             kernel,
             ctx,
@@ -194,7 +196,7 @@ fn ensure_dir<K: KernelSyscall>(
     ctx: &OperationContext,
     path: &str,
 ) -> Result<(), String> {
-    metadata_setattr(kernel, ctx, path, DT_DIR, None).map_err(|e| format!("ensure dir {path}: {e}"))
+    ensure_entry(kernel, ctx, path, DT_DIR, None).map_err(|e| format!("ensure dir {path}: {e}"))
 }
 
 /// The conversation root a chat-list entry stands for, whichever shape it is.
@@ -273,24 +275,31 @@ fn index_conversation<K: KernelSyscall>(
         .try_stat(alias, &ctx.zone_id)
         .map_err(|error| error.to_string())?
     {
-        if existing.entry_type == DT_LINK || existing.entry_type == DT_REG {
-            return Ok(());
-        }
+        return match existing.entry_type {
+            DT_REG => Ok(()),
+            DT_LINK if existing.link_target.as_deref() == Some(target) => Ok(()),
+            DT_LINK => Err(format!("{alias} points to a different conversation")),
+            _ => Err(format!("{alias} is not a conversation index entry")),
+        };
     }
-    metadata_setattr(kernel, ctx, alias, DT_LINK, Some(target))?;
-    Ok(())
+    ensure_entry(kernel, ctx, alias, DT_LINK, Some(target))
 }
 
-/// The shared `sys_setattr` shape for a2a's metadata-only entries — 22
+/// The shared `sys_setattr` shape for directories, indexes and streams. The 22
 /// positional arguments are worth naming once rather than at each call site,
 /// where a misplaced `None` is invisible.
-fn metadata_setattr<K: KernelSyscall>(
+fn ensure_entry<K: KernelSyscall>(
     kernel: &K,
     ctx: &OperationContext,
     path: &str,
     entry_type: u8,
     link_target: Option<&str>,
 ) -> Result<(), String> {
+    let (profile, capacity) = if entry_type == DT_STREAM {
+        (MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY)
+    } else {
+        ("", 0)
+    };
     kernel
         .sys_setattr(
             path,
@@ -304,10 +313,10 @@ fn metadata_setattr<K: KernelSyscall>(
             /* backend */ None,
             /* metastore */ None,
             /* raft_backend */ None,
-            /* io_profile */ "",
-            /* zone_id */ contracts::ROOT_ZONE_ID,
+            /* io_profile */ profile,
+            /* zone_id */ &ctx.zone_id,
             /* is_external */ false,
-            /* capacity */ 0,
+            /* capacity */ capacity,
             /* read_fd */ None,
             /* write_fd */ None,
             /* mime_type */ None,
@@ -326,22 +335,17 @@ fn metadata_setattr<K: KernelSyscall>(
 
 /// Provision the message stream at `path` as a DT_STREAM, idempotently.
 ///
-/// This is the ONE place that turns the a2a mailbox contract
-/// ([`MAILBOX_IO_PROFILE`] + [`MAILBOX_STREAM_CAPACITY`]) into a real inode, so
-/// every mailbox — the node-local `/proc/{pid}/transcript` pipe AND the
-/// persistent, replicated `/agents/{name}/transcript` inbox — is the SAME
-/// kind of stream. Provisioning is a2a's job because a2a owns "what a mailbox
-/// is"; the *lifecycle* owner (`managed_agent`) decides *when* and *for whom*
-/// to call this.
+/// Both the process mailbox and `/conversations/<cid>/transcript` use
+/// [`MAILBOX_IO_PROFILE`] and [`MAILBOX_STREAM_CAPACITY`]. The lifecycle
+/// owner chooses when to provision them.
 ///
 /// The `io_profile` waterfall lets the KERNEL pick the backing — `wal`
 /// (raft-replicated) when the path routes into a federated zone, else
 /// node-local `memory` — so the caller never has to read federation state.
 /// Idempotent: `sys_setattr` treats a matching existing DT_STREAM as a
-/// successful no-op, so re-spawns / restarts are safe. The provisioning ctx is
-/// the root zone; routing resolves the mount's real zone for the wal backend
-/// (the `routed_zone_id` SSOT), so a `/agents=<zone>` federation mount lands
-/// the stream in `<zone>` without the caller naming it.
+/// successful no-op, so re-spawns / restarts are safe. Start in the same
+/// namespace as the caller's lookups. Routing resolves the mount's owning
+/// zone for the WAL backend, even when it differs from that namespace.
 ///
 /// Generic over [`KernelSyscall`] (not `&Kernel`) so the services rlib can call
 /// it without monomorphising against a concrete kernel.
@@ -350,35 +354,9 @@ pub fn ensure_mailbox_stream<K: KernelSyscall>(
     ctx: &OperationContext,
     path: &str,
 ) -> Result<(), String> {
-    kernel
-        .sys_setattr(
-            path,
-            ctx,
-            i32::from(DT_STREAM),
-            /* backend_name */ "",
-            /* backend */ None,
-            /* metastore */ None,
-            /* raft_backend */ None,
-            MAILBOX_IO_PROFILE,
-            /* zone_id */ contracts::ROOT_ZONE_ID,
-            /* is_external */ false,
-            MAILBOX_STREAM_CAPACITY,
-            /* read_fd */ None,
-            /* write_fd */ None,
-            /* mime_type */ None,
-            /* modified_at_ms */ None,
-            /* content_id */ None,
-            /* size */ None,
-            /* version */ None,
-            /* created_at_ms */ None,
-            /* link_target */ None,
-            /* source */ None,
-            /* remote_metastore */ None,
-        )
-        .map(|_| ())
-        .map_err(|e| {
-            format!("ensure_mailbox_stream({path}) io_profile={MAILBOX_IO_PROFILE:?}: {e:?}")
-        })
+    ensure_entry(kernel, ctx, path, DT_STREAM, None).map_err(|error| {
+        format!("ensure_mailbox_stream({path}) io_profile={MAILBOX_IO_PROFILE:?}: {error}")
+    })
 }
 
 /// Arm the A2A `from`-stamp hook. Call once at daemon boot.
@@ -402,23 +380,39 @@ pub fn ensure_mailbox_stream<K: KernelSyscall>(
 /// reference — it operates purely on the `HookContext` handed to it.
 pub fn install_a2a_stamp_hook(kernel: &Kernel, fail_closed: bool) -> Result<(), String> {
     let handle = kernel.enlist_hook_only_service("a2a")?;
+    attach_stamp_hook(kernel, &handle, fail_closed);
+    Ok(())
+}
+
+fn attach_stamp_hook(
+    kernel: &Kernel,
+    handle: &kernel::service_registry::ServiceHandle,
+    fail_closed: bool,
+) {
     kernel.register_service_hook(
-        &handle,
+        handle,
         Box::new(MailboxStampingHook::new_fail_closed(fail_closed)),
     );
-    Ok(())
 }
 
 /// The `a2a` service as a boot declaration for
 /// [`kernel::kernel::Kernel::bring_up_services`] — the uniform path by
 /// which the composition layer hands services to the kernel (instead of
-/// boot code hand-calling installs). Thin wrapper over
-/// [`install_a2a_stamp_hook`]; `fail_closed` is boot-derived (true iff an
-/// auth provider is armed) and supplied by the composition from the boot
-/// context.
+/// boot code hand-calling installs). Only a boot with an authentication
+/// provider can offer the receiver service. Both paths own the same stamp hook.
 pub fn service_decl(fail_closed: bool) -> kernel::kernel::ServiceDecl {
     kernel::kernel::ServiceDecl {
         name: "a2a".to_string(),
-        install: Box::new(move |kernel| install_a2a_stamp_hook(kernel, fail_closed)),
+        install: Box::new(move |kernel| {
+            if !fail_closed {
+                return install_a2a_stamp_hook(kernel, false);
+            }
+            receiver_service::install(kernel)?;
+            let handle = kernel
+                .service_handle("a2a")
+                .ok_or("a2a registration missing")?;
+            attach_stamp_hook(kernel, &handle, true);
+            Ok(())
+        }),
     }
 }

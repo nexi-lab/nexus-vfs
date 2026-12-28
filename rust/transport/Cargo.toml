@@ -80,6 +80,7 @@ tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+a2a = { workspace = true }
 auth = { workspace = true }
 managed-agent = { workspace = true }
 tempfile = "3"

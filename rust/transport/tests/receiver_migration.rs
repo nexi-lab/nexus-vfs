@@ -1,0 +1,464 @@
+//! Frozen legacy exports to a fresh isolated Raft WAL. No running daemon or
+//! user workspace is consulted.
+use a2a::migration::{History, Import, Positions, Reader};
+use a2a::{conversation_id, conversation_reader_path, conversation_transcript_path, Receiver};
+use kernel::kernel::convenience::KernelConvenience;
+use kernel::kernel::stream_delivery::StreamReceipt;
+use kernel::kernel::syscall::{KernelSyscall, WriteMode};
+use kernel::kernel::{Kernel, KernelError, OperationContext};
+use std::sync::Arc;
+use std::time::Duration;
+
+const ONE: &[u8] = br#"{"from":"b","to":"a","kind":"message","body":"hello","send_id":"same"}"#;
+const TWO: &[u8] = br#"{"from":"a","to":"b","body":"reply","send_id":"same"}"#;
+const THREE: &[u8] = br#"{"from":"b","to":"a","body":"hello","send_id":"third"}"#;
+const OLD: &[u8] = br#"{"from":"b","to":"a","body":"before IDs"}"#;
+
+fn side<'a>(actor: &'a str, register: Option<&'a [u8]>) -> Reader<'a> {
+    Reader {
+        actor,
+        register,
+        seen: None,
+    }
+}
+
+fn wal<'a>(frames: &'a [&'a [u8]]) -> History<'a> {
+    History::Wal {
+        original_path: conversation_transcript_path(&conversation_id("a", "b")),
+        frames,
+    }
+}
+
+fn sides() -> [Reader<'static>; 2] {
+    [
+        Reader {
+            actor: "a",
+            register: Some(br#"{"holder":"old-a","read_offset":3,"epoch":51}"#),
+            seen: Some(br#"{"ids":[["b","same"]]}"#),
+        },
+        side("b", Some(br#"{"holder":"old-b","read_offset":1}"#)),
+    ]
+}
+
+fn actor(name: &str) -> OperationContext {
+    let mut ctx = OperationContext::new("owner", "root", false, Some(name), false);
+    ctx.subject_type = "agent".into();
+    ctx.subject_id = Some(name.into());
+    ctx
+}
+
+fn with_wal(test: impl FnOnce(&Kernel, &str)) {
+    let directory = tempfile::tempdir().unwrap();
+    let manager = nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
+    let zone = manager.create_zone("root").unwrap();
+    assert!(zone.wait_for_leader(Duration::from_secs(10)));
+    manager.allow_storage_upgrade();
+    let kernel = Arc::new(Kernel::new());
+    let ops = Arc::new(transport::federation::FederationClient::new(
+        kernel.runtime().handle().clone(),
+        None,
+    ));
+    Arc::new(nexus_raft::distributed_coordinator::RaftDistributedCoordinator::new())
+        .install_with_kernel(
+            manager.clone(),
+            manager.runtime_handle(),
+            "127.0.0.1:0",
+            &kernel,
+            ops,
+        );
+    kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    kernel
+        .bring_up_services(vec![a2a::service_decl(true)])
+        .unwrap();
+    let ctx = OperationContext::new("owner", "root", true, None, true);
+    a2a::ensure_conversation(kernel.as_ref(), &ctx, "a", "b").unwrap();
+    let cid = conversation_id("a", "b");
+    test(&kernel, &conversation_transcript_path(&cid));
+    for name in ["a", "b"] {
+        let register = conversation_reader_path(&cid, name);
+        for file in [
+            format!("{register}.seen"),
+            register,
+            format!("/agents/{name}/receiver.lock"),
+        ] {
+            assert!(kernel.try_stat(&file, "root").unwrap().is_none(), "{file}");
+        }
+    }
+}
+
+// A service with only the Tier 1 surface can spend the read proof. It
+// cannot supply a new offset, choose the resource or replace the reader.
+fn accept(
+    kernel: &impl KernelSyscall,
+    ctx: &OperationContext,
+    receipt: &StreamReceipt,
+) -> Result<(), KernelError> {
+    receipt.commit(kernel, ctx)
+}
+
+#[test]
+fn generic_service_commits_only_its_original_read_across_tail_growth_and_handoff() {
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        kernel
+            .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
+            .unwrap();
+        let (body, first) = alice.next("b", 0).unwrap().unwrap().into_parts();
+        assert_eq!(body, ONE);
+        kernel
+            .write(path, &b, THREE, WriteMode::StreamOnce(b"third"))
+            .unwrap();
+        bob.next("a", 0).unwrap().unwrap().commit().unwrap();
+        assert!(accept(kernel, &b, &first).is_err());
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
+        accept(kernel, &a, &first).unwrap();
+        accept(kernel, &a, &first).unwrap();
+        let (body, outstanding) = alice.next("b", 0).unwrap().unwrap().into_parts();
+        assert_eq!(body, THREE);
+        alice.release().unwrap();
+        let replacement = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        assert!(accept(kernel, &a, &first).is_err());
+        assert!(accept(kernel, &a, &outstanding).is_err());
+        let next = replacement.next("b", 0).unwrap().unwrap();
+        assert_eq!((next.offset(), next.data()), (1, THREE));
+        next.commit().unwrap();
+        assert!(replacement.next("b", 0).unwrap().is_none());
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().offset(), 1);
+        replacement.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
+fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
+    let source = [ONE, TWO, ONE, THREE];
+    let import = Import::prepare(wal(&source), sides()).unwrap();
+    let expected = Positions {
+        frames: 3,
+        next: [2, 1],
+    };
+    assert_eq!(import.positions(), expected);
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        assert!(import.restore([&bob, &alice]).is_err());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 0);
+
+        // Crash after the first durable append and only one side's commit.
+        let first = kernel
+            .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
+            .unwrap();
+        assert_eq!(first.size, 0);
+        assert_eq!(
+            kernel.stream_append_offset(path, &a, b"same").unwrap(),
+            None
+        );
+        assert_eq!(
+            kernel.stream_append_offset(path, &b, b"same").unwrap(),
+            Some(0)
+        );
+        alice.next("b", 0).unwrap().unwrap().commit().unwrap();
+        alice.release().unwrap();
+        bob.release().unwrap();
+        let legacy = "/agents/a/receiver.lock";
+        let holder = kernel
+            .sys_lock(legacy, "", 1, 60, "legacy")
+            .unwrap()
+            .unwrap();
+        assert!(Receiver::claim(kernel, &a, 60).unwrap().is_none());
+        assert!(kernel.sys_unlock(legacy, &holder, false).unwrap());
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        assert_eq!(import.restore([&alice, &bob]).unwrap(), expected);
+        // An ambiguous completion must be safely repeatable.
+        assert_eq!(import.restore([&alice, &bob]).unwrap(), expected);
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
+        assert_eq!(
+            kernel
+                .write(path, &a, TWO, WriteMode::StreamOnce(b"same"))
+                .unwrap()
+                .size,
+            1
+        );
+        assert_eq!(
+            kernel
+                .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
+                .unwrap()
+                .size,
+            0
+        );
+        assert!(kernel
+            .write(path, &b, THREE, WriteMode::StreamOnce(b"same"))
+            .is_err());
+        let next = alice.next("b", 0).unwrap().unwrap();
+        assert_eq!(next.offset(), 2);
+        assert_eq!(next.data(), THREE);
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().data(), TWO);
+        next.commit().unwrap();
+        // Never roll a live cursor back to an older export.
+        assert!(import.restore([&alice, &bob]).is_err());
+        assert!(alice.next("b", 0).unwrap().is_none());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
+fn a_refused_second_append_leaves_a_recoverable_prefix_and_no_false_clean_refusal() {
+    use kernel::core::dispatch::{HookContext, HookOutcome, NativeInterceptHook};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RefuseAliceOnce(AtomicBool);
+    impl NativeInterceptHook for RefuseAliceOnce {
+        fn name(&self) -> &str {
+            "refuse_alice_once"
+        }
+        fn on_pre(&self, ctx: &HookContext) -> Result<HookOutcome, String> {
+            if let HookContext::Write(write) = ctx {
+                if write.path.ends_with("/transcript")
+                    && write.identity.agent_id == "a"
+                    && self.0.swap(false, Ordering::SeqCst)
+                {
+                    return Err("fixture refused second writer".into());
+                }
+            }
+            Ok(HookOutcome::Pass)
+        }
+    }
+
+    let source = [ONE, TWO, ONE, THREE];
+    let import = Import::prepare(wal(&source), sides()).unwrap();
+    with_wal(|kernel, path| {
+        let service = kernel.enlist_hook_only_service("fixture").unwrap();
+        kernel.register_service_hook(&service, Box::new(RefuseAliceOnce(AtomicBool::new(true))));
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        let err = import.restore([&alice, &bob]).unwrap_err();
+        assert!(
+            matches!(err, KernelError::OutcomeUnknown(ref reason)
+            if reason.contains("fixture refused second writer")),
+            "{err}"
+        );
+        assert_eq!(kernel.stream_tail(path).unwrap(), 1);
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().offset(), 0);
+        assert_eq!(import.restore([&alice, &bob]).unwrap(), import.positions());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().data(), THREE);
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().data(), TWO);
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
+fn mixed_newlines_use_source_bytes_and_never_split_utf8_or_pending_messages() {
+    let first = r#"{"from":"b","to":"a","body":"你好","send_id":"first"}"#;
+    let bytes = format!("{first}\r\n{}\n", std::str::from_utf8(TWO).unwrap());
+    let prepare = |end| {
+        let register = format!(r#"{{"read_offset":{end}}}"#);
+        Import::prepare(
+            History::JsonLines(bytes.as_bytes()),
+            [side("a", Some(register.as_bytes())), side("b", None)],
+        )
+        .map(|m| m.positions())
+    };
+    assert_eq!(
+        prepare(first.len() + 2).unwrap(),
+        Positions {
+            frames: 2,
+            next: [1, 0]
+        }
+    );
+    for end in [
+        first.chars().count() + 2,
+        first.len() + 1,
+        bytes.len() + 1,
+        1,
+    ] {
+        assert!(prepare(end).is_err());
+    }
+    let register = format!(r#"{{"read_offset":{}}}"#, first.len() + 2);
+    let import = Import::prepare(
+        History::JsonLines(bytes.as_bytes()),
+        [side("a", Some(register.as_bytes())), side("b", None)],
+    )
+    .unwrap();
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        assert_eq!(import.restore([&alice, &bob]).unwrap().next, [1, 0]);
+        assert_eq!(
+            kernel.stream_append_offset(path, &b, b"first").unwrap(),
+            Some(0)
+        );
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().data(), TWO);
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().data(), first.as_bytes());
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
+fn identical_but_unkeyed_prefix_is_never_adopted_or_appended_twice() {
+    let source = [ONE, TWO, ONE, THREE];
+    let import = Import::prepare(wal(&source), sides()).unwrap();
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        assert!(kernel.write(path, &b, ONE, 0u64).unwrap().hit);
+        assert!(import.restore([&alice, &bob]).is_err());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 1);
+        assert_eq!(
+            kernel.stream_append_offset(path, &b, b"same").unwrap(),
+            None
+        );
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
+fn untrusted_or_ambiguous_history_cannot_become_verified_peer_input() {
+    let empty = [side("a", None), side("b", None)];
+    for bad in [
+        &b"invalid"[..],
+        br#"{"from":"c","to":"b","body":"wrong"}"#,
+        br#"{"from":"a","to":"a","body":"wrong"}"#,
+        br#"{"from":"a","to":"b","body":"p","kind":"session"}"#,
+        br#"{"from":"a","to":"b","body":"p","kind":"shutdown_request"}"#,
+        br#"{"from":"a","to":"b","body":"p","delivery":"unknown"}"#,
+        br#"{"from":"b","to":"a","body":"changed","send_id":"same"}"#,
+        br#"{"from":"a","from":"b","to":"a","body":"wrong"}"#,
+    ] {
+        assert!(Import::prepare(wal(&[ONE, bad]), empty).is_err());
+    }
+    assert!(Import::prepare(
+        History::Wal {
+            original_path: "/elsewhere/transcript".into(),
+            frames: &[ONE]
+        },
+        empty
+    )
+    .is_err());
+    assert!(Import::prepare(History::JsonLines(ONE), empty).is_err());
+    assert!(Import::prepare(wal(&[ONE]), [empty[0], empty[0]]).is_err());
+    for bad in [
+        &b""[..],
+        b"{}",
+        br#"{"read_offset":2}"#,
+        br#"{"read_offset":-1}"#,
+    ] {
+        assert!(Import::prepare(wal(&[ONE]), [side("a", Some(bad)), empty[1]]).is_err());
+    }
+    for bad in [
+        &b"not-json"[..],
+        br#"{"ids":[["b","same"]]}"#,
+        br#"{"ids":[["a","same"]]}"#,
+    ] {
+        let mut sides = empty;
+        sides[0].seen = Some(bad);
+        assert!(Import::prepare(wal(&[ONE]), sides).is_err());
+    }
+    // A stale seen file is optional. The entire transcript still identifies
+    // committed retransmissions beyond its original 512-entry window.
+    let mut no_seen = sides();
+    no_seen[0].seen = None;
+    assert_eq!(
+        Import::prepare(wal(&[ONE, TWO, ONE, THREE]), no_seen)
+            .unwrap()
+            .positions(),
+        Positions {
+            frames: 3,
+            next: [2, 1]
+        }
+    );
+}
+
+#[test]
+fn retransmission_outside_the_legacy_512_entry_window_is_counted_once() {
+    let original: Vec<_> = (0..513)
+        .map(|i| format!(r#"{{"from":"b","to":"a","body":"repeated text","send_id":"{i}"}}"#))
+        .collect();
+    let mut log: Vec<_> = original.iter().map(|s| s.as_bytes()).collect();
+    log.push(original[0].as_bytes());
+    log.push(THREE);
+    let ids: Vec<_> = (1..513).map(|i| ("b", i.to_string())).collect();
+    let seen = serde_json::to_vec(&serde_json::json!({"ids":ids})).unwrap();
+    let a = Reader {
+        actor: "a",
+        register: Some(br#"{"read_offset":513}"#),
+        seen: Some(&seen),
+    };
+    let import = Import::prepare(wal(&log), [a, side("b", None)]).unwrap();
+    assert_eq!(
+        import.positions(),
+        Positions {
+            frames: 514,
+            next: [513, 0]
+        }
+    );
+}
+
+#[test]
+fn mismatched_keyed_content_or_an_extra_tail_refuses_before_any_cursor_moves() {
+    let source = [ONE, TWO, ONE, THREE];
+    let import = Import::prepare(wal(&source), sides()).unwrap();
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        kernel
+            .write(path, &b, THREE, WriteMode::StreamOnce(b"same"))
+            .unwrap();
+        assert!(import.restore([&alice, &bob]).is_err());
+        let empty = Import::prepare(wal(&[]), [side("a", None), side("b", None)]).unwrap();
+        assert!(empty.restore([&alice, &bob]).is_err());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 1);
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().offset(), 0);
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
+fn position_bound_sends_are_distinct_and_pending_identities_cannot_move() {
+    let empty = [side("a", None), side("b", None)];
+    let bytes = [OLD, b"\n"].concat();
+    assert!(Import::prepare(History::JsonLines(&bytes), empty).is_err());
+    assert!(Import::prepare(wal(&[ONE, ONE, OLD]), empty).is_err());
+    let source = [OLD, OLD];
+    let import = Import::prepare(wal(&source), empty).unwrap();
+    assert_eq!(
+        import.positions(),
+        Positions {
+            frames: 2,
+            next: [0, 0]
+        }
+    );
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        assert_eq!(import.restore([&alice, &bob]).unwrap().frames, 2);
+        assert_eq!(import.restore([&alice, &bob]).unwrap().frames, 2);
+        for expected in 0..2 {
+            let next = alice.next("b", 0).unwrap().unwrap();
+            assert_eq!(next.data(), OLD);
+            assert_eq!(next.offset(), expected);
+            next.commit().unwrap();
+        }
+        assert_eq!(kernel.stream_tail(path).unwrap(), 2);
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
