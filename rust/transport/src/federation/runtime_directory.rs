@@ -153,13 +153,13 @@ impl RustService for DirectoryService {
         // names from the subset of peers that responded successfully.
         inventories.extend(self.client.block_on_safely(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            stream::iter(&peers)
+            stream::iter(peers.iter().cloned())
                 .map(|endpoint| {
                     let zone = &zone;
                     async move {
                         tokio::time::timeout_at(
                             deadline,
-                            self.client.runtime_inventory(endpoint, zone),
+                            self.client.runtime_inventory(&endpoint, zone),
                         )
                         .await
                         .ok()
