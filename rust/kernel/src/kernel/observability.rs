@@ -72,6 +72,12 @@ impl Kernel {
         self.observers.read_unconditional().count()
     }
 
+    /// Temporary kernel registrations, including the arm-to-recheck interval.
+    /// Diagnostic count only. It cannot establish a reader's identity or state.
+    pub fn armed_watch_count(&self) -> usize {
+        self.file_watches.len()
+    }
+
     /// Dispatch a manually constructed FileEvent (for DLC mount/unmount, Python fallback).
     pub fn dispatch_event(&self, event_type: FileEventType, path: &str) {
         let event = FileEvent::new(event_type, path);
@@ -155,6 +161,20 @@ impl Kernel {
         timeout_ms: u64,
         recheck: impl FnOnce() -> Option<T>,
     ) -> Result<std::ops::ControlFlow<T, bool>, super::KernelError> {
+        self.watch_directory_and_streams(directory, &[], ctx, timeout_ms, recheck)
+    }
+
+    /// One registration covers direct publications and the exact, readable
+    /// streams selected by the caller. Never derive targets from index data.
+    /// A hint can only trigger a fresh authorized scan.
+    pub fn watch_directory_and_streams<T>(
+        &self,
+        directory: &str,
+        streams: &[String],
+        ctx: &OperationContext,
+        timeout_ms: u64,
+        recheck: impl FnOnce() -> Option<T>,
+    ) -> Result<std::ops::ControlFlow<T, bool>, super::KernelError> {
         use super::{KernelError, StreamAddress};
         let resolve = || {
             Self::validate_metadata_access(directory, ctx)?;
@@ -178,14 +198,33 @@ impl Kernel {
             ))
         };
         let address = resolve()?;
-        let watch =
-            self.file_watches
-                .arm_directory(address.zone.clone(), address.path.clone(), timeout_ms);
+        let resolve_streams = || {
+            streams
+                .iter()
+                .map(|path| {
+                    let stream = self.resolve_consumer_address(path, ctx)?;
+                    if stream.zone != address.zone {
+                        return Err(KernelError::NotCommitted(
+                            "watch targets require one zone".into(),
+                        ));
+                    }
+                    Ok(stream.path)
+                })
+                .collect::<Result<std::collections::HashSet<_>, KernelError>>()
+        };
+        let paths = resolve_streams()?;
+        let watch = self.file_watches.arm_directory(
+            address.zone.clone(),
+            address.path.clone(),
+            paths.clone(),
+            timeout_ms,
+        );
         let outcome = watch.wait_with_recheck(recheck);
         let current = resolve()?;
-        if current.zone != address.zone || current.path != address.path {
+        if current.zone != address.zone || current.path != address.path || resolve_streams()? != paths
+        {
             return Err(KernelError::NotCommitted(
-                "watch directory was remounted".into(),
+                "watch targets were remounted".into(),
             ));
         }
         Ok(outcome.map_continue(|hint| hint.is_some()))

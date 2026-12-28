@@ -36,6 +36,11 @@ enum Action {
         previous: Vec<String>,
         timeout_ms: u64,
     },
+    Wait {
+        previous: Vec<String>,
+        idle: Vec<String>,
+        timeout_ms: u64,
+    },
     Read {
         peer: String,
         timeout_ms: u64,
@@ -57,6 +62,9 @@ enum Reply {
     Released {},
     Peers {
         peers: Vec<String>,
+    },
+    Hint {
+        changed: bool,
     },
     Frame {
         receipt: String,
@@ -139,17 +147,26 @@ fn renew_window(
 }
 
 impl Seat {
+    fn receiver<'a>(
+        &self,
+        kernel: &'a Kernel,
+        ctx: &'a OperationContext,
+    ) -> Result<Receiver<'a>, ReceiveError> {
+        if self.zone != ctx.zone_id {
+            return Err(ReceiveError::Refused);
+        }
+        Ok(Receiver::resume(kernel, ctx, &self.lease)?)
+    }
+
     fn apply(
         &mut self,
         kernel: &Kernel,
         ctx: &OperationContext,
         action: Action,
     ) -> Result<Reply, ReceiveError> {
-        if self.zone != ctx.zone_id {
-            return Err(ReceiveError::Refused);
-        }
-        let receiver = Receiver::resume(kernel, ctx, &self.lease)?;
+        let receiver = self.receiver(kernel, ctx)?;
         match action {
+            Action::Wait { .. } => Err(ReceiveError::Refused),
             Action::Release {} => {
                 require_live(&mut self.window)?;
                 self.window.invalidate();
@@ -254,9 +271,60 @@ impl Seat {
     }
 }
 
+// Serialize stateful calls as before, but let one passive waiter take a
+// short snapshot. A concurrent renewal never gets Busy from that snapshot.
+struct Slot {
+    seat: Mutex<Seat>,
+    dispatch: Mutex<()>,
+    waiter: Mutex<()>,
+}
+
+fn enter<T>(gate: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, ReceiveError> {
+    gate.try_lock().map_err(|e| match e {
+        std::sync::TryLockError::WouldBlock => ReceiveError::Busy,
+        std::sync::TryLockError::Poisoned(_) => ReceiveError::Unknown,
+    })
+}
+
+impl Slot {
+    fn execute(
+        &self,
+        kernel: &Kernel,
+        ctx: &OperationContext,
+        action: Action,
+    ) -> Result<Reply, ReceiveError> {
+        if let Action::Wait {
+            previous,
+            idle,
+            timeout_ms,
+        } = action
+        {
+            let _wait = enter(&self.waiter)?;
+            let receiver = {
+                let mut seat = enter(&self.seat)?;
+                let receiver = seat.receiver(kernel, ctx)?;
+                check_wait(require_live(&mut seat.window)?, timeout_ms)?;
+                if idle.len() > MAX_PENDING {
+                    return Err(ReceiveError::Refused);
+                }
+                receiver
+            };
+            let changed = receiver.wait(&previous, &idle, timeout_ms)?;
+            // Release, expiration or handover invalidates even this hint.
+            require_live(&mut enter(&self.seat)?.window)?;
+            return Ok(Reply::Hint { changed });
+        }
+        let _call = enter(&self.dispatch)?;
+        self.seat
+            .lock()
+            .map_err(|_| ReceiveError::Unknown)?
+            .apply(kernel, ctx, action)
+    }
+}
+
 struct Service {
     kernel: Weak<Kernel>,
-    seats: Mutex<HashMap<String, Arc<Mutex<Seat>>>>,
+    seats: Mutex<HashMap<String, Arc<Slot>>>,
 }
 
 impl Service {
@@ -273,7 +341,7 @@ impl Service {
                     return Err(ReceiveError::Busy);
                 };
                 let mut seats = self.seats.lock().map_err(|_| ReceiveError::Unknown)?;
-                seats.retain(|_, seat| match seat.try_lock() {
+                seats.retain(|_, slot| match slot.seat.try_lock() {
                     Ok(mut s) => !s.window.remaining().is_zero(),
                     Err(std::sync::TryLockError::WouldBlock) => true,
                     Err(_) => false,
@@ -287,13 +355,17 @@ impl Service {
                 let handle = token();
                 seats.insert(
                     handle.clone(),
-                    Arc::new(Mutex::new(Seat {
-                        zone: ctx.zone_id.clone(),
-                        lease: receiver.into_lease(),
-                        window,
-                        pending: HashMap::new(),
-                        committed: VecDeque::new(),
-                    })),
+                    Arc::new(Slot {
+                        seat: Mutex::new(Seat {
+                            zone: ctx.zone_id.clone(),
+                            lease: receiver.into_lease(),
+                            window,
+                            pending: HashMap::new(),
+                            committed: VecDeque::new(),
+                        }),
+                        waiter: Mutex::new(()),
+                        dispatch: Mutex::new(()),
+                    }),
                 );
                 Ok(Reply::Claimed {
                     actor,
@@ -310,11 +382,7 @@ impl Service {
                     .get(&handle)
                     .cloned()
                     .ok_or(ReceiveError::Lost)?;
-                let mut current = seat.try_lock().map_err(|e| match e {
-                    std::sync::TryLockError::WouldBlock => ReceiveError::Busy,
-                    std::sync::TryLockError::Poisoned(_) => ReceiveError::Unknown,
-                })?;
-                current.apply(kernel, ctx, action)
+                seat.execute(kernel, ctx, action)
             }
         }
     }
@@ -384,7 +452,7 @@ type Invoke<'a> = dyn Fn(Action) -> Result<Reply, ReceiveError> + Send + Sync + 
 /// that commit with renewal, release and transfer of the original grant.
 struct Grant<'a> {
     window: LeaseWindow,
-    invoke: Box<Invoke<'a>>,
+    invoke: Arc<Invoke<'a>>,
 }
 
 struct Authority<'a>(Mutex<Option<Grant<'a>>>);
@@ -481,7 +549,7 @@ impl<'a> RemoteReceiver<'a> {
             zone,
             authority: Authority::new(Some(Grant {
                 window,
-                invoke: Box::new(move |action| {
+                invoke: Arc::new(move |action| {
                     call(Request::Use {
                         handle: handle.clone(),
                         action,
@@ -636,6 +704,24 @@ pub struct RemoteInbox<'a> {
     pending: HashMap<String, Head<'a>>,
 }
 
+/// A single advisory wait. Carries no data or receipt and cannot keep the
+/// dispatcher alive. Run immediately after dropping the host's owner lock.
+pub struct RemoteWait<'a> {
+    invoke: Weak<Invoke<'a>>,
+    action: Action,
+}
+
+impl RemoteWait<'_> {
+    /// True means rescan now. Also reconcile after timeout or a failed wait.
+    pub fn wait(self) -> Result<bool, ReceiveError> {
+        let invoke = self.invoke.upgrade().ok_or(ReceiveError::Lost)?;
+        match invoke(self.action)? {
+            Reply::Hint { changed } => Ok(changed),
+            _ => Err(ReceiveError::Unknown),
+        }
+    }
+}
+
 struct Head<'a> {
     proof: RemoteFrame<'a>,
     // Set only for the receiver's own output, or after an explicit commit.
@@ -644,6 +730,28 @@ struct Head<'a> {
 }
 
 impl<'a> RemoteInbox<'a> {
+    /// Observe new contacts and selected previously empty conversations
+    /// together. Omitted heads remain covered by the next bounded rescan.
+    pub fn prepare_wait(
+        &self,
+        previous: Vec<String>,
+        mut idle: Vec<String>,
+        timeout_ms: u64,
+    ) -> Result<RemoteWait<'a>, ReceiveError> {
+        idle.truncate(MAX_PENDING);
+        self.seat.authority.with(|grant| {
+            check_wait(require_live(&mut grant.window)?, timeout_ms)?;
+            Ok(RemoteWait {
+                invoke: Arc::downgrade(&grant.invoke),
+                action: Action::Wait {
+                    previous,
+                    idle,
+                    timeout_ms,
+                },
+            })
+        })
+    }
+
     fn live(&self) -> Result<Duration, ReceiveError> {
         self.seat
             .authority
@@ -868,6 +976,7 @@ mod tests {
                             peers: vec!["bob".into()],
                         }
                     }
+                    Action::Wait { .. } => panic!("unexpected passive wait"),
                     Action::Release {} => {
                         calls.push("release");
                         Reply::Released {}
@@ -1174,6 +1283,11 @@ mod tests {
                 },
                 Action::Peers {
                     previous: vec![],
+                    timeout_ms: 0,
+                },
+                Action::Wait {
+                    previous: vec![],
+                    idle: vec![],
                     timeout_ms: 0,
                 },
             ] {

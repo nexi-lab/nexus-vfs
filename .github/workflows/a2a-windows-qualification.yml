@@ -45,3 +45,10 @@ jobs:
         run: .github/scripts/named-tests.sh replicated_stream_append_wakes_a_parked_watch_only_with_the_observer -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_stream_wakeup_replication
       - name: Check multi-version storage and consumer permissions
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_storage_upgrade_permission -- --test-threads=1
+      - name: Verify stream watch formatting
+        if: always()
+        run: |
+          rustfmt --edition 2021 --config skip_children=true --check \
+            rust/a2a/src/{lib,receiver,receiver_service}.rs \
+            rust/kernel/src/{core/file_watch,kernel/observability}.rs \
+            rust/transport/tests/receiver_migration.rs

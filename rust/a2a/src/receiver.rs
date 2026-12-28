@@ -155,57 +155,117 @@ impl<'a> Receiver<'a> {
     /// A name is a hint, including when a link predates its transcript.
     /// No index content or target supplies the data path for next().
     pub fn peers(&self, previous: &[String], timeout_ms: u64) -> Result<Vec<String>, KernelError> {
+        let directory = conversation_index(self.actor);
+        match self.observe(&directory, previous, &[], timeout_ms)? {
+            std::ops::ControlFlow::Break(peers) => Ok(peers),
+            std::ops::ControlFlow::Continue(_) => self.contacts(&directory),
+        }
+    }
+
+    fn contacts(&self, directory: &str) -> Result<Vec<String>, KernelError> {
         use kernel::meta_store::{DT_LINK, DT_REG};
         use kernel::Permission;
-        use std::ops::ControlFlow;
-
-        let directory = conversation_index(self.actor);
-        let scan = || {
-            self.kernel
-                .check_metadata_permission(&directory, Permission::Read, self.ctx)?;
-            let entries = match self.kernel.sys_readdir_checked(
-                &directory,
-                &self.ctx.zone_id,
-                self.ctx.is_admin,
-                Default::default(),
-            ) {
-                Ok(entries) => entries,
-                // First contact may create the directory itself.
-                Err(KernelError::FileNotFound(path)) if path == directory => Vec::new(),
-                Err(error) => return Err(error),
-            };
-            let mut peers = Vec::new();
-            for (path, kind) in entries {
-                // Legacy indexes may be regular files. Neither shape is read.
-                if !matches!(kind, DT_LINK | DT_REG) {
-                    continue;
-                }
-                let Some((parent, peer)) = path.rsplit_once('/') else {
-                    continue;
-                };
-                if parent != directory || !valid_agent_segment(peer) || peer == self.actor {
-                    continue;
-                }
-                match self
-                    .kernel
-                    .check_metadata_permission(&path, Permission::Read, self.ctx)
-                {
-                    Ok(()) => peers.push(peer.to_owned()),
-                    Err(KernelError::PermissionDenied(_)) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(peers)
+        self.kernel
+            .check_metadata_permission(directory, Permission::Read, self.ctx)?;
+        let entries = match self.kernel.sys_readdir_checked(
+            directory,
+            &self.ctx.zone_id,
+            self.ctx.is_admin,
+            Default::default(),
+        ) {
+            Ok(entries) => entries,
+            // First contact may create the directory itself.
+            Err(KernelError::FileNotFound(path)) if path == directory => Vec::new(),
+            Err(error) => return Err(error),
         };
-        match self
-            .kernel
-            .watch_directory_with_recheck(&directory, self.ctx, timeout_ms, || match scan() {
-                Ok(now) if timeout_ms > 0 && now == previous => None,
-                ready => Some(ready),
-            })? {
-            ControlFlow::Break(ready) => ready,
-            ControlFlow::Continue(_) => scan(),
+        let mut peers = Vec::new();
+        for (path, kind) in entries {
+            // Legacy indexes may be regular files. Neither shape is read.
+            if !matches!(kind, DT_LINK | DT_REG) {
+                continue;
+            }
+            let Some((parent, peer)) = path.rsplit_once('/') else {
+                continue;
+            };
+            if parent != directory || !valid_agent_segment(peer) || peer == self.actor {
+                continue;
+            }
+            match self
+                .kernel
+                .check_metadata_permission(&path, Permission::Read, self.ctx)
+            {
+                Ok(()) => peers.push(peer.to_owned()),
+                Err(KernelError::PermissionDenied(_)) => continue,
+                Err(error) => return Err(error),
+            }
         }
+        Ok(peers)
+    }
+
+    /// Watch only empty heads. An already offered record must not keep
+    /// waking the dispatcher, and a hint must never rotate its proof.
+    pub(super) fn wait(
+        &self,
+        previous: &[String],
+        idle: &[String],
+        timeout_ms: u64,
+    ) -> Result<bool, KernelError> {
+        let directory = conversation_index(self.actor);
+        Ok(self
+            .observe(&directory, previous, idle, timeout_ms)?
+            .continue_value()
+            .unwrap_or(true))
+    }
+
+    fn observe(
+        &self,
+        directory: &str,
+        previous: &[String],
+        idle: &[String],
+        timeout_ms: u64,
+    ) -> Result<std::ops::ControlFlow<Vec<String>, bool>, KernelError> {
+        let streams = idle
+            .iter()
+            .map(|peer| self.transcript(peer))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = self.kernel.watch_directory_and_streams(
+            directory,
+            &streams,
+            self.ctx,
+            timeout_ms,
+            || {
+                let now = match self.contacts(directory) {
+                    Ok(now) if timeout_ms > 0 && now == previous => now,
+                    ready => return Some(ready),
+                };
+                for peer in idle {
+                    if !now.contains(peer) {
+                        return Some(Err(KernelError::PermissionDenied("unknown contact".into())));
+                    }
+                    match self.next_with_position(peer, 0) {
+                        Ok((_, None)) => {}
+                        Ok(_) => return Some(Ok(now)),
+                        Err(error) => return Some(Err(error)),
+                    }
+                }
+                None
+            },
+        )?;
+        match result {
+            std::ops::ControlFlow::Break(ready) => ready.map(std::ops::ControlFlow::Break),
+            std::ops::ControlFlow::Continue(hint) => Ok(std::ops::ControlFlow::Continue(hint)),
+        }
+    }
+
+    fn transcript(&self, peer: &str) -> Result<String, KernelError> {
+        if !valid_agent_segment(peer) || peer == self.actor {
+            return Err(KernelError::InvalidPath(
+                "expected a distinct peer name".into(),
+            ));
+        }
+        Ok(conversation_transcript_path(&conversation_id(
+            self.actor, peer,
+        )))
     }
 
     /// Read one complete record. Leaving it uncommitted preserves redelivery.
@@ -224,12 +284,7 @@ impl<'a> Receiver<'a> {
         peer: &str,
         timeout_ms: u64,
     ) -> Result<(u64, Option<ConsumerFrame<'_>>), KernelError> {
-        if !valid_agent_segment(peer) || peer == self.actor {
-            return Err(KernelError::InvalidPath(
-                "expected a distinct peer name".into(),
-            ));
-        }
-        let path = conversation_transcript_path(&conversation_id(self.actor, peer));
+        let path = self.transcript(peer)?;
         let read = |wait| {
             self.kernel
                 .read_next_with_position(&path, self.ctx, &self.lease, wait)

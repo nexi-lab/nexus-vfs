@@ -86,6 +86,83 @@ fn with_wal(test: impl FnOnce(&Kernel, &str)) {
     }
 }
 
+#[test]
+fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewal() {
+    use a2a::{ReceiveError, RemoteReceiver};
+    with_wal(|kernel, path| {
+        let a = actor("a");
+        let b = actor("b");
+        let mut inbox = RemoteReceiver::claim_with(|method, data| {
+            let (service, method) = method.split_once('.').unwrap();
+            kernel
+                .dispatch_rust_call_ctx(&a, service, method, data)
+                .unwrap()
+        })
+        .unwrap()
+        .into_inbox();
+        let peers = inbox.peers(&[], 0).unwrap();
+        assert_eq!(peers, ["b"]);
+        assert_eq!(inbox.head("b", 0).unwrap(), (0, None));
+        // The tail advanced before registration. The armed recheck must
+        // catch it without waiting for a second publication.
+        let before = inbox
+            .prepare_wait(peers.clone(), peers.clone(), 5000)
+            .unwrap();
+        kernel
+            .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
+            .unwrap();
+        assert!(before.wait().unwrap());
+        let (start, head) = inbox.head("b", 0).unwrap();
+        assert_eq!(start, 0);
+        assert!(head.is_some());
+        let armed = || {
+            let until = std::time::Instant::now() + Duration::from_secs(3);
+            while kernel.armed_watch_count() == 0 {
+                assert!(std::time::Instant::now() < until, "wait was never armed");
+                std::thread::yield_now();
+            }
+        };
+        let directory = inbox.prepare_wait(peers.clone(), vec![], 5000).unwrap();
+        std::thread::scope(|scope| {
+            let parked = scope.spawn(move || directory.wait());
+            armed();
+            let other = inbox.prepare_wait(peers.clone(), vec![], 1).unwrap();
+            assert_eq!(other.wait(), Err(ReceiveError::Busy));
+            inbox.renew().unwrap();
+            assert!(inbox.commit("b", start).unwrap());
+            assert!(!parked.is_finished());
+            let ctx = OperationContext::new("owner", "root", true, None, true);
+            a2a::ensure_conversation(kernel, &ctx, "a", "c").unwrap();
+            assert_eq!(parked.join().unwrap(), Ok(true));
+        });
+        let peers = inbox.peers(&[], 0).unwrap();
+        assert_eq!(peers, ["b", "c"]);
+        let tail = inbox
+            .prepare_wait(peers.clone(), vec!["b".into()], 5000)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let parked = scope.spawn(move || tail.wait());
+            armed();
+            kernel
+                .write(path, &b, THREE, WriteMode::StreamOnce(b"third"))
+                .unwrap();
+            assert_eq!(parked.join().unwrap(), Ok(true));
+        });
+        assert_eq!(kernel.armed_watch_count(), 0);
+        assert_eq!(inbox.head("b", 0).unwrap().0, 1);
+        assert!(inbox.commit("b", 1).unwrap());
+        assert!(!inbox
+            .prepare_wait(peers.clone(), vec!["b".into()], 1)
+            .unwrap()
+            .wait()
+            .unwrap());
+        let retired = inbox.prepare_wait(peers, vec![], 100).unwrap();
+        inbox.release().unwrap();
+        assert_eq!(retired.wait(), Err(ReceiveError::Lost));
+        assert_eq!(kernel.armed_watch_count(), 0);
+    });
+}
+
 // A service with only the Tier 1 surface can spend the read proof. It
 // cannot supply a new offset, choose the resource or replace the reader.
 fn accept(

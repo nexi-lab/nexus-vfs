@@ -15,6 +15,7 @@
 
 use globset::{Glob, GlobMatcher};
 use parking_lot::{Condvar, Mutex, RwLock};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,10 +38,17 @@ struct WatchNotify {
 
 enum WatchTarget {
     Pattern(GlobMatcher),
-    Stream { zone: String, path: String },
+    Stream {
+        zone: String,
+        path: String,
+    },
     // Direct child publications are routed by their owning zone, independently
     // of the legacy glob namespace. The waiter only receives a rescan hint.
-    Directory { zone: String, path: String },
+    Directory {
+        zone: String,
+        path: String,
+        streams: HashSet<String>,
+    },
 }
 
 impl WatchTarget {
@@ -53,7 +61,10 @@ impl WatchTarget {
     fn matches(&self, event: &FileEvent) -> bool {
         match self {
             Self::Pattern(glob) => glob.is_match(event.path()),
-            Self::Directory { .. } => false,
+            Self::Directory { zone, streams, .. } => {
+                zone == event.zone_id.as_deref().unwrap_or(contracts::ROOT_ZONE_ID)
+                    && streams.contains(event.path())
+            }
             Self::Stream { zone, path } => {
                 zone == event.zone_id.as_deref().unwrap_or(contracts::ROOT_ZONE_ID)
                     && path == event.path()
@@ -134,7 +145,7 @@ impl FileWatchRegistry {
         }
         let parent = if parent.is_empty() { "/" } else { parent };
         self.notify_where(
-            |target| matches!(target, WatchTarget::Directory { zone: z, path } if z == zone && path == parent),
+            |target| matches!(target, WatchTarget::Directory { zone: z, path, .. } if z == zone && path == parent),
             || FileEvent::with_zone(crate::dispatch::FileEventType::MetadataChange, parent, zone),
         );
     }
@@ -187,9 +198,17 @@ impl FileWatchRegistry {
         &self,
         zone: String,
         path: String,
+        streams: HashSet<String>,
         timeout_ms: u64,
     ) -> ArmedWatch<'_> {
-        self.arm_target(WatchTarget::Directory { zone, path }, timeout_ms)
+        self.arm_target(
+            WatchTarget::Directory {
+                zone,
+                path,
+                streams,
+            },
+            timeout_ms,
+        )
     }
 
     fn arm_target(&self, target: WatchTarget, timeout_ms: u64) -> ArmedWatch<'_> {
