@@ -3,8 +3,7 @@
 //! The lease is an opaque handle issued by this kernel, never reconstructed
 //! from lock listings or request fields.
 
-use super::syscall::{AttributeChange, KernelSyscall};
-use super::{stream_mgr_err, Kernel, KernelError, OperationContext, SysSetAttrResult};
+use super::{stream_mgr_err, Kernel, KernelError, OperationContext};
 use crate::stream::StreamBackend;
 use crate::Permission;
 use contracts::lock_state::Locks;
@@ -151,37 +150,12 @@ impl ConsumerFrame<'_> {
 impl StreamReceipt {
     /// Resolve permissions and the original backend again under the current
     /// authenticated caller. No raw path, cursor or lease is accepted here.
-    pub fn commit(
-        &self,
-        kernel: &impl KernelSyscall,
-        ctx: &OperationContext,
-    ) -> Result<(), KernelError> {
-        kernel
-            .sys_setattr(
-                &self.path,
-                ctx,
-                AttributeChange::Commit(self),
-                "",
-                None,
-                None,
-                None,
-                "",
-                &ctx.zone_id,
-                false,
-                0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+    pub fn commit(&self, kernel: &Kernel, ctx: &OperationContext) -> Result<(), KernelError> {
+        kernel.validate_stream_receipt(ctx, self)?;
+        self.stream
+            .progress(&self.lease, Some(self.offset))
             .map(|_| ())
+            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))
     }
 }
 
@@ -333,7 +307,7 @@ impl Kernel {
             stream,
             offset,
         };
-        self.validate_stream_receipt(path, ctx, &receipt)?;
+        self.validate_stream_receipt(ctx, &receipt)?;
         if receipt
             .stream
             .progress(lease, None)
@@ -365,40 +339,15 @@ impl Kernel {
 
     fn validate_stream_receipt(
         &self,
-        path: &str,
         ctx: &OperationContext,
         receipt: &StreamReceipt,
     ) -> Result<(), KernelError> {
-        let (key, stream) = self.consumer_stream(path, ctx, &receipt.lease)?;
-        if receipt.path != path || receipt.key != key || !Arc::ptr_eq(&receipt.stream, &stream) {
+        let (key, stream) = self.consumer_stream(&receipt.path, ctx, &receipt.lease)?;
+        if receipt.key != key || !Arc::ptr_eq(&receipt.stream, &stream) {
             return Err(KernelError::NotCommitted(
                 "stream changed since read".into(),
             ));
         }
         Ok(())
-    }
-
-    pub(super) fn commit_stream_receipt(
-        &self,
-        path: &str,
-        ctx: &OperationContext,
-        receipt: &StreamReceipt,
-    ) -> Result<SysSetAttrResult, KernelError> {
-        self.validate_stream_receipt(path, ctx, receipt)?;
-        receipt
-            .stream
-            .progress(&receipt.lease, Some(receipt.offset))
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
-        Ok(SysSetAttrResult {
-            path: path.into(),
-            created: false,
-            entry_type: i32::from(crate::meta_store::DT_STREAM),
-            updated: vec!["consumer_position".into()],
-            backend_name: None,
-            capacity: None,
-            shm_path: None,
-            data_rd_fd: None,
-            space_rd_fd: None,
-        })
     }
 }

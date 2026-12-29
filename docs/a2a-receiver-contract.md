@@ -232,13 +232,12 @@ No message or peer index supplies a receipt, a cursor or the receiving actor.
 The caller renews while active, releases on shutdown and handles loss of
 ownership. Drops leave an unrenewed lease to expire.
 
-An embedded service can accept a `StreamReceipt` with just a
-`K: KernelSyscall` handle and the current authenticated context. Both
-`frame.commit()` and `receipt.commit(kernel, ctx)` use the same Tier 1
-`sys_setattr` operation. Its `AttributeChange::Commit` variant borrows
-the original read proof. It accepts no replacement position. Existing
-integer entry types still select ordinary metadata operations. Implementers
-of the trait must forward both variants, including the borrowed proof.
+An embedded service calls `frame.commit()` after durable host acceptance.
+To release the frame earlier, keep its opaque, non-serializable read receipt
+and call `receipt.commit(&kernel, ctx)` with the current authenticated context.
+Both forms use the same proof and implementation. A receipt binds the path,
+lease, stream and original offset. The caller cannot supply a new position.
+Ordinary `sys_setattr` retains its existing integer entry type and signature.
 
 The operation changes a consumer attribute of the existing stream. It adds
 no data, does not move the tail and never wakes a reader waiting for a new
@@ -246,13 +245,13 @@ frame. Giving a writer this power via `sys_write` would conflate two separate
 permissions. Advancing on `sys_read` would lose a frame when a host refuses
 the input. A general inode revision would change on unrelated appends, and
 a separate cursor file would need another transaction to fence a lost lease.
-The typed change lets a read receipt authorize a single conditional advance
-without adding a syscall or allowing an arbitrary metadata patch.
+The receipt itself authorizes a single conditional advance without a new
+syscall, a general metadata patch or unused mount arguments.
 
 `Kernel::read_next` combines a confirmed position read with the existing
 blocking stream read and rechecks authority, target and position before
-returning a frame. `frame.commit()` passes its private receipt through
-the inherent `Kernel::sys_setattr` to the same WAL backend. The receipt
+returning a frame. Commit checks that same authority and target, then
+conditionally advances progress on the original WAL backend. The receipt
 can spend just one frame. A changed target, missing entry, incorrect type,
 expired or replaced holder, different principal or out-of-range position
 cannot advance the cursor. A consumer behind retention needs recovery. The
@@ -480,12 +479,20 @@ its own disk and selects `RequireMemberReader` against the observed group
 configuration before submitting the data command. A fixed local group
 prepares only its own store.
 
+An unreachable member blocks first selection. After selection, a receiver
+still needs the authoritative leader and a quorum for fresh lease and
+progress decisions. A local replica alone cannot establish a new right to
+deliver, read an authoritative position, or commit consumption while cut off
+from the leader. Local outbound queuing does not establish delivery.
+
 The rollback boundary is **per disk**. A prepared log boundary can outlive
 a failed or timed-out request. Check each store even after a failed rollout.
 An ordinary-stream rollback with the old format intact is independent of
-the new-format test. The latter exercises an rc.23 learner refusing selection,
-an in-place upgrade, first append, restart and `StreamReplay(0)` without an
-extra frame. It does not establish downgrade compatibility after activation.
+the new-format test. The latter exercises first claim and append refusal
+with an rc.23 learner, refusal while offline, reopening the old disk with
+rc.23, an in-place upgrade, a successful grant and append, restart and
+`StreamReplay(0)` without an extra frame. It does not establish downgrade
+compatibility after activation.
 Keep compatible binaries for forward recovery. Any return to older backups
 needs a coordinated recovery plan that accounts for later committed data.
 

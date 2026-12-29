@@ -1512,11 +1512,11 @@ impl Kernel {
     ///
     /// `/__sys__/` paths are dispatched by Python BEFORE reaching Rust.
     #[allow(clippy::too_many_arguments)]
-    pub fn sys_setattr<'a>(
+    pub fn sys_setattr(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: impl Into<syscall::AttributeChange<'a>>,
+        entry_type: i32,
         // -- DT_MOUNT params (entry_type == 2) --
         backend_name: &str,
         backend: Option<Arc<dyn crate::abc::object_store::ObjectStore>>,
@@ -1556,12 +1556,6 @@ impl Kernel {
         // registration so remote reads resolve through the correct metastore.
         remote_metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
     ) -> Result<SysSetAttrResult, KernelError> {
-        let entry_type = match entry_type.into() {
-            syscall::AttributeChange::Entry(kind) => kind,
-            syscall::AttributeChange::Commit(receipt) => {
-                return self.commit_stream_receipt(path, ctx, receipt);
-            }
-        };
         if entry_type == i32::from(crate::meta_store::DT_MOUNT) {
             let target = match source.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(addr) => crate::dlc::MountZone::Join(addr),

@@ -43,7 +43,6 @@ use std::sync::Arc;
 use contracts::OperationContext;
 
 use crate::core::dispatch::FileEvent;
-use crate::kernel::stream_delivery::StreamReceipt;
 use crate::kernel::{
     KernelError, StatResult, SysCopyResult, SysReadResult, SysRenameResult, SysSetAttrResult,
     SysUnlinkResult, SysWriteResult,
@@ -74,19 +73,6 @@ pub struct ReaddirOpts {
     pub recursive: bool,
     /// Cap the number of returned entries (`None` = unbounded).
     pub limit: Option<usize>,
-}
-
-/// Tier 1 metadata intent. Existing entry codes keep their meaning.
-/// Only an opaque receipt from a stream read can advance a consumer.
-pub enum AttributeChange<'a> {
-    Entry(i32),
-    Commit(&'a StreamReceipt),
-}
-
-impl From<i32> for AttributeChange<'_> {
-    fn from(kind: i32) -> Self {
-        Self::Entry(kind)
-    }
 }
 
 /// Tier 1 write intent. A keyed write is valid only on a durable DT_STREAM.
@@ -180,20 +166,19 @@ pub trait KernelSyscall: Send + Sync + 'static {
         recursive: bool,
     ) -> Result<SysUnlinkResult, KernelError>;
 
-    /// Pass the integer entry code for ordinary metadata or use
-    /// [`StreamReceipt::commit`] to submit the proof of a stream read.
-    /// The full inherent `sys_setattr` signature includes kernel-internal
+    /// Full inherent `sys_setattr` signature (22 params). Kernel-internal
     /// types (`Arc<dyn ObjectStore>`, `Arc<dyn MetaStore>`, `Box<dyn
-    /// Any + Send + Sync>`). Service callers that don't touch DT_MOUNT
+    /// Any + Send + Sync>`) appear here because the trait lives in
+    /// the kernel crate. Service callers that don't touch DT_MOUNT
     /// pass `""` / `None` for the mount-only params; production
     /// labelling (`/* backend */ None`, `/* metastore */ None`, …)
     /// keeps callsites readable.
     #[allow(clippy::too_many_arguments)]
-    fn sys_setattr<'a>(
+    fn sys_setattr(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: impl Into<AttributeChange<'a>>,
+        entry_type: i32,
         backend_name: &str,
         backend: Option<Arc<dyn crate::abc::object_store::ObjectStore>>,
         metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,
@@ -337,11 +322,11 @@ impl KernelSyscall for crate::kernel::Kernel {
         self.sys_unlink_single(path, ctx, recursive)
     }
 
-    fn sys_setattr<'a>(
+    fn sys_setattr(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: impl Into<AttributeChange<'a>>,
+        entry_type: i32,
         backend_name: &str,
         backend: Option<Arc<dyn crate::abc::object_store::ObjectStore>>,
         metastore: Option<Arc<dyn crate::meta_store::MetaStore>>,

@@ -379,11 +379,11 @@ fn unavailable_transcript_observation_precedes_any_provisioning() {
 
 #[allow(clippy::too_many_arguments)]
 impl KernelSyscall for CountingKernel {
-    fn sys_setattr<'a>(
+    fn sys_setattr(
         &self,
         path: &str,
         ctx: &OperationContext,
-        entry_type: impl Into<kernel::kernel::syscall::AttributeChange<'a>>,
+        entry_type: i32,
         backend_name: &str,
         backend: Option<Arc<dyn kernel::abc::object_store::ObjectStore>>,
         metastore: Option<Arc<dyn kernel::meta_store::MetaStore>>,

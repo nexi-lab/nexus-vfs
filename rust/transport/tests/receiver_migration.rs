@@ -3,8 +3,7 @@
 use a2a::migration::{History, Import, Positions, Reader};
 use a2a::{conversation_id, conversation_reader_path, conversation_transcript_path, Receiver};
 use kernel::kernel::convenience::KernelConvenience;
-use kernel::kernel::stream_delivery::StreamReceipt;
-use kernel::kernel::syscall::{KernelSyscall, WriteMode};
+use kernel::kernel::syscall::WriteMode;
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,18 +223,8 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
     });
 }
 
-// A service with only the Tier 1 surface can spend the read proof. It
-// cannot supply a new offset, choose the resource or replace the reader.
-fn accept(
-    kernel: &impl KernelSyscall,
-    ctx: &OperationContext,
-    receipt: &StreamReceipt,
-) -> Result<(), KernelError> {
-    receipt.commit(kernel, ctx)
-}
-
 #[test]
-fn generic_service_commits_only_its_original_read_across_tail_growth_and_handoff() {
+fn detached_receipt_commits_only_its_original_read_across_tail_growth_and_handoff() {
     with_wal(|kernel, path| {
         let (a, b) = (actor("a"), actor("b"));
         let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
@@ -249,16 +238,16 @@ fn generic_service_commits_only_its_original_read_across_tail_growth_and_handoff
             .write(path, &b, THREE, WriteMode::StreamOnce(b"third"))
             .unwrap();
         bob.next("a", 0).unwrap().unwrap().commit().unwrap();
-        assert!(accept(kernel, &b, &first).is_err());
+        assert!(first.commit(kernel, &b).is_err());
         assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
-        accept(kernel, &a, &first).unwrap();
-        accept(kernel, &a, &first).unwrap();
+        first.commit(kernel, &a).unwrap();
+        first.commit(kernel, &a).unwrap();
         let (body, outstanding) = alice.next("b", 0).unwrap().unwrap().into_parts();
         assert_eq!(body, THREE);
         alice.release().unwrap();
         let replacement = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
-        assert!(accept(kernel, &a, &first).is_err());
-        assert!(accept(kernel, &a, &outstanding).is_err());
+        assert!(first.commit(kernel, &a).is_err());
+        assert!(outstanding.commit(kernel, &a).is_err());
         let next = replacement.next("b", 0).unwrap().unwrap();
         assert_eq!((next.offset(), next.data()), (1, THREE));
         next.commit().unwrap();

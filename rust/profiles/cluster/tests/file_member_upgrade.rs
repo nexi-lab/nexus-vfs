@@ -80,6 +80,14 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
     let node = group.consensus_node();
     let config = founder.client_config();
     let prefix = kernel::core::stream::wal::wal_stream_prefix("/ordered");
+    let seat = "/agents/test/receiver.lock";
+    let claim = Command::AcquireExclusiveLease {
+        path: seat.into(),
+        lock_id: "exclusive".into(),
+        ttl_secs: 300,
+        holder_info: kernel::kernel::stream_delivery::StreamLease::tag(&[5; 32]),
+        now_secs: 0,
+    };
     let request = Command::AppendStreamOnce {
         stream_prefix: prefix.clone(),
         request: [7; 32],
@@ -101,12 +109,16 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
 
         // The only voter is current and permits upgrades. An actual released
         // learner must still block entry into the new log format.
-        let error = node.propose(request.clone()).await.unwrap_err();
         let member = format!("member {}", rolling.id);
-        assert!(
-            matches!(&error, RaftError::ProposalRejected(why) if why.contains(&member)),
-            "{error}"
-        );
+        for command in [claim.clone(), request.clone()] {
+            let error = node.propose(command).await.unwrap_err();
+            assert!(
+                matches!(&error, RaftError::ProposalRejected(why) if why.contains(&member)),
+                "{error}"
+            );
+        }
+        let held = node.read_linearizable(|sm| sm.get_lock(seat)).await;
+        assert!(held.unwrap().unwrap().is_none());
         let before = writer.get_cluster_info().await.unwrap();
         assert!(!before.storage_readers.unwrap().prepared.contains(&codec));
         let tail = node.read_linearizable(|sm| sm.stream_tail(&prefix)).await;
@@ -115,6 +127,20 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
         await_local_marker(&mut reader, "after-refusal").await;
         old.stop().await;
 
+        // Loss of the learner still leaves a voting quorum. It must not
+        // turn the same request into an implicit format activation.
+        node.propose(claim.clone()).await.unwrap_err();
+        let offline = writer.get_cluster_info().await.unwrap();
+        assert!(!offline.storage_readers.unwrap().prepared.contains(&codec));
+        let held = node.read_linearizable(|sm| sm.get_lock(seat)).await;
+        assert!(held.unwrap().unwrap().is_none());
+        let reopened = rolling.start(&previous, BOOT_ZONE, TIMEOUT).await;
+        let mut reader = client(&rolling.endpoint(), &config).await;
+        await_local_marker(&mut reader, "after-refusal").await;
+        write_marker(&mut writer, "released-reopen").await;
+        await_local_marker(&mut reader, "released-reopen").await;
+        reopened.stop().await;
+
         let upgraded = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
         let mut reader = client(&rolling.endpoint(), &config).await;
         write_marker(&mut writer, "upgraded").await;
@@ -122,6 +148,8 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
         let before = reader.get_cluster_info().await.unwrap();
         assert_eq!(before.node_id, rolling.id);
         assert!(!before.storage_readers.unwrap().prepared.contains(&codec));
+        let grant = node.propose(claim).await.unwrap();
+        assert!(matches!(grant, CommandResult::LockResult(r) if r.acquired));
         let first = node.propose(request.clone()).await.unwrap();
         assert!(matches!(first, CommandResult::Value(offset) if offset == 0u64.to_be_bytes()));
         write_marker(&mut writer, "after-activation").await;
