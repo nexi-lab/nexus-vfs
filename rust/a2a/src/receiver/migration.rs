@@ -9,6 +9,7 @@
 use crate::addresses::valid_agent_segment;
 use crate::{conversation_id, conversation_transcript_path, Receiver};
 use kernel::kernel::convenience::KernelConvenience;
+use kernel::kernel::stream_delivery::ticket_tail;
 use kernel::kernel::syscall::WriteMode;
 use kernel::kernel::{Kernel, KernelError};
 use serde::Deserialize;
@@ -108,6 +109,11 @@ impl<'a> Import<'a> {
             let (writer, send_id) = super::ordinary_record(actors, bytes).map_err(invalid)?;
             let recipient = 1 - writer;
             if let Some(id) = send_id {
+                // A legacy export cannot prove the issuance bound. Even a
+                // valid ticket would start receipt retirement mid-import.
+                if ticket_tail(id.as_bytes())?.is_some() {
+                    return Err(invalid("reserved stream ticket in legacy history"));
+                }
                 let request = id.as_bytes().to_vec();
                 let prior = *sends.entry((writer, id)).or_insert(records.len());
                 if prior == records.len() {

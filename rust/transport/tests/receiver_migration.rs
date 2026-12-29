@@ -3,6 +3,7 @@
 use a2a::migration::{History, Import, Positions, Reader};
 use a2a::{conversation_id, conversation_reader_path, conversation_transcript_path, Receiver};
 use kernel::kernel::convenience::KernelConvenience;
+use kernel::kernel::stream_delivery::stream_ticket;
 use kernel::kernel::syscall::WriteMode;
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use std::sync::Arc;
@@ -622,6 +623,65 @@ fn untrusted_or_ambiguous_history_cannot_become_verified_peer_input() {
             next: [2, 1]
         }
     );
+}
+
+#[test]
+fn legacy_history_cannot_activate_the_receipt_window() {
+    let empty = [side("a", None), side("b", None)];
+    let message = |from: &str, to: &str, id: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "from": from, "to": to, "body": "hello", "send_id": id
+        }))
+        .unwrap()
+    };
+    let ticket = stream_ticket(0, 7);
+    for id in [&ticket, &stream_ticket(42, 7), &format!("{ticket}x")] {
+        for (from, to) in [("a", "b"), ("b", "a")] {
+            let reserved = message(from, to, id);
+            let source = [ONE, reserved.as_slice(), THREE];
+            let lines = [ONE, b"\n", &reserved, b"\r\n", THREE, b"\n"].concat();
+            for history in [wal(&source), History::JsonLines(&lines)] {
+                assert!(matches!(
+                    Import::prepare(history, empty),
+                    Err(KernelError::NotCommitted(reason)) if reason.contains("ticket")
+                ));
+            }
+            // Even a pair of fully advanced cursors cannot make it safe.
+            let consumed = Some(br#"{"read_offset":3}"#.as_slice());
+            let readers = [side("a", consumed), side("b", consumed)];
+            assert!(Import::prepare(wal(&source), readers).is_err());
+        }
+    }
+
+    // Similar opaque IDs retain their original bytes and writer receipts.
+    let opaque = format!("old-{ticket}");
+    let old = message("a", "b", &opaque);
+    let source = [ONE, old.as_slice(), THREE, old.as_slice()];
+    let readers = [empty[0], side("b", Some(br#"{"read_offset":1}"#))];
+    let import = Import::prepare(wal(&source), readers).unwrap();
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        for _ in 0..2 {
+            assert_eq!(import.restore([&alice, &bob]).unwrap().frames, 3);
+        }
+        // The same well-formed ticket remains valid for a live write.
+        let live = message("b", "a", &ticket);
+        for (ctx, bytes, key, offset) in [
+            (&b, &live, &ticket, 3),
+            (&a, &old, &opaque, 1),
+            (&b, &live, &ticket, 3),
+        ] {
+            let mode = WriteMode::StreamOnce(key.as_bytes());
+            assert_eq!(kernel.write(path, ctx, bytes, mode).unwrap().size, offset);
+        }
+        assert_eq!(kernel.stream_tail(path).unwrap(), 4);
+        assert_eq!(alice.next("b", 0).unwrap().unwrap().data(), ONE);
+        assert_eq!(bob.next("a", 0).unwrap().unwrap().data(), old.as_slice());
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
 }
 
 #[test]

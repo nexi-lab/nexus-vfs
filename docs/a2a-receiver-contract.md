@@ -570,7 +570,13 @@ reads a production directory, issues credentials or changes source files.
    from zero, or a complete JSONL file. Both readers' offsets must land on
    source boundaries. JSONL counts bytes including line endings. WAL counts
    committed frames. A trailing partial line, an out-of-range cursor or
-   malformed evidence stops the import before any writes.
+   malformed evidence stops the import before any writes. The kernel's
+   request parser must classify every legacy send ID as opaque. Reject
+   both valid and malformed reserved tickets even in a consumed prefix.
+   Interpreting a historical ID as a new ticket could start retiring
+   receipts partway through the import. For a ticketed WAL preserve the
+   original receipt window and floor through storage recovery. Transcript
+   bytes alone cannot reconstruct them.
 2. Check `positions()`. It maps both boundaries onto the same ordered sequence
    of unique sends. An identical retry under the same writer and send ID has
    one position. Reusing an ID with other bytes fails. Distinct IDs and the

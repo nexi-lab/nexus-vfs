@@ -19,7 +19,10 @@ pub fn stream_ticket(observed_tail: u64, nonce: u128) -> String {
     format!("{TICKET_PREFIX}{observed_tail:016x}-{nonce:032x}")
 }
 
-pub(super) fn ticket_tail(id: &[u8]) -> Result<Option<u64>, KernelError> {
+/// Classify a request exactly as a keyed write would. Only opaque IDs
+/// return `None`. A malformed ID in the reserved ticket namespace fails.
+/// The encoded tail is an issuance bound, never evidence of a past write.
+pub fn ticket_tail(id: &[u8]) -> Result<Option<u64>, KernelError> {
     let Some(body) = id.strip_prefix(TICKET_PREFIX.as_bytes()) else {
         return Ok(None);
     };
