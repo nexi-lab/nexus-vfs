@@ -22,6 +22,42 @@ fn slot(prefix: &str, count: u64) -> String {
     format!("__stream_slot__{:016x}{prefix}", count % LIMIT)
 }
 
+impl super::super::FullStateMachine {
+    /// A legacy sender can be first on a new WAL. Record its origin only
+    /// after *replicated* format selection, never from a local capability.
+    /// The first write and the selection may be in the same apply batch.
+    pub(in crate::raft::state_machine) fn mark_fresh_stream(
+        &self,
+        txn: &redb::WriteTransaction,
+        table: &mut redb::Table<'_, &[u8], &[u8]>,
+        prefix: &str,
+    ) -> Result<()> {
+        if !super::valid_prefix(prefix) {
+            return Ok(());
+        }
+        let rows = txn
+            .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                self.control_state.name(),
+            ))
+            .map_err(invalid)?;
+        if Self::member_reader_selected_in(&rows, crate::raft::MemberReader::StreamDelivery)? {
+            initialize(table, prefix)?;
+        }
+        Ok(())
+    }
+}
+
+fn initialize(table: &mut redb::Table<'_, &[u8], &[u8]>, prefix: &str) -> Result<()> {
+    if table
+        .insert(header(prefix).as_bytes(), [0; 16].as_slice())
+        .map_err(invalid)?
+        .is_some()
+    {
+        return Err(invalid("existing window without a stream tail"));
+    }
+    Ok(())
+}
+
 /// All lookups, admission and rotation use the same redb transaction as the
 /// entry, receipt, tail and applied index. No read from a replica, wall clock
 /// or process-local cache can change an apply decision.
@@ -55,9 +91,7 @@ pub(super) fn admit(
     // re-opened by a downgraded writer, even after snapshot installation.
     if count == 0 && observed.is_none() {
         if tail == 0 {
-            table
-                .insert(key.as_bytes(), [0; 16].as_slice())
-                .map_err(invalid)?;
+            initialize(table, prefix)?;
         }
         return Ok(None);
     }
@@ -215,6 +249,34 @@ mod tests {
         assert_eq!(count(b"__stream_receipt__"), LIMIT);
         assert_eq!(count(b"__stream_slot__"), LIMIT);
         assert_eq!(count(b"__stream_window__"), 1);
+    }
+
+    #[test]
+    fn window_distinguishes_old_history_from_an_ordinary_first_writer_after_selection() {
+        let store = RedbStore::open_temporary().unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        let p = wal_stream_prefix("/new-after-selection");
+        let old = wal_stream_prefix("/old-before-selection");
+        let plain = |path: &str| Command::AppendStreamEntry {
+            stream_prefix: path.to_owned(),
+            data: b"older writer".to_vec(),
+        };
+        fresh(sm.apply(1, &plain(&old)).unwrap(), 0);
+        sm.apply(
+            2,
+            &Command::RequireMemberReader(crate::raft::MemberReader::StreamDelivery),
+        )
+        .unwrap();
+        fresh(sm.apply(3, &plain(&p)).unwrap(), 0);
+        drop(sm);
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        fresh(sm.apply(4, &send(&p, 1, 2)).unwrap(), 1);
+        fresh(sm.apply(5, &plain(&old)).unwrap(), 1);
+        assert!(matches!(
+            sm.apply(6, &send(&old, 2, 3)).unwrap(),
+            CommandResult::StreamReceiptExpired
+        ));
+        assert_eq!(sm.stream_tail(&old).unwrap(), 2);
     }
 
     #[test]

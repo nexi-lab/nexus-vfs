@@ -2657,7 +2657,11 @@ impl FullStateMachine {
                 if tail.is_some() && seq.is_none() && keyed.is_some() {
                     return Err(super::RaftError::Storage("invalid stream tail".into()));
                 }
+                let fresh = tail.is_none();
                 drop(tail);
+                if fresh && matches!(command, Command::AppendStreamEntry { .. }) {
+                    self.mark_fresh_stream(txn, &mut table, stream_prefix)?;
+                }
                 let seq = seq.unwrap_or(0);
                 if let Some((request, observed_tail)) = keyed {
                     if let Some(result) = stream_delivery::reserve_append(
