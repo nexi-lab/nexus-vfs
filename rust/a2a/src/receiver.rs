@@ -211,6 +211,21 @@ impl<'a> Receiver<'a> {
         timeout_ms: u64,
     ) -> Result<bool, KernelError> {
         let directory = conversation_index(self.actor);
+        // Bound passive targets by the actual readable directory, not by
+        // the number of outstanding commits. Never resolve a caller-supplied
+        // name outside it. The armed recheck below closes the discovery gap.
+        if !idle.is_empty() {
+            let current = self.contacts(&directory)?;
+            if current != previous {
+                return Ok(true);
+            }
+            let mut eligible: std::collections::HashSet<_> = current.into_iter().collect();
+            if idle.iter().any(|peer| !eligible.remove(peer)) {
+                return Err(KernelError::PermissionDenied(
+                    "duplicate or unknown watch contact".into(),
+                ));
+            }
+        }
         Ok(self
             .observe(&directory, previous, idle, timeout_ms)?
             .continue_value()
@@ -239,9 +254,6 @@ impl<'a> Receiver<'a> {
                     ready => return Some(ready),
                 };
                 for peer in idle {
-                    if !now.contains(peer) {
-                        return Some(Err(KernelError::PermissionDenied("unknown contact".into())));
-                    }
                     match self.next_with_position(peer, 0) {
                         Ok((_, None)) => {}
                         Ok(_) => return Some(Ok(now)),

@@ -460,7 +460,15 @@ Earlier records with the formerly reserved bit remain invalid. Older readers
 cannot reopen upgraded stores. Never activate this on a live zone without
 qualifying its membership, upgrade and recovery paths.
 
-### Cancelling a passive wait
+### Watching idle contacts and cancelling a passive wait
+
+The receiver can watch every selected empty conversation in its readable
+contact directory with one registration. Pending frame proofs still have
+their own 128-contact limit. An idle watch allocates no such proof.
+The service checks the contact snapshot before resolving stream targets,
+refuses duplicate or unknown names and checks the directory again after
+arming. A changed directory returns a rescan hint. A restricted host may
+omit contacts and a change to an omitted stream alone need not wake it.
 
 A host with an interruptible transport can use `claim_with_cancellation` and
 `RemoteWait::wait_until`. Only the advisory wait receives the local stop

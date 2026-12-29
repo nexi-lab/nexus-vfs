@@ -304,9 +304,6 @@ impl Slot {
                 let mut seat = enter(&self.seat)?;
                 let receiver = seat.receiver(kernel, ctx)?;
                 check_wait(require_live(&mut seat.window)?, timeout_ms)?;
-                if idle.len() > MAX_PENDING {
-                    return Err(ReceiveError::Refused);
-                }
                 receiver
             };
             let changed = receiver.wait(&previous, &idle, timeout_ms)?;
@@ -771,15 +768,14 @@ struct Head<'a> {
 }
 
 impl<'a> RemoteInbox<'a> {
-    /// Observe new contacts and selected previously empty conversations
-    /// together. Omitted heads remain covered by the next bounded rescan.
+    /// Observe new contacts and every selected empty conversation together.
+    /// A passive watch holds no frame proofs and spends no pending slots.
     pub fn prepare_wait(
         &self,
         previous: Vec<String>,
-        mut idle: Vec<String>,
+        idle: Vec<String>,
         timeout_ms: u64,
     ) -> Result<RemoteWait<'a>, ReceiveError> {
-        idle.truncate(MAX_PENDING);
         let permit = self.wait_permit.as_ref().ok_or(ReceiveError::Lost)?;
         self.seat.authority.with(|grant| {
             check_wait(require_live(&mut grant.window)?, timeout_ms)?;

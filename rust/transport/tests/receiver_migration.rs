@@ -87,6 +87,54 @@ fn with_wal(test: impl FnOnce(&Kernel, &str)) {
 }
 
 #[test]
+fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
+    use a2a::{ReceiveError, RemoteReceiver};
+    with_wal(|kernel, path| {
+        let ctx = OperationContext::new("owner", "root", true, None, true);
+        for i in 0..128 {
+            a2a::ensure_conversation(kernel, &ctx, "a", &format!("idle-{i}")).unwrap();
+        }
+        let a = actor("a");
+        let mut inbox = RemoteReceiver::claim_with(|method, data| {
+            let (service, method) = method.split_once('.').unwrap();
+            kernel
+                .dispatch_rust_call_ctx(&a, service, method, data)
+                .unwrap()
+                .map_err(|_| ())
+        })
+        .unwrap()
+        .into_inbox();
+        let peers = inbox.peers(&[], 0).unwrap();
+        assert_eq!(peers.len(), 129);
+        for invalid in [vec!["b".into(), "b".into()], vec!["unknown".into()]] {
+            let wait = inbox.prepare_wait(peers.clone(), invalid, 100).unwrap();
+            assert_eq!(wait.wait(), Err(ReceiveError::Refused));
+            assert_eq!(kernel.armed_watch_count(), 0);
+        }
+        let mut idle = peers.clone();
+        idle.retain(|name| name != "b");
+        let subset = inbox.prepare_wait(peers.clone(), idle.clone(), 1).unwrap();
+        idle.push("b".into());
+        assert_eq!(inbox.head("b", 0).unwrap(), (0, None));
+        let full = inbox.prepare_wait(peers, idle, 5000).unwrap();
+        // Race a committed append against registration. With the old
+        // truncation both waits observed exactly the same 128 empty heads.
+        kernel
+            .write(path, &actor("b"), ONE, WriteMode::StreamOnce(b"same"))
+            .unwrap();
+        assert!(!subset.wait().unwrap());
+        assert!(full.wait().unwrap());
+        assert_eq!(kernel.armed_watch_count(), 0);
+        let (start, head) = inbox.head("b", 0).unwrap();
+        assert_eq!(start, 0);
+        assert!(head.is_some());
+        assert!(inbox.commit("b", start).unwrap());
+        assert_eq!(inbox.head("b", 0).unwrap(), (1, None));
+        inbox.release().unwrap();
+    });
+}
+
+#[test]
 fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewal() {
     use a2a::{ReceiveError, RemoteReceiver};
     with_wal(|kernel, path| {
