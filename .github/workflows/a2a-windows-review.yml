@@ -134,3 +134,11 @@ jobs:
           set -euo pipefail
           .github/scripts/named-tests.sh three_voter_zone_survives_founder_loss_via_new_leader -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss -- --exact
           git diff --exit-code
+      - name: Reject durable stream activation with the released learner and verify upgraded replay
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' && steps.baseline.outcome == 'success' }}
+        env:
+          NEXUS_FILE_PRIOR_BINARY: ${{ steps.baseline.outputs.binary }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh released_learner_blocks_stream_delivery_until_its_in_place_upgrade -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --exact
+          git diff --exit-code

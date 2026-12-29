@@ -240,6 +240,15 @@ the original read proof. It accepts no replacement position. Existing
 integer entry types still select ordinary metadata operations. Implementers
 of the trait must forward both variants, including the borrowed proof.
 
+The operation changes a consumer attribute of the existing stream. It adds
+no data, does not move the tail and never wakes a reader waiting for a new
+frame. Giving a writer this power via `sys_write` would conflate two separate
+permissions. Advancing on `sys_read` would lose a frame when a host refuses
+the input. A general inode revision would change on unrelated appends, and
+a separate cursor file would need another transaction to fence a lost lease.
+The typed change lets a read receipt authorize a single conditional advance
+without adding a syscall or allowing an arbitrary metadata patch.
+
 `Kernel::read_next` combines a confirmed position read with the existing
 blocking stream read and rechecks authority, target and position before
 returning a frame. `frame.commit()` passes its private receipt through
@@ -459,6 +468,26 @@ and snapshot selections use v3 records only when this codec is required.
 Earlier records with the formerly reserved bit remain invalid. Older readers
 cannot reopen upgraded stores. Never activate this on a live zone without
 qualifying its membership, upgrade and recovery paths.
+
+For a managed group, the first keyed append, exclusive grant, renewal or
+consumer commit can trigger selection. Gate the receiver **before it claims
+a seat**. The leader checks the confirmed membership, including learners,
+and requires every member to offer the complete codec. A voting majority
+cannot override a missing reader. A released rc.23 member cannot offer it.
+The wire value `STORAGE_READER_STREAM_DELIVERY = 16` is an enum value.
+The internal `MemberReader::StreamDelivery` bit is 128. The leader prepares
+its own disk and selects `RequireMemberReader` against the observed group
+configuration before submitting the data command. A fixed local group
+prepares only its own store.
+
+The rollback boundary is **per disk**. A prepared log boundary can outlive
+a failed or timed-out request. Check each store even after a failed rollout.
+An ordinary-stream rollback with the old format intact is independent of
+the new-format test. The latter exercises an rc.23 learner refusing selection,
+an in-place upgrade, first append, restart and `StreamReplay(0)` without an
+extra frame. It does not establish downgrade compatibility after activation.
+Keep compatible binaries for forward recovery. Any return to older backups
+needs a coordinated recovery plan that accounts for later committed data.
 
 ### Watching idle contacts and cancelling a passive wait
 
