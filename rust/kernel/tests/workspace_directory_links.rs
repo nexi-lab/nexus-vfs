@@ -458,9 +458,8 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
     // The second volume has a stream inode. Arming its watch must reuse
     // the selection made by stat, even though it must also read the tail.
     selections.store(1, Ordering::SeqCst);
-    let watch = kernel.watch_with_recheck(classified, 0, || {
-        Some(selections.load(Ordering::SeqCst))
-    });
+    let watch =
+        kernel.watch_with_recheck(classified, 0, || Some(selections.load(Ordering::SeqCst)));
     assert_eq!(watch.break_value(), Some(2));
     assert_eq!(kernel.armed_watch_count(), 0);
 
