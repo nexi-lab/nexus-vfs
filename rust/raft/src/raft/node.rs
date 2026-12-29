@@ -2485,6 +2485,17 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
         self.state_machine.clone()
     }
 
+    /// Whether this node is a learner that hears no leader: the zone names
+    /// none, or the one it names has sent nothing for the shortest election
+    /// wait. A voter that hears none for its own wait campaigns. A learner
+    /// cannot, and depends on the zone's voters running.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn learner_hears_no_leader(&self) -> bool {
+        let raft = &self.raw_node.raft;
+        (raft.leader_id == 0 || raft.election_elapsed >= raft.election_timeout())
+            && raft.prs().conf().learners().contains(&self.config.id)
+    }
+
     /// Snapshot of the current voter set (raft-rs SSOT).
     ///
     /// Returns the union of incoming and outgoing voters in the active

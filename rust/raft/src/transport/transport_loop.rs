@@ -26,6 +26,8 @@
 //! ```
 
 mod round_report;
+mod voter_contact;
+use voter_contact::VoterContact;
 
 use super::client::{ClientConfig, RaftClient, RaftClientPool, StepMethod};
 use super::proto::nexus::raft::EcReplicationEntry;
@@ -661,6 +663,7 @@ pub struct TransportLoop<S: StateMachine + 'static> {
     /// send still waiting for a peer that is down would otherwise reach that
     /// peer when it returns, on behalf of a zone this node no longer holds.
     sends: tokio::task::JoinSet<()>,
+    voter_contact: VoterContact,
 }
 
 impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
@@ -702,6 +705,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             snapshot_transfers: SnapshotTransfers::new(Pacing::default()),
             snapshot_readers: tokio::task::JoinSet::new(),
             sends: tokio::task::JoinSet::new(),
+            voter_contact: VoterContact::default(),
         }
     }
 
@@ -911,6 +915,8 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
                 }
             }
             self.end_unawaited_snapshot_transfers();
+            self.voter_contact
+                .poll(&self.driver, &self.peers, &self.client_pool, &self.zone_id);
 
             // 3. EC Phase C: fire-and-forget replication to peers.  Each
             //    peer's send runs as a task of its own; completion lands
@@ -923,6 +929,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
             while self.snapshot_readers.try_join_next().is_some() {}
         }
         self.sends.shutdown().await;
+        self.voter_contact.shutdown().await;
         // The driver — owner of the raft storage and the state machine — drops
         // with `self`; a snapshot reader still running is the last other holder.
         self.snapshot_readers.shutdown().await;
@@ -1935,7 +1942,7 @@ pub(super) mod tests {
     use crate::storage::RedbStore;
     use raft::eraftpb::{ConfChangeType, ConfState};
 
-    fn membership_fixture(
+    pub(super) fn membership_fixture(
         membership: ConfState,
     ) -> (
         tempfile::TempDir,
