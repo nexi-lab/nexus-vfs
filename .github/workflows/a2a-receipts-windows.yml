@@ -1,0 +1,42 @@
+name: Windows stream receipt retention experiment
+on:
+  push:
+    branches: [ci/a2a-receipts-windows-20261229]
+permissions:
+  contents: read
+jobs:
+  receipts:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-protoc
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: '1.99.0'
+          components: rustfmt
+          cache: false
+      - name: Exercise real transactional append, rollback, rollover and snapshot restore
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          rustc -Vv
+          .github/scripts/named-tests.sh \
+            retained_replay_precedes_expiry_and_loss_never_becomes_a_new_write \
+            trial_ring_rollback_snapshot_and_unkeyed_gaps_preserve_the_fence \
+            repeated_rollovers_bound_the_physical_receipts_and_refuse_incomplete_state \
+            lost_reply_replays_offset_across_reopen_trim_and_snapshot \
+            -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- --test-threads=1
+          git diff --exit-code
+      - name: Check formatting
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all -- --check

@@ -235,6 +235,9 @@ impl super::FullStateMachine {
 }
 
 #[cfg(test)]
+mod window_trial;
+
+#[cfg(test)]
 mod tests {
     use super::super::{Command, CommandResult, FullStateMachine, StateMachine};
     use crate::storage::RedbStore;
