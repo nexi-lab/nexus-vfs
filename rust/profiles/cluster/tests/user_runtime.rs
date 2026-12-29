@@ -2122,7 +2122,8 @@ async fn signed_vault_use_sends_the_secret_to_its_target_and_returns_only_named_
     let trust = tempfile::tempdir().unwrap();
     let roots_file = trust.path().join("roots.pem");
     std::fs::write(&roots_file, &roots.pem).unwrap();
-    // A proxy named by the environment, which must see no loopback request.
+    // A proxy the environment names for http, for https and for both. A use
+    // never goes through a proxy, so it must see no connection.
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let proxied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2188,6 +2189,10 @@ async fn signed_vault_use_sends_the_secret_to_its_target_and_returns_only_named_
         &[
             ("HTTP_PROXY", proxy_url.as_str()),
             ("http_proxy", proxy_url.as_str()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+            ("https_proxy", proxy_url.as_str()),
+            ("ALL_PROXY", proxy_url.as_str()),
+            ("all_proxy", proxy_url.as_str()),
             ("NO_PROXY", ""),
             ("no_proxy", ""),
             ("SSL_CERT_FILE", roots_file.to_str().unwrap()),
@@ -2365,7 +2370,7 @@ async fn signed_vault_use_sends_the_secret_to_its_target_and_returns_only_named_
     assert_eq!(
         proxied.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "a loopback target was reached through the environment's proxy"
+        "a use connected to the proxy the environment names"
     );
     assert!(
         !runtime.daemon.log_contains(&canary),
@@ -2644,11 +2649,16 @@ async fn a_vault_grants_file_that_is_not_valid_fails_before_touching_owner_stora
             "grant of `charge` to `session-reader`: the grant is repeated",
         ),
     ];
+    // A valid file gets as far as the listener, so each start binds a port
+    // this test picked.
+    let bind = format!("127.0.0.1:{}", free_port());
     let serve = |data: &Path, grants: &Path| {
         Daemon::spawn(
             &[
                 "--data-dir",
                 data.to_str().unwrap(),
+                "--bind-addr",
+                &bind,
                 "serve-user",
                 "--owner",
                 "alice",
