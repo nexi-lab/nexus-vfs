@@ -13,6 +13,7 @@ const REPLICA_READER: StorageReaders = StorageReaders {
     mount_unlink: false,
     mount_replacement: false,
     metadata_presence: false,
+    stream_delivery: false,
     private_mounts: false,
     original_mount_target: false,
     original_mount_adoption: false,
@@ -227,6 +228,55 @@ fn membership_selection_survives_snapshot_reopen_without_founding_a_target() {
         .restore_snapshot_for_reader(&newer.encode().unwrap(), MembershipPolicy::Managed, readers)
         .is_err());
     assert_eq!(reopened.snapshot().unwrap(), snapshot);
+}
+
+#[test]
+fn stream_delivery_reader_requires_an_explicit_version_and_capability() {
+    use crate::raft::MemberReader;
+    let bit = MemberReader::StreamDelivery as u16;
+    let older = MemberReader::MetadataPresence as u16;
+    for bits in [bit, bit | older] {
+        let encoded = ReaderDomains {
+            selected_members: bits,
+            ..Default::default()
+        }
+        .encode();
+        assert!(encoded.starts_with(MEMBER_READERS_STREAM));
+        assert_eq!(
+            ReaderDomains::decode(Some(&encoded))
+                .unwrap()
+                .selected_members,
+            bits
+        );
+        let invalid = [MEMBER_READERS_WIDE, &bits.to_be_bytes()].concat();
+        assert!(ReaderDomains::decode(Some(&invalid)).is_err());
+    }
+    let invalid = [MEMBER_READERS_STREAM, &older.to_be_bytes()].concat();
+    assert!(ReaderDomains::decode(Some(&invalid)).is_err());
+    let source = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&source).unwrap();
+    sm.apply(
+        1,
+        &Command::RequireMemberReader(MemberReader::StreamDelivery),
+    )
+    .unwrap();
+    let snapshot = sm.snapshot().unwrap();
+    let target = RedbStore::open_temporary().unwrap();
+    let mut other = FullStateMachine::new(&target).unwrap();
+    assert!(other
+        .restore_snapshot_for_reader(&snapshot, MembershipPolicy::Managed, REPLICA_READER)
+        .is_err());
+    other
+        .restore_snapshot_for_reader(
+            &snapshot,
+            MembershipPolicy::Managed,
+            StorageReaders {
+                stream_delivery: true,
+                ..REPLICA_READER
+            },
+        )
+        .unwrap();
+    assert_eq!(other.required_member_readers().unwrap(), bit);
 }
 
 #[test]

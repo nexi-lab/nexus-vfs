@@ -52,15 +52,17 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 self.member_reader_mask.load(Ordering::Acquire),
             );
             let worker = tokio::task::spawn_blocking(move || {
-                let reader = crate::raft::MemberReader::MetadataPresence;
-                let mut readers = readers;
-                if !readers.metadata_presence
-                    && crate::raft::state_machine::snapshot_selects_metadata_presence(&image.data)?
-                {
-                    log.prepare_local_reader(reader)?;
-                    mask.fetch_or(reader as u16, Ordering::Release);
-                    readers.metadata_presence = true;
+                let selected = crate::raft::state_machine::snapshot_member_readers(&image.data)?;
+                for reader in crate::raft::MemberReader::LOG_CODECS {
+                    if !readers.supports(reader) && reader.included(selected) {
+                        log.prepare_local_reader(reader)?;
+                        mask.fetch_or(reader as u16, Ordering::Release);
+                    }
                 }
+                let readers = StorageReaders::for_member(
+                    readers.replica_control,
+                    mask.load(Ordering::Acquire),
+                );
                 log.apply_snapshot(&image)?;
                 if image.data.is_empty() && !is_witness {
                     return Ok(None);

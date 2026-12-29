@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use a2a::addresses::valid_agent_segment;
 use kernel::kernel::syscall::KernelSyscall;
 use kernel::kernel::OperationContext;
 use kernel::meta_store::{DT_DIR, DT_MOUNT};
@@ -85,13 +86,6 @@ impl ManagedChildProfile {
     pub(crate) fn shell_root(&self) -> PathBuf {
         PathBuf::from(&self.launch.cwd)
     }
-}
-
-fn valid_agent_segment(value: &str) -> bool {
-    !value.is_empty()
-        && !matches!(value, "." | "..")
-        && !value.contains(['/', '\\'])
-        && !value.chars().any(char::is_control)
 }
 
 #[cfg(test)]

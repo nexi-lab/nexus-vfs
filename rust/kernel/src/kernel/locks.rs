@@ -20,7 +20,7 @@ impl Kernel {
     /// Resolve both the lock domain and the key from one routing result.
     /// Different mount spellings of the same zone subtree must contend; two
     /// subtrees in that zone must not collapse onto the same relative key.
-    fn advisory_lock_target(
+    pub(super) fn advisory_lock_target(
         &self,
         path: &str,
         lookup_zone: &str,
@@ -372,6 +372,60 @@ mod tests {
         assert_eq!(k.list_advisory_locks("", 1)[0].path, "/agents/worker/seat");
         assert!(shared.force_release("/agents/worker/seat").unwrap());
         assert_eq!(k.list_advisory_locks("", 1)[0].path, "/z/seat");
+    }
+
+    #[test]
+    fn a_lease_tracks_the_original_authority_through_wrapper_and_mount_changes() {
+        use crate::kernel::OperationContext;
+        let k = Kernel::new();
+        let ctx = OperationContext::new("user", "root", false, Some("alice"), false);
+        let shared = locks();
+        let install = |backend: Arc<dyn Locks>| {
+            k.set_distributed_coordinator(Arc::new(Zones(BTreeMap::from([(
+                "shared".into(),
+                backend,
+            )]))));
+        };
+        install(shared.clone());
+        let mount = |target: &str| {
+            k.vfs_router
+                .add_federation_mount("/in", "root", None, "shared", target, false);
+        };
+        mount("/agents");
+        let path = "/in/alice/seat";
+        let lease = k
+            .claim_stream_consumer("/in//alice/seat/", &ctx, 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.key(), "/agents/alice/seat");
+        assert!(k.claim_stream_consumer(path, &ctx, 60).unwrap().is_none());
+
+        // A new wrapper over the same underlying lock map is normal.
+        install(Arc::new(LocalLocks::new(shared.shared_state_arc())));
+        assert!(lease.renew(&k, &ctx, 60).unwrap());
+        let before = shared.get_lock(lease.key()).unwrap();
+        assert!(k.vfs_router.remove("/in", "root"));
+        mount("/elsewhere");
+        assert!(matches!(
+            lease.renew(&k, &ctx, 600),
+            Err(KernelError::NotCommitted(_))
+        ));
+        assert_eq!(shared.get_lock(lease.key()).unwrap(), before);
+        assert!(k.vfs_router.remove("/in", "root"));
+        mount("/agents");
+        let replacement = locks();
+        install(replacement.clone());
+        let next = k.claim_stream_consumer(path, &ctx, 60).unwrap().unwrap();
+        let live = replacement.get_lock(next.key()).unwrap();
+        assert!(matches!(
+            lease.renew(&k, &ctx, 600),
+            Err(KernelError::NotCommitted(_))
+        ));
+        assert_eq!(shared.get_lock(lease.key()).unwrap(), before);
+        assert!(lease.release().unwrap());
+        assert!(shared.get_lock(next.key()).is_none());
+        assert_eq!(replacement.get_lock(next.key()).unwrap(), live);
+        assert!(next.release().unwrap());
     }
 
     #[test]

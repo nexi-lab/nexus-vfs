@@ -148,7 +148,8 @@ impl Kernel {
         ctx: &OperationContext,
         content: &[u8],
     ) -> Result<Option<Vec<u8>>, KernelError> {
-        self.apply_mutating_write_hooks_with_route(path, None, ctx, content)
+        self.check_permission(path, Permission::Write, ctx)?;
+        self.run_authorized_write_hooks(path, ctx, content)
     }
 
     pub(super) fn apply_mutating_write_hooks_with_route(
@@ -158,16 +159,18 @@ impl Kernel {
         ctx: &OperationContext,
         content: &[u8],
     ) -> Result<Option<Vec<u8>>, KernelError> {
-        // §13 permission gate — enforced HERE, in the single write seam, so
-        // EVERY write path is gated identically: sys_write / write_batch
-        // (DT_FILE), stream_write_nowait (DT_STREAM), pipe_write_nowait
-        // (DT_PIPE). SSOT — a provider (e.g. foreign-agent containment)
-        // applies to streams and pipes for free, not only sys_write. The
-        // file syscalls that used to gate separately (sys_write, write_batch)
-        // no longer do; the check is not bypassable by choosing the stream /
-        // pipe RPC over sys_write.
-        self.check_permission_with_route(path, route, Permission::Write, ctx)?;
+        self.check_captured_permission(path, route, Permission::Write, ctx)?;
+        self.run_authorized_write_hooks(path, ctx, content)
+    }
 
+    // All file, stream and pipe entry points run the same mutating hooks
+    // after the write gate. A captured absence cannot be rerouted here.
+    fn run_authorized_write_hooks(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        content: &[u8],
+    ) -> Result<Option<Vec<u8>>, KernelError> {
         let hook_content = if self.has_mutating_hook_match(path) {
             content.to_vec()
         } else {
@@ -282,6 +285,55 @@ impl Kernel {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
+        self.with_permission_provider(path, ctx, |provider| {
+            let resolved;
+            let route = match route {
+                Some(route) => Some(route),
+                None => {
+                    let location = self.locate_file_path(path, &ctx.zone_id)?;
+                    // Another member serves the mount. A read of the mount point
+                    // is decided by the policy of the zone its mount row names,
+                    // so a listing of the parent can name the mount. Below the
+                    // mount point the owner is the mounted zone's to name, and
+                    // every other operation needs the route this node does not
+                    // hold: the selection's outcome is the answer.
+                    if let (PathLocation::Remote(mount), Permission::Read) = (&location, permission) {
+                        if let Some(owner) = mount.owner_at_mount_point() {
+                            return provider.check_published_read(path, owner, ctx);
+                        }
+                    }
+                    resolved = location
+                        .local()
+                        .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?;
+                    resolved.as_ref()
+                }
+            };
+            provider.check(path, route, permission, ctx)
+        })
+    }
+
+    /// An already resolved absence must reach the provider as None. Keep late
+    /// route lookup in callers that have not selected a storage target yet.
+    #[inline]
+    pub(super) fn check_captured_permission(
+        &self,
+        path: &str,
+        route: Option<&RouteResult>,
+        permission: Permission,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        self.with_permission_provider(path, ctx, |provider| {
+            provider.check(path, route, permission, ctx)
+        })
+    }
+
+    #[inline]
+    fn with_permission_provider(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        check: impl FnOnce(&dyn PermissionProvider) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
         // System-level short-circuits stay in the kernel — they are
         // language-of-the-kernel concepts (synthetic views, system contexts),
         // not authorization decisions.
@@ -299,29 +351,7 @@ impl Kernel {
             Some(p) => p,
             None => return Ok(()),
         };
-        let resolved;
-        let route = match route {
-            Some(route) => Some(route),
-            None => {
-                let location = self.locate_file_path(path, &ctx.zone_id)?;
-                // Another member serves the mount. A read of the mount point
-                // is decided by the policy of the zone its mount row names,
-                // so a listing of the parent can name the mount. Below the
-                // mount point the owner is the mounted zone's to name, and
-                // every other operation needs the route this node does not
-                // hold: the selection's outcome is the answer.
-                if let (PathLocation::Remote(mount), Permission::Read) = (&location, permission) {
-                    if let Some(owner) = mount.owner_at_mount_point() {
-                        return provider.check_published_read(path, owner, ctx);
-                    }
-                }
-                resolved = location
-                    .local()
-                    .map_err(|error| KernelError::from_metastore(&error, error.to_string()))?;
-                resolved.as_ref()
-            }
-        };
-        provider.check(path, route, permission, ctx)
+        check(provider.as_ref().as_ref())
     }
 
     /// Install the kernel's authorization policy. Profile composition roots

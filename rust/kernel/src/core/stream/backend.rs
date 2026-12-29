@@ -51,6 +51,40 @@ pub enum StreamError {
 /// heterogeneous backend dispatch.
 pub trait StreamBackend: Send + Sync {
     fn push(&self, data: &[u8]) -> Result<usize, StreamError>;
+    fn append_offset(
+        &self,
+        _request: [u8; 32],
+    ) -> Result<Option<u64>, crate::meta_store::MetaStoreError> {
+        Err(crate::meta_store::MetaStoreError::NotCommitted(
+            "append receipts require a durable stream".into(),
+        ))
+    }
+
+    /// Only a persistent backend may advertise resumable consumption.
+    fn progress(
+        &self,
+        _lease: &crate::kernel::stream_delivery::StreamLease,
+        _expected: Option<u64>,
+    ) -> Result<u64, crate::meta_store::MetaStoreError> {
+        Err(crate::meta_store::MetaStoreError::NotCommitted(
+            "consumption requires a durable stream".into(),
+        ))
+    }
+
+    /// Backends without atomic request receipts must refuse a keyed frame.
+    fn push_frame(
+        &self,
+        data: &[u8],
+        request: Option<[u8; 32]>,
+    ) -> Result<crate::meta_store::StreamAppend, StreamError> {
+        if request.is_some() {
+            return Err(StreamError::NotReplicated(
+                "idempotency requires a durable stream".into(),
+            ));
+        }
+        self.push(data)
+            .map(|offset| crate::meta_store::StreamAppend::fresh(offset as u64))
+    }
     fn read_at(&self, offset: usize) -> Result<(Vec<u8>, usize), StreamError>;
     fn read_batch(&self, offset: usize, count: usize)
         -> Result<(Vec<Vec<u8>>, usize), StreamError>;

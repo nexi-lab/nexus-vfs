@@ -347,7 +347,7 @@ impl RaftClientPool {
         data_learner: bool,
         joining: Option<super::proto::JoiningStorageMember>,
     ) -> Result<()> {
-        if reader == crate::raft::MemberReader::MetadataPresence {
+        if reader.is_log_codec() {
             // A member on the previous release answers with its own refusal,
             // which the caller reports as it always has.
             let offered = self

@@ -394,7 +394,7 @@ impl ZoneHandle {
             CommandResult::Error(e) => Err(RaftError::Raft(e)),
             CommandResult::LockResult(state) => Ok(state.acquired),
             CommandResult::CasResult { success, .. } => Ok(success),
-            CommandResult::Value(_) => Ok(true),
+            CommandResult::Value(_) | CommandResult::StreamReplay(_) => Ok(true),
             CommandResult::ParentMount(_) => Err(RaftError::InvalidState(
                 "mount operations require a typed result".into(),
             )),

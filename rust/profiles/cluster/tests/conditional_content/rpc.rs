@@ -421,6 +421,87 @@ fn mounted_owner_refuses_fresh_tail_materialization_from_unowned_coordinator() {
 }
 
 #[test]
+fn durable_consumption_rechecks_the_mounted_owner_before_reusing_a_wal() {
+    let stores = IndependentStreamStores::open();
+    let kernel = &stores.mounted.kernel;
+    let ctx = OperationContext::new("alice", "root", false, Some("reader"), false);
+    let path = "/state/history";
+    let alias = "/alias/history";
+
+    // Both mounts initially expose the ordinary store. Read a real WAL frame
+    // before switching either view. Only this isolated fixture opts in.
+    stores.coordinator.manager.allow_storage_upgrade();
+    stores.mount_view(&stores.coordinator);
+    let lease = kernel
+        .claim_stream_consumer("/state/consumer", &ctx, 300)
+        .unwrap()
+        .unwrap();
+    let frame = kernel.read_next(path, &ctx, &lease, 0).unwrap().unwrap();
+    assert_eq!(frame.data(), b"unowned store B");
+    assert_eq!(frame.offset(), 0);
+    assert_eq!(
+        kernel
+            .stream_consumer_position(alias, &ctx, &lease)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        kernel.stream_append_offset(alias, &ctx, b"probe").unwrap(),
+        None
+    );
+
+    // The registered WAL and lease are still live. The selected store now
+    // requires the owner's handle, including for read-only receipt lookups.
+    stores.mount_view(&stores.mounted);
+    let refused = |error: KernelError| {
+        assert!(
+            error
+                .to_string()
+                .contains("requires the scoped owner handle"),
+            "{error}"
+        );
+    };
+    for name in [path, alias] {
+        assert!(kernel.has_stream(name));
+        refused(
+            kernel
+                .stream_consumer_position(name, &ctx, &lease)
+                .unwrap_err(),
+        );
+        refused(
+            kernel
+                .stream_append_offset(name, &ctx, b"probe")
+                .unwrap_err(),
+        );
+        match kernel.read_next(name, &ctx, &lease, 0) {
+            Err(error) => refused(error),
+            Ok(_) => panic!("a cached backend cannot authorize a new delivery"),
+        }
+    }
+    refused(frame.commit().unwrap_err());
+
+    // Failed checks leave B's progress unchanged. Restore the original
+    // view, then establish that the receipt advances exactly once.
+    stores.mount_view(&stores.coordinator);
+    assert_eq!(
+        kernel
+            .stream_consumer_position(alias, &ctx, &lease)
+            .unwrap(),
+        0
+    );
+    frame.commit().unwrap();
+    frame.commit().unwrap();
+    assert_eq!(
+        kernel
+            .stream_consumer_position(alias, &ctx, &lease)
+            .unwrap(),
+        1
+    );
+    assert!(lease.release().unwrap());
+    stores.assert_original_payloads();
+}
+
+#[test]
 fn mounted_owner_refuses_generic_reads_when_coordinator_has_an_unowned_same_key() {
     let stores = IndependentStreamStores::open();
     let fixture = &stores.mounted;

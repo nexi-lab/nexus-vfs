@@ -65,6 +65,117 @@ async fn write_marker(writer: &mut RaftApiClient, marker: &str) {
 
 #[test]
 #[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
+fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
+    use nexus_raft::prelude::{Command, CommandResult};
+    use nexus_raft::transport::proto::StorageReader;
+
+    let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let founder = Member::new(root.path(), 41, &ca, &key);
+    let rolling = Member::new(root.path(), 43, &ca, &key);
+    let leader = founder.open_manager();
+    let group = leader.create_zone(ZONE).unwrap();
+    assert!(group.wait_for_leader(TIMEOUT));
+    let node = group.consensus_node();
+    let config = founder.client_config();
+    let prefix = kernel::core::stream::wal::wal_stream_prefix("/ordered");
+    let seat = "/agents/test/receiver.lock";
+    let claim = Command::AcquireExclusiveLease {
+        path: seat.into(),
+        lock_id: "exclusive".into(),
+        ttl_secs: 300,
+        holder_info: kernel::kernel::stream_delivery::StreamLease::tag(&[5; 32]),
+        now_secs: 0,
+    };
+    let request = Command::AppendStreamOnce {
+        stream_prefix: prefix.clone(),
+        request: [7; 32],
+        data: b"one frame".to_vec(),
+    };
+    let codec = StorageReader::StreamDelivery as i32;
+    leader.runtime_handle().block_on(async {
+        let old = rolling.start(&previous, BOOT_ZONE, TIMEOUT).await;
+        rolling.join(&founder.endpoint(), ZONE, true, TIMEOUT).await;
+        let mut writer = client(&founder.endpoint(), &config).await;
+        let mut reader = client(&rolling.endpoint(), &config).await;
+        write_marker(&mut writer, "before-refusal").await;
+        await_local_marker(&mut reader, "before-refusal").await;
+        let info = reader.get_cluster_info().await.unwrap();
+        assert_eq!(info.node_id, rolling.id);
+        assert!(info.storage_readers.is_none());
+        let roster = info.config.unwrap();
+        assert!(roster.learners.iter().any(|m| m.id == rolling.id));
+
+        // The only voter is current and permits upgrades. An actual released
+        // learner must still block entry into the new log format.
+        let member = format!("member {}", rolling.id);
+        for command in [claim.clone(), request.clone()] {
+            let error = node.propose(command).await.unwrap_err();
+            assert!(
+                matches!(&error, RaftError::ProposalRejected(why) if why.contains(&member)),
+                "{error}"
+            );
+        }
+        let held = node.read_linearizable(|sm| sm.get_lock(seat)).await;
+        assert!(held.unwrap().unwrap().is_none());
+        let before = writer.get_cluster_info().await.unwrap();
+        assert!(!before.storage_readers.unwrap().prepared.contains(&codec));
+        let tail = node.read_linearizable(|sm| sm.stream_tail(&prefix)).await;
+        assert_eq!(tail.unwrap().unwrap(), 0);
+        write_marker(&mut writer, "after-refusal").await;
+        await_local_marker(&mut reader, "after-refusal").await;
+        old.stop().await;
+
+        // Loss of the learner still leaves a voting quorum. It must not
+        // turn the same request into an implicit format activation.
+        node.propose(claim.clone()).await.unwrap_err();
+        let offline = writer.get_cluster_info().await.unwrap();
+        assert!(!offline.storage_readers.unwrap().prepared.contains(&codec));
+        let held = node.read_linearizable(|sm| sm.get_lock(seat)).await;
+        assert!(held.unwrap().unwrap().is_none());
+        let reopened = rolling.start(&previous, BOOT_ZONE, TIMEOUT).await;
+        let mut reader = client(&rolling.endpoint(), &config).await;
+        await_local_marker(&mut reader, "after-refusal").await;
+        write_marker(&mut writer, "released-reopen").await;
+        await_local_marker(&mut reader, "released-reopen").await;
+        reopened.stop().await;
+
+        let upgraded = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        let mut reader = client(&rolling.endpoint(), &config).await;
+        write_marker(&mut writer, "upgraded").await;
+        await_local_marker(&mut reader, "upgraded").await;
+        let before = reader.get_cluster_info().await.unwrap();
+        assert_eq!(before.node_id, rolling.id);
+        assert!(!before.storage_readers.unwrap().prepared.contains(&codec));
+        let grant = node.propose(claim).await.unwrap();
+        assert!(matches!(grant, CommandResult::LockResult(r) if r.acquired));
+        let first = node.propose(request.clone()).await.unwrap();
+        assert!(matches!(first, CommandResult::Value(offset) if offset == 0u64.to_be_bytes()));
+        write_marker(&mut writer, "after-activation").await;
+        await_local_marker(&mut reader, "after-activation").await;
+        for member in [&mut writer, &mut reader] {
+            let info = member.get_cluster_info().await.unwrap();
+            assert!(info.storage_readers.unwrap().prepared.contains(&codec));
+        }
+        upgraded.stop().await;
+
+        let restarted = rolling.start(common::bin(), BOOT_ZONE, TIMEOUT).await;
+        let mut reader = client(&rolling.endpoint(), &config).await;
+        await_local_marker(&mut reader, "after-activation").await;
+        let info = reader.get_cluster_info().await.unwrap();
+        assert!(info.storage_readers.unwrap().prepared.contains(&codec));
+        let replay = node.propose(request).await.unwrap();
+        assert!(matches!(replay, CommandResult::StreamReplay(0)));
+        let tail = node.read_linearizable(|sm| sm.stream_tail(&prefix)).await;
+        assert_eq!(tail.unwrap().unwrap(), 1);
+        restarted.stop().await;
+    });
+    leader.shutdown();
+}
+
+#[test]
+#[ignore = "requires the previous release executable in NEXUS_FILE_PRIOR_BINARY"]
 fn released_learner_must_upgrade_before_file_format_publication() {
     upgrade_member(false);
 }

@@ -1237,6 +1237,16 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 .is_ok()
     }
 
+    /// Check the entire replica set, including learners, in one tracker read.
+    /// The dial map alone cannot reveal a member whose route is missing.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn covers_membership(&self, peers: impl Iterator<Item = u64>) -> bool {
+        let mut observed: Vec<_> = peers.chain(std::iter::once(self.id())).collect();
+        observed.sort_unstable();
+        let membership = self.cached_membership.read();
+        !self.msg_tx.is_closed() && membership.initialized && membership.members == observed
+    }
+
     /// Get the current raft log commit index (atomic read, no channel).
     /// Monotonically non-decreasing; grows each time a log entry commits.
     /// Zero until the driver has executed at least one advance().
@@ -1681,7 +1691,7 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             ));
         }
         let (supported, refusal) = match protocol {
-            StorageProtocol::MetadataPresence | StorageProtocol::MemberReaders => {
+            StorageProtocol::LogCodec(_) | StorageProtocol::MemberReaders => {
                 return Err(RaftError::UnsupportedOperation(
                     "member format selection requires a qualified configuration",
                 ))
@@ -1898,11 +1908,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         deadline: tokio::time::Instant,
     ) -> Result<CommandResult> {
         loop {
-            let receipt = if matches!(command, Command::CreateMetadata { .. }) {
-                self.submit_metadata_create(command, deadline).await?
-            } else {
-                self.submit_to_channel(command)?
-            };
+            let receipt =
+                if let Some(StorageProtocol::LogCodec(reader)) = command.storage_protocol() {
+                    self.submit_log_command(reader, command, deadline).await?
+                } else {
+                    self.submit_to_channel(command)?
+                };
             match super::proposal::wait_for_commit(receipt, deadline).await {
                 Err(RaftError::ProposalSuperseded { .. })
                     if tokio::time::Instant::now() < deadline => {}
@@ -2380,9 +2391,10 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             protocol == RaftMessageProtocol::ReplicaControlV1,
             self.member_reader_mask.load(Ordering::Acquire),
         );
-        // This data-log codec installs its disk floor when Raft accepts the corresponding history.
+        // These log codecs install their disk floor only on accepted history.
         let readers = super::StorageReaders {
             metadata_presence: true,
+            stream_delivery: true,
             ..readers
         };
         // ReadIndex also carries entries, whose data is an opaque request
@@ -2760,13 +2772,21 @@ impl<S: StateMachine + 'static> ZoneConsensusDriver<S> {
                 }
                 self.propose_command(&command, tx);
             }
-            RaftMsg::ProposeStorage { submission, tx } => {
+            RaftMsg::ProposeStorage { mut submission, tx } => {
                 let admitted = self
                     .validate_storage_submission(&submission)
                     .and_then(|()| self.fence_fixed_root(&submission));
                 if let Err(error) = admitted {
                     let _ = tx.send(Err(error.before_storage_submission()));
                     return;
+                }
+                // Match ordinary advisory lock admission. Never use a
+                // forwarding node's wall clock to renew or spend a lease.
+                if let Command::CommitStreamFrame { now_secs, .. }
+                | Command::AcquireExclusiveLease { now_secs, .. }
+                | Command::RenewExclusiveLease { now_secs, .. } = &mut submission.command
+                {
+                    *now_secs = super::state_machine::FullStateMachine::now();
                 }
                 let original_index = submission
                     .command
@@ -4086,6 +4106,13 @@ mod tests {
              saw {:?} on last read",
             handle.voters()
         );
+
+        #[cfg(all(feature = "grpc", has_protos))]
+        {
+            assert!(!handle.covers_membership(std::iter::empty()));
+            assert!(handle.covers_membership(std::iter::once(2)));
+            assert!(!handle.covers_membership([2, 3].into_iter()));
+        }
 
         // SSOT mirror invariant: handle-side cache and driver-side
         // live read of raw_node's ProgressTracker must agree, or

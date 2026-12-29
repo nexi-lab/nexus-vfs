@@ -12,6 +12,7 @@ dependencies = [
  "kernel",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

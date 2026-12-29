@@ -23,6 +23,7 @@ pub(super) enum StorageFormat {
 // Mount-reference decoding and the protected-record dialect are independent.
 const MEMBER_READERS: &[u8] = b"member-readers-v1\0";
 const MEMBER_READERS_WIDE: &[u8] = b"member-readers-v2\0";
+const MEMBER_READERS_STREAM: &[u8] = b"member-readers-v3\0";
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
 const ORIGINAL_PARENT_READER: &[u8] = b"original-mount-parent-v1\0";
@@ -52,30 +53,35 @@ impl<'a> ReaderDomains<'a> {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
-        let (selected_members, bytes) =
-            if let Some(tagged) = bytes.strip_prefix(MEMBER_READERS_WIDE) {
-                let (mask, rest) = tagged
-                    .split_first_chunk::<2>()
-                    .ok_or_else(|| storage_error("missing membership reader selection"))?;
-                let value = u16::from_be_bytes(*mask);
-                if value <= u8::MAX as u16 {
-                    return Err(storage_error("invalid wide membership reader selection"));
-                }
-                (value, rest)
-            } else if let Some(tagged) = bytes.strip_prefix(MEMBER_READERS) {
-                let (&mask, rest) = tagged
-                    .split_first()
-                    .ok_or_else(|| storage_error("missing membership reader selection"))?;
-                if mask == 0 {
-                    return Err(storage_error("empty membership reader selection"));
-                }
-                (u16::from(mask), rest)
-            } else {
-                (0, bytes)
-            };
+        let stream_format = bytes.starts_with(MEMBER_READERS_STREAM);
+        let (selected_members, bytes) = if let Some(tagged) = bytes
+            .strip_prefix(MEMBER_READERS_STREAM)
+            .or_else(|| bytes.strip_prefix(MEMBER_READERS_WIDE))
+        {
+            let (mask, rest) = tagged
+                .split_first_chunk::<2>()
+                .ok_or_else(|| storage_error("missing membership reader selection"))?;
+            let value = u16::from_be_bytes(*mask);
+            if !stream_format && value <= u8::MAX as u16 {
+                return Err(storage_error("invalid wide membership reader selection"));
+            }
+            (value, rest)
+        } else if let Some(tagged) = bytes.strip_prefix(MEMBER_READERS) {
+            let (&mask, rest) = tagged
+                .split_first()
+                .ok_or_else(|| storage_error("missing membership reader selection"))?;
+            if mask == 0 {
+                return Err(storage_error("empty membership reader selection"));
+            }
+            (u16::from(mask), rest)
+        } else {
+            (0, bytes)
+        };
         let known = crate::raft::MemberReader::in_mask(selected_members)
             .fold(0, |bits, reader| bits | reader as u16);
-        if selected_members != known {
+        if selected_members != known
+            || crate::raft::MemberReader::StreamDelivery.included(selected_members) != stream_format
+        {
             return Err(storage_error("unknown membership reader selection"));
         }
         let replacements = bytes.strip_prefix(REPLACEMENT_READER);
@@ -117,7 +123,10 @@ impl<'a> ReaderDomains<'a> {
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         if self.selected_members != 0 {
-            if let Ok(mask) = u8::try_from(self.selected_members) {
+            if crate::raft::MemberReader::StreamDelivery.included(self.selected_members) {
+                bytes.extend_from_slice(MEMBER_READERS_STREAM);
+                bytes.extend_from_slice(&self.selected_members.to_be_bytes());
+            } else if let Ok(mask) = u8::try_from(self.selected_members) {
                 bytes.extend_from_slice(MEMBER_READERS);
                 bytes.push(mask);
             } else {
@@ -696,14 +705,14 @@ fn snapshot_activation(
 }
 
 #[cfg(feature = "consensus")]
-pub(crate) fn snapshot_selects_metadata_presence(data: &[u8]) -> Result<bool> {
+pub(crate) fn snapshot_member_readers(data: &[u8]) -> Result<u16> {
     if data.is_empty() {
-        return Ok(false);
+        return Ok(0);
     }
     let snapshot = SnapshotView::decode(data)?;
     let key = String::from_utf8(requirement_key()).map_err(storage_error)?;
     let domains = ReaderDomains::decode(snapshot.control_state.get(&key).copied())?;
-    Ok(crate::raft::MemberReader::MetadataPresence.included(domains.selected_members))
+    Ok(domains.selected_members)
 }
 
 pub(super) fn validate_witness_image(

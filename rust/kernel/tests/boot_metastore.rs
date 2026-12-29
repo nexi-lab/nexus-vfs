@@ -79,6 +79,67 @@ fn temporary_kernel_metadata_uses_no_host_files() {
 }
 
 #[test]
+fn inspection_keeps_the_unmounted_store_selected_before_authorization() {
+    use kernel::kernel::KernelError;
+    use kernel::{Permission, PermissionProvider};
+    use std::sync::{Arc, Mutex, Weak};
+
+    struct ReplaceBootStore {
+        kernel: Weak<Kernel>,
+        next: Mutex<Option<std::path::PathBuf>>,
+    }
+
+    impl PermissionProvider for ReplaceBootStore {
+        fn check(
+            &self,
+            path: &str,
+            route: Option<&kernel::vfs_router::RouteResult>,
+            _permission: Permission,
+            _ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            assert_eq!(path, "/boot-metadata-proof");
+            assert!(route.is_none());
+            if let Some(next) = self.next.lock().unwrap().take() {
+                self.kernel
+                    .upgrade()
+                    .unwrap()
+                    .set_metastore_path(next.to_str().unwrap())?;
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = OperationContext::new("reader", "root", false, Some("reader"), false);
+    for present in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let next = directory.path().join("next.redb");
+        let kernel = Arc::new(Kernel::new());
+        if present {
+            create_directory(&kernel);
+        } else {
+            let replacement = Kernel::new();
+            replacement
+                .set_metastore_path(next.to_str().unwrap())
+                .unwrap();
+            create_directory(&replacement);
+            replacement.release_metastores();
+        }
+        kernel.set_permission_provider(Arc::new(Box::new(ReplaceBootStore {
+            kernel: Arc::downgrade(&kernel),
+            next: Mutex::new(Some(next)),
+        })));
+        let inspect = || {
+            kernel
+                .inspect_target("/boot-metadata-proof", Permission::Read, &ctx)
+                .unwrap()
+                .entry_type
+        };
+        assert_eq!(inspect(), present.then_some(kernel::meta_store::DT_DIR));
+        assert_eq!(inspect(), (!present).then_some(kernel::meta_store::DT_DIR));
+    }
+}
+
+#[test]
 fn an_explicit_metadata_path_remains_durable_across_kernel_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("persistent/meta.redb");

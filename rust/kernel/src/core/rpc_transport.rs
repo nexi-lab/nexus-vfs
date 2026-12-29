@@ -145,10 +145,21 @@ impl RpcTransport {
 
     /// Generic Call RPC — method name + JSON payload.
     pub fn call(&self, method: &str, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        self.block_on(self.call_async(method, payload))
+        self.block_on(self.call_async(method, payload, 2))
     }
 
-    async fn call_async(&self, method: &str, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    /// One service invocation. A lost response may hide a successful
+    /// non-idempotent operation, e.g. acquisition of an exclusive resource.
+    pub fn call_once(&self, method: &str, payload: &[u8]) -> Result<(Vec<u8>, bool), String> {
+        self.block_on(self.call_async(method, payload, 0))
+    }
+
+    async fn call_async(
+        &self,
+        method: &str,
+        payload: &[u8],
+        retry_limit: u8,
+    ) -> Result<(Vec<u8>, bool), String> {
         let mut client = self.client();
         let mut retries = 0u8;
         loop {
@@ -162,7 +173,7 @@ impl RpcTransport {
                     let inner = resp.into_inner();
                     return Ok((inner.payload.to_vec(), inner.is_error));
                 }
-                Err(status) if retries < 2 && is_retryable(&status) => {
+                Err(status) if retries < retry_limit && is_retryable(&status) => {
                     retries += 1;
                     let delay = Duration::from_millis(100 * (1 << retries));
                     tokio::time::sleep(delay).await;

@@ -345,6 +345,7 @@ enum StorageReader {
   STORAGE_READER_MOUNT_UNLINK = 13;
   STORAGE_READER_MOUNT_REPLACEMENT = 14;
   STORAGE_READER_METADATA_PRESENCE = 15;
+  STORAGE_READER_STREAM_DELIVERY = 16;
 }
 // Identifies one committed parent queue head. Only a grant or release can be selected.
 message QueuedMountTransfer {

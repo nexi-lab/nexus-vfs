@@ -30,6 +30,12 @@ impl DistributedCoordinator for Membership {
             Vec::new()
         }
     }
+    fn complete_zone_peers(&self, kernel: &Kernel, zone: &str) -> CoordinatorResult<Vec<String>> {
+        if zone != PEER_ZONE {
+            return Err("unavailable membership".into());
+        }
+        Ok(self.zone_peers(kernel, zone))
+    }
     fn cluster_info(&self, _: &Kernel, _: &str) -> CoordinatorResult<ClusterInfo> {
         Err("unused".into())
     }
@@ -201,7 +207,16 @@ async fn zone_presence_names_every_owners_online_agents_only() {
             online: vec!["agent-a".into(), "agent-b".into()],
         }
     );
+    let strict = json!({"require_complete":true});
+    assert_eq!(
+        first.presence(strict.clone()).await.online,
+        vec!["agent-a", "agent-b"]
+    );
     for refused in [
+        (
+            "runtime_directory.presence_v1",
+            json!({"require_complete":"true"}),
+        ),
         ("runtime_directory.presence_v1", json!({"zone_id": "other"})),
         (
             "runtime_directory.presence_v1",
@@ -254,6 +269,17 @@ async fn zone_presence_names_every_owners_online_agents_only() {
         "one bounded deadline includes connection and queue time"
     );
     assert_eq!(partial.online, vec!["agent-a", "agent-b"]);
+    let started = std::time::Instant::now();
+    let refused = first
+        .node
+        .call("", "runtime_directory.presence_v1", strict.clone())
+        .await;
+    assert!(
+        refused.is_error,
+        "a silent member cannot become an offline agent"
+    );
+    assert!(String::from_utf8_lossy(&refused.payload).contains("incomplete runtime presence"));
+    assert!(started.elapsed() < Duration::from_secs(3));
     // A pool without node identity reads this node alone.
     let no_identity = Arc::new(FederationClient::new(
         first.node.kernel.runtime().handle().clone(),
@@ -263,4 +289,17 @@ async fn zone_presence_names_every_owners_online_agents_only() {
     runtime_directory::install(&first.node.kernel, no_identity, PEER_NAMESPACE)
         .expect("replace service");
     assert_eq!(first.presence(json!({})).await.online, vec!["agent-a"]);
+    assert!(
+        first
+            .node
+            .call("", "runtime_directory.presence_v1", strict.clone())
+            .await
+            .is_error
+    );
+    // A known single-node zone needs no peer transport.
+    first
+        .node
+        .kernel
+        .set_distributed_coordinator(Arc::new(Membership(vec![])));
+    assert_eq!(first.presence(strict).await.online, vec!["agent-a"]);
 }

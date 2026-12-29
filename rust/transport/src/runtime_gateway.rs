@@ -78,6 +78,7 @@ macro_rules! gateway_methods {
 gateway_methods! {
     read: ReadRequest => ReadResponse,
     write: WriteRequest => WriteResponse,
+    write_stream_once: WriteStreamOnceRequest => WriteStreamOnceResponse,
     read_versioned: ReadVersionedRequest => ReadVersionedResponse,
     write_if_version: WriteIfVersionRequest => WriteIfVersionResponse,
     read_guarded: ReadGuardedRequest => ReadVersionedResponse,

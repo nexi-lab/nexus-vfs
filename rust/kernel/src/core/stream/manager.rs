@@ -141,7 +141,10 @@ impl StreamManager {
     /// Hot path (hit) is inlined to a single `DashMap` lookup — zero call
     /// overhead vs. the pre-chokepoint code; the cold miss is out-of-line.
     #[inline]
-    fn resolve(&self, path: &str) -> Result<Option<Arc<dyn StreamBackend>>, StreamManagerError> {
+    pub(crate) fn resolve(
+        &self,
+        path: &str,
+    ) -> Result<Option<Arc<dyn StreamBackend>>, StreamManagerError> {
         if let Some(b) = self.buffers.get(path) {
             return Ok(Some(Arc::clone(&b.backend)));
         }
@@ -223,7 +226,13 @@ impl StreamManager {
         self.buffers.contains_key(path)
     }
 
-    /// Non-blocking write. Returns byte offset.
+    #[cfg(test)]
+    fn write_nowait(&self, path: &str, data: &[u8]) -> Result<usize, StreamManagerError> {
+        self.write_frame(path, data, None)
+            .map(|result| result.offset as usize)
+    }
+
+    /// Non-blocking write. Returns the offset and publication outcome.
     ///
     /// `pub(crate)` on purpose, matching `PipeManager::write_nowait`. This
     /// writes straight into the buffer, so it runs no write hooks — which
@@ -234,20 +243,22 @@ impl StreamManager {
     ///
     /// Out-of-crate producers go through [`crate::kernel::Kernel::stream_write_nowait`]
     /// or the [`crate::extensions::llm_streaming::StreamSink`] it backs.
-    pub(crate) fn write_nowait(
+    pub(crate) fn write_frame(
         &self,
         path: &str,
         data: &[u8],
-    ) -> Result<usize, StreamManagerError> {
+        request: Option<[u8; 32]>,
+    ) -> Result<crate::meta_store::StreamAppend, StreamManagerError> {
         let buf = self
             .resolve(path)?
             .ok_or_else(|| StreamManagerError::NotFound(path.to_string()))?;
-        let offset = buf.push(data).map_err(StreamManagerError::Backend)?;
-        // Wake blocked readers — see StreamNotify::wake_all_readers doc.
-        if let Some(notify) = self.buffers.get(path) {
-            notify.notify.wake_all_readers();
+        let receipt = buf
+            .push_frame(data, request)
+            .map_err(StreamManagerError::Backend)?;
+        if !receipt.replayed {
+            self.wake_waiters(path);
         }
-        Ok(offset)
+        Ok(receipt)
     }
 
     /// Wake every blocking reader parked on `path` WITHOUT appending — the

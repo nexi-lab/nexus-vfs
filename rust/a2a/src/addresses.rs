@@ -47,17 +47,19 @@ pub const MAILBOX_STREAM_CAPACITY: usize = 65_536;
 /// (`--cluster-init-mount /agents=<zone>`) must agree on.
 pub const A2A_INBOX_BASE: &str = "/agents";
 
-/// Suffix of an agent's replicated attention-state stream — sibling to the
-/// agent's other entries under the same `{A2A_INBOX_BASE}/{name}` presence.
+/// An agent name occupies exactly one path segment.
+pub fn valid_agent_segment(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && !value.contains(['/', '\\'])
+        && !value.chars().any(char::is_control)
+}
+
+/// Legacy attention-state suffix retained for existing stream addresses.
 pub const AGENT_STATE_SUFFIX: &str = "/state";
 
-/// Address of `agent_name`'s attention-state stream
-/// (`/agents/{agent_name}/state`). The host publishes `AwaitingInput`
-/// enter/exit here; because it routes into the same replicated
-/// `/agents/{name}` presence, any node reads "is this agent waiting?" with a
-/// plain `sys_read` (and, riding the same stream-wakeup primitive as a message
-/// log, is woken the instant it changes). NOT a message log, so it carries no
-/// `from`-stamping.
+/// Address of a legacy attention stream. Historical entries do not describe
+/// the current state of any particular runtime instance.
 #[must_use]
 pub fn agent_state_path(agent_name: &str) -> String {
     format!("{A2A_INBOX_BASE}/{agent_name}{AGENT_STATE_SUFFIX}")
@@ -183,6 +185,12 @@ pub fn conversation_reader_path(cid: &str, agent_name: &str) -> String {
     format!("{CONVERSATIONS_BASE}/{cid}{READERS_SEGMENT}{agent_name}")
 }
 
+/// The immediate children name this actor's contacts.
+#[must_use]
+pub fn conversation_index(agent_name: &str) -> String {
+    format!("{A2A_INBOX_BASE}/{agent_name}{AGENT_CONVERSATIONS_SEGMENT}")
+}
+
 /// `agent`'s DT_LINK to its conversation with `peer`
 /// (`/agents/{agent}/conversations/{peer}`) — the chat-list index entry.
 ///
@@ -211,7 +219,7 @@ pub fn conversation_reader_path(cid: &str, agent_name: &str) -> String {
 /// agent name.
 #[must_use]
 pub fn agent_conversation_link_path(agent_name: &str, peer_name: &str) -> String {
-    format!("{A2A_INBOX_BASE}/{agent_name}{AGENT_CONVERSATIONS_SEGMENT}/{peer_name}")
+    format!("{}/{peer_name}", conversation_index(agent_name))
 }
 
 /// Whether `path` is an agent's chat list (`/agents/<name>/conversations`) or

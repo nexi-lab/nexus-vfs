@@ -231,13 +231,13 @@ fn the_fixture_fails_selection_only_below_the_declared_mount() {
 fn creating_a_stream_reports_the_receipt_and_creates_nothing() {
     let kernel = behind();
     refused(kernel.create_stream(INBOX, 4096));
-    refused(kernel.setattr_stream(INBOX, 4096, "memory", ROOT));
+    refused(kernel.setattr_stream(INBOX, 4096, "memory", &caller()));
     assert!(!kernel.stream_manager.has(INBOX));
     assert!(default_row(&kernel, INBOX).is_none());
 
     let kernel = behind_without_default_store();
     refused(kernel.create_stream(INBOX, 4096));
-    refused(kernel.setattr_stream(INBOX, 4096, "memory", ROOT));
+    refused(kernel.setattr_stream(INBOX, 4096, "memory", &caller()));
     assert!(!kernel.stream_manager.has(INBOX));
 }
 
@@ -247,7 +247,7 @@ fn opening_a_stream_does_not_answer_from_a_default_store_inode() {
     default_store(&kernel)
         .put(INBOX, stream_row(&kernel, INBOX))
         .unwrap();
-    refused(kernel.setattr_stream(INBOX, 4096, "memory", ROOT));
+    refused(kernel.setattr_stream(INBOX, 4096, "memory", &caller()));
     assert!(!kernel.stream_manager.has(INBOX));
 }
 
@@ -273,7 +273,7 @@ fn a_refused_inode_leaves_no_pipe_or_stream_registered() {
             other => panic!("expected the refused inode, got {other:?}"),
         }
         assert!(!kernel.stream_manager.has(LOCAL));
-        match kernel.setattr_stream(LOCAL, 4096, "memory", ROOT) {
+        match kernel.setattr_stream(LOCAL, 4096, "memory", &caller()) {
             Err(KernelError::IOError(message)) => assert!(message.contains("metastore wired")),
             other => panic!("expected the refused inode, got {other:?}"),
         }
@@ -348,7 +348,7 @@ fn a_link_is_not_created_over_a_lookup_that_failed() {
     let link = "/agents/link";
     assert!(
         kernel
-            .setattr_create_link(link, ROOT, "/agents/first")
+            .setattr_create_link(link, &caller(), "/agents/first")
             .unwrap()
             .created
     );
@@ -356,7 +356,7 @@ fn a_link_is_not_created_over_a_lookup_that_failed() {
     assert!(default_row(&kernel, link).is_none());
 
     store.reads_fail.store(true, Ordering::SeqCst);
-    match kernel.setattr_create_link(link, ROOT, "/agents/second") {
+    match kernel.setattr_create_link(link, &caller(), "/agents/second") {
         Err(KernelError::WouldBlock(message)) => {
             assert!(
                 message.contains("the row read was not answered"),
@@ -401,7 +401,7 @@ fn rows_below_a_mount_are_kept_in_the_store_of_the_selected_route() {
     let row = |path: &str| mounted.get(path).unwrap();
 
     let fresh = "/agents/fresh";
-    kernel.setattr_create_dir(fresh, ROOT).unwrap();
+    kernel.setattr_create_dir(fresh, &caller()).unwrap();
     assert_eq!(row(fresh).unwrap().entry_type, DT_DIR);
     assert_eq!(
         kernel.metastore_get(fresh).unwrap().unwrap().entry_type,
@@ -438,14 +438,14 @@ fn rows_below_a_mount_are_kept_in_the_store_of_the_selected_route() {
 
     assert!(
         kernel
-            .setattr_create_dir("/agents/dir", ROOT)
+            .setattr_create_dir("/agents/dir", &caller())
             .unwrap()
             .created
     );
     assert_eq!(row("/agents/dir").unwrap().entry_type, DT_DIR);
     assert!(
         !kernel
-            .setattr_create_dir("/agents/dir", ROOT)
+            .setattr_create_dir("/agents/dir", &caller())
             .unwrap()
             .created
     );
@@ -549,7 +549,7 @@ fn metastore_proxies_report_the_receipt_and_leave_the_default_store_alone() {
     );
 
     refused(kernel.create_pipe("/agents/pipe", 64));
-    refused(kernel.setattr_create_dir("/agents/dir", ROOT));
+    refused(kernel.setattr_create_dir("/agents/dir", &caller()));
     for path in ["/agents/pipe", "/agents/dir"] {
         assert!(default_row(&kernel, path).is_none(), "{path}");
     }
@@ -557,7 +557,7 @@ fn metastore_proxies_report_the_receipt_and_leave_the_default_store_alone() {
     let kernel = behind_without_default_store();
     refused(kernel.metastore_get(INBOX));
     refused(kernel.destroy_pipe(INBOX));
-    refused(kernel.setattr_create_dir("/agents/dir", ROOT));
+    refused(kernel.setattr_create_dir("/agents/dir", &caller()));
 }
 
 #[test]

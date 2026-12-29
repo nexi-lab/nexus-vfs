@@ -50,8 +50,35 @@ impl Locks for LocalLocks {
     ) -> Result<bool, String> {
         let now = lock_now_secs();
         let mut guard = self.state.lock();
+        guard.expire_hierarchy(path, now);
         let result = guard.apply_acquire(path, lock_id, max_holders, ttl_secs, holder_info, now);
         Ok(result.acquired)
+    }
+
+    fn acquire_exclusive_lease(
+        &self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        holder_info: &str,
+    ) -> Result<bool, String> {
+        let mut guard = self.state.lock();
+        Ok(guard
+            .apply_exclusive_lease(path, lock_id, ttl_secs, holder_info, lock_now_secs())
+            .acquired)
+    }
+
+    fn renew_exclusive_lease(
+        &self,
+        path: &str,
+        lock_id: &str,
+        ttl_secs: u32,
+        holder_info: &str,
+    ) -> Result<bool, String> {
+        let mut guard = self.state.lock();
+        Ok(guard
+            .renew_exclusive_lease(path, lock_id, ttl_secs, holder_info, lock_now_secs())
+            .acquired)
     }
 
     fn release(&self, path: &str, lock_id: &str) -> Result<bool, String> {
@@ -94,6 +121,23 @@ mod tests {
         assert!(b.acquire("/a", "h1", 1, 60, "agent").unwrap());
         assert!(b.release("/a", "h1").unwrap());
         assert!(b.get_lock("/a").is_none());
+    }
+
+    #[test]
+    fn expired_related_path_cannot_block_a_local_acquisition() {
+        for (old, new) in [("/a", "/a/b"), ("/a/b", "/a")] {
+            let b = backend();
+            // Seed the previous generation with a timestamp in the past.
+            assert!(
+                b.state()
+                    .lock()
+                    .apply_acquire(old, "old", 1, 1, "", 0)
+                    .acquired
+            );
+            assert!(b.acquire(new, "new", 1, 60, "agent").unwrap());
+            assert!(b.get_lock(old).is_none());
+            assert!(!b.acquire(old, "another", 1, 60, "agent").unwrap());
+        }
     }
 
     #[test]

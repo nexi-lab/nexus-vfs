@@ -15,6 +15,8 @@ struct ResolvedIoPath {
     path: String,
     address: StreamAddress,
     route: Option<RouteResult>,
+    store: std::sync::Arc<dyn crate::meta_store::MetaStore>,
+    entry_type: Option<u8>,
 }
 
 /// An authorized I/O target, including the path of a not-yet-created entry.
@@ -79,13 +81,11 @@ impl Kernel {
         path: &str,
         zone: &str,
     ) -> Result<StreamAddress, KernelError> {
-        let route = self
-            .select_route(path, zone)?
-            .map(|route| self.capture_metastore_route(route));
-        if let Some(route) = route.as_ref() {
+        let inode = self.inode_target(path, zone)?;
+        if let Some(route) = inode.route.as_ref() {
             self.check_unscoped_content_io(path, route)?;
         }
-        Ok(StreamAddress::from_route(path, zone, route.as_ref()))
+        Ok(inode.address)
     }
 
     /// Resolve links using the existing one-hop contract. The caller's gate
@@ -96,9 +96,51 @@ impl Kernel {
         ctx: &OperationContext,
         gate: impl FnMut(&str, Option<&RouteResult>, &OperationContext) -> Result<(), KernelError>,
     ) -> Result<StreamAddress, KernelError> {
+        Ok(self.resolve_stream_target(path, ctx, gate)?.address)
+    }
+
+    /// Generic stream operations and durable consumers must respect the
+    /// same record owner, including when a backend is already materialized.
+    fn resolve_stream_target(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        gate: impl FnMut(&str, Option<&RouteResult>, &OperationContext) -> Result<(), KernelError>,
+    ) -> Result<ResolvedIoPath, KernelError> {
         let resolved = self.resolve_io_path(path, ctx, gate)?;
         if let Some(route) = resolved.route.as_ref() {
             self.check_unscoped_content_io(&resolved.path, route)?;
+        }
+        Ok(resolved)
+    }
+
+    /// A retained backend can outlive the directory entry. Never let such a
+    /// handle authorize a new read or advance a deleted or retyped target.
+    pub(super) fn resolve_consumer_address(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+    ) -> Result<StreamAddress, KernelError> {
+        let resolved = self.resolve_stream_target(path, ctx, |name, route, ctx| {
+            self.check_captured_permission(name, route, Permission::Read, ctx)
+        })?;
+        // Only a stored stream inode can own a durable cursor. A second
+        // path lookup could classify a different installation after a remount.
+        let stored = resolved
+            .entry_type
+            .ok_or_else(|| KernelError::FileNotFound(resolved.path.clone()))?;
+        if stored != DT_STREAM
+            || self.io_entry_type(
+                &resolved.path,
+                &ctx.zone_id,
+                resolved.route,
+                Some(stored),
+                resolved.store.as_ref(),
+            )? != Some(DT_STREAM)
+        {
+            return Err(KernelError::NotCommitted(
+                "consumer requires a stream".into(),
+            ));
         }
         Ok(resolved.address)
     }
@@ -113,11 +155,15 @@ impl Kernel {
         ctx: &OperationContext,
     ) -> Result<IoTarget, KernelError> {
         let resolved = self.resolve_io_path(path, ctx, |path, route, ctx| {
-            self.check_permission_with_route(path, route, permission, ctx)
+            self.check_captured_permission(path, route, permission, ctx)
         })?;
-        let entry_type = self
-            .try_stat(&resolved.path, &ctx.zone_id)?
-            .map(|stat| stat.entry_type);
+        let entry_type = self.io_entry_type(
+            &resolved.path,
+            &ctx.zone_id,
+            resolved.route,
+            resolved.entry_type,
+            resolved.store.as_ref(),
+        )?;
         Ok(IoTarget {
             path: resolved.path,
             entry_type,
@@ -133,16 +179,22 @@ impl Kernel {
         let mut path = path.to_owned();
         for hops in 0..=1 {
             validate_path_fast(&path)?;
-            let route = self
-                .select_route(&path, &ctx.zone_id)?
-                .map(|route| self.capture_metastore_route(route));
-            gate(&path, route.as_ref(), ctx)?;
-            let target = self.directory_link_target(&path, &ctx.zone_id)?;
-            let target = match target {
-                Some(target) => Some(target),
-                None => match self.get_selected(route.as_ref(), &path)? {
-                    Some(entry) => Self::dt_link_target(&path, &entry)?.map(str::to_owned),
-                    None => None,
+            let declared = self.vfs_router.mount_namespace.get().is_some();
+            let inode = self.inode_target(&path, &ctx.zone_id)?;
+            gate(&path, inode.route.as_ref(), ctx)?;
+            // Use the selected volume for its complete visible suffix, as
+            // sys_read does. Standalone mounts can span several namespaces.
+            let ancestor_route = inode.route.as_ref().filter(|_| declared);
+            let directory_link =
+                self.routed_directory_link_target(&path, &ctx.zone_id, ancestor_route)?;
+            let (target, entry_type) = match directory_link {
+                Some(target) => (Some(target), None),
+                None => match inode.get()? {
+                    Some(entry) => (
+                        Self::dt_link_target(&path, &entry)?.map(str::to_owned),
+                        Some(entry.entry_type),
+                    ),
+                    None => (None, None),
                 },
             };
             if let Some(target) = target {
@@ -154,7 +206,12 @@ impl Kernel {
                 path = target;
                 continue;
             }
-            let address = StreamAddress::from_route(&path, &ctx.zone_id, route.as_ref());
+            let super::InodeTarget {
+                address,
+                route,
+                store,
+                ..
+            } = inode;
             if address.path != path || address.zone != ctx.zone_id {
                 let mut target_ctx = ctx.clone();
                 target_ctx.zone_id = address.zone.clone();
@@ -164,6 +221,8 @@ impl Kernel {
                 path,
                 address,
                 route,
+                store,
+                entry_type,
             });
         }
         unreachable!("link hop limit returns above")

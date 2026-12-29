@@ -7,7 +7,7 @@ use kernel::kernel::vfs_proto::{
     conditional_content_failure::Kind, read_versioned_response, write_if_version_response,
     AbsentContent, ConditionalContentConflict, ConditionalContentFailure, ReadGuardedRequest,
     ReadVersionedRequest, ReadVersionedResponse, VersionedContent, WriteGuardedRequest,
-    WriteIfVersionRequest, WriteIfVersionResponse,
+    WriteIfVersionRequest, WriteIfVersionResponse, WriteStreamOnceRequest, WriteStreamOnceResponse,
 };
 use kernel::kernel::{Kernel, OperationContext};
 use tonic::{Request, Response, Status};
@@ -15,6 +15,40 @@ use tonic::{Request, Response, Status};
 use crate::grpc::{run_blocking, VfsServiceImpl};
 
 impl VfsServiceImpl {
+    pub(crate) async fn append_stream_once(
+        &self,
+        req: Request<WriteStreamOnceRequest>,
+    ) -> Result<Response<WriteStreamOnceResponse>, Status> {
+        use kernel::kernel::syscall::{KernelSyscall, WriteMode};
+        use kernel::kernel::vfs_proto::write_stream_once_response::Outcome;
+        use kernel::kernel::KernelError;
+        let (ctx, req) = self.authenticate(req).await?;
+        let kernel = self.kernel.clone();
+        let result = run_blocking(move || {
+            KernelSyscall::sys_write(
+                &*kernel,
+                &req.path,
+                &ctx,
+                &req.content,
+                WriteMode::StreamOnce(&req.request_id),
+            )
+        })
+        .await?;
+        let outcome = match result {
+            Ok(written) if written.hit => Outcome::Offset(written.size),
+            Ok(_) => Outcome::Failure(failure(ConditionalContentError::Unknown(
+                "missing stream write receipt".into(),
+            ))),
+            Err(KernelError::OutcomeUnknown(why)) => {
+                Outcome::Failure(failure(ConditionalContentError::Unknown(why)))
+            }
+            Err(err) => Outcome::Failure(failure(ConditionalContentError::Failed(err))),
+        };
+        Ok(Response::new(WriteStreamOnceResponse {
+            outcome: Some(outcome),
+        }))
+    }
+
     pub(crate) async fn read_guarded_content(
         &self,
         req: Request<ReadGuardedRequest>,

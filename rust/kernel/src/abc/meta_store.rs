@@ -132,6 +132,23 @@ impl From<StatLookup> for SharedStatLookup {
 
 pub use contracts::metadata_visibility::MetadataVisibility;
 
+/// Outcome at the stream's serialization point. A replay must not trigger
+/// another notification, post-write hook, mtime update or seal.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct StreamAppend {
+    pub offset: u64,
+    pub replayed: bool,
+}
+
+impl StreamAppend {
+    pub fn fresh(offset: u64) -> Self {
+        Self {
+            offset,
+            replayed: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VisibilityError {
     pub reason: MetadataVisibility,
@@ -629,6 +646,44 @@ pub trait MetaStore: Send + Sync {
         let _ = (stream_prefix, data);
         Err(MetaStoreError::IOError(
             "append_stream_entry: not supported by this metastore (use a distributed impl, e.g. ZoneMetaStore)".to_string(),
+        ))
+    }
+
+    /// Commit the request identity and the frame in the same transaction.
+    /// Never fall back to an unkeyed append on an older store.
+    fn append_stream_once(
+        &self,
+        _stream_prefix: &str,
+        _request: [u8; 32],
+        _data: &[u8],
+    ) -> Result<StreamAppend, MetaStoreError> {
+        Err(MetaStoreError::NotCommitted(
+            "store does not support idempotent stream appends".into(),
+        ))
+    }
+
+    /// Look up a durable append receipt at an applied read barrier. Absence
+    /// alone cannot rule out an outstanding append still in flight.
+    fn stream_append_offset(
+        &self,
+        _stream_prefix: &str,
+        _request: [u8; 32],
+    ) -> Result<Option<u64>, MetaStoreError> {
+        Err(MetaStoreError::NotCommitted(
+            "store lacks durable append receipts".into(),
+        ))
+    }
+
+    /// Read the authenticated cursor or acknowledge exactly its next frame.
+    /// The expected offset doubles as the consumer revision on an append-only WAL.
+    fn stream_progress(
+        &self,
+        _stream_prefix: &str,
+        _lease: &crate::kernel::stream_delivery::StreamLease,
+        _expected: Option<u64>,
+    ) -> Result<u64, MetaStoreError> {
+        Err(MetaStoreError::NotCommitted(
+            "store lacks durable stream cursors".into(),
         ))
     }
 

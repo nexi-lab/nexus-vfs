@@ -126,6 +126,7 @@ pub use record_wal::{RecordWalCreateError, RecordWalHandle, RecordWalRecovery};
 pub use dispatch::ServiceDecl;
 mod ipc;
 mod stream_address;
+pub mod stream_delivery;
 pub use stream_address::IoTarget;
 pub(crate) use stream_address::StreamAddress;
 mod file_mount;
@@ -289,6 +290,29 @@ impl From<std::io::Error> for KernelError {
 // type. Re-exported here under the historical `kernel::kernel::
 // OperationContext` path so every existing call site keeps compiling.
 pub use contracts::OperationContext;
+
+/// The caller's spelling is the metastore key. The owning zone and logical
+/// path identify the stream and its waiters, even through a mount alias.
+struct InodeTarget<'a> {
+    path: &'a str,
+    address: StreamAddress,
+    route: Option<crate::vfs_router::RouteResult>,
+    store: Arc<dyn MetaStore>,
+}
+
+impl InodeTarget<'_> {
+    fn get(&self) -> Result<Option<crate::meta_store::FileMetadata>, KernelError> {
+        self.store.get(self.path).map_err(|e| {
+            KernelError::from_metastore(&e, format!("inode lookup({}): {e}", self.path))
+        })
+    }
+
+    fn put(&self, meta: crate::meta_store::FileMetadata) -> Result<(), KernelError> {
+        self.store.put(self.path, meta).map_err(|e| {
+            KernelError::from_metastore(&e, format!("inode write({}): {e}", self.path))
+        })
+    }
+}
 
 // ── Strong-typed result types ──────────────────────────────────────────
 
@@ -1408,16 +1432,7 @@ impl Kernel {
             let selected = self.vfs_router.try_route(ancestor, zone_id).map_err(|e| {
                 KernelError::from_metastore(&e, format!("route ancestor {ancestor}: {e}"))
             })?;
-            Ok(match selected {
-                Some(route) => self
-                    .with_metastore_route(&route, |ms| ms.get(ancestor))
-                    .transpose()
-                    .map_err(|e| {
-                        KernelError::from_metastore(&e, format!("read link at {ancestor}: {e}"))
-                    })?
-                    .flatten(),
-                None => self.metastore_get(ancestor)?,
-            })
+            self.get_selected(selected.as_ref(), ancestor)
         })
     }
 
@@ -1588,19 +1603,25 @@ impl Kernel {
             None
         };
         let ctx = projected.as_ref().unwrap_or(ctx);
+        // These creators authorize the exact mount they will inspect and publish to.
+        match entry_type {
+            4 => return self.setattr_stream(path, capacity, io_profile, ctx),
+            1 => return self.setattr_create_dir(path, ctx),
+            6 => {
+                let target = link_target.ok_or_else(|| {
+                    KernelError::PermissionDenied(
+                        "sys_setattr(DT_LINK): link_target is required".to_string(),
+                    )
+                })?;
+                return self.setattr_create_link(path, ctx, target);
+            }
+            _ => {}
+        }
         self.check_metadata_permission(path, crate::Permission::Write, ctx)?;
         match entry_type {
             3 => {
                 // DT_PIPE — create or idempotent-open
                 self.setattr_pipe(path, capacity, io_profile, read_fd, write_fd, zone_id)
-            }
-            4 => {
-                // DT_STREAM — create or idempotent-open
-                self.setattr_stream(path, capacity, io_profile, zone_id)
-            }
-            1 => {
-                // DT_DIR — create directory inode
-                self.setattr_create_dir(path, zone_id)
             }
             0 => {
                 // UPDATE existing DT_REG, or CREATE if path does not exist (upsert).
@@ -1615,20 +1636,38 @@ impl Kernel {
                     created_at_ms,
                 )
             }
-            6 => {
-                // DT_LINK — VFS-internal symlink
-                // (KERNEL-ARCHITECTURE.html "DT_LINK — Path-Internal Symlink").
-                let target = link_target.ok_or_else(|| {
-                    KernelError::PermissionDenied(
-                        "sys_setattr(DT_LINK): link_target is required".to_string(),
-                    )
-                })?;
-                self.setattr_create_link(path, zone_id, target)
-            }
             _ => Err(KernelError::PermissionDenied(format!(
                 "sys_setattr: unsupported entry_type={entry_type}"
             ))),
         }
+    }
+
+    fn inode_target<'a>(&self, path: &'a str, zone: &str) -> Result<InodeTarget<'a>, KernelError> {
+        let route = self
+            .select_route(path, zone)?
+            .map(|route| self.capture_metastore_route(route));
+        let store = match &route {
+            Some(route) => route.metastore.clone(),
+            None => self.boot_metastore(),
+        }
+        .ok_or_else(|| KernelError::IOError("no metastore wired".into()))?;
+        Ok(InodeTarget {
+            path,
+            address: StreamAddress::from_route(path, zone, route.as_ref()),
+            route,
+            store,
+        })
+    }
+
+    fn writable_inode_target<'a>(
+        &self,
+        path: &'a str,
+        ctx: &OperationContext,
+    ) -> Result<InodeTarget<'a>, KernelError> {
+        Self::validate_metadata_access(path, ctx)?;
+        let target = self.inode_target(path, &ctx.zone_id)?;
+        self.check_captured_permission(path, target.route.as_ref(), crate::Permission::Write, ctx)?;
+        Ok(target)
     }
 
     /// DT_LINK: create a VFS-internal symlink whose `link_target`
@@ -1641,9 +1680,10 @@ impl Kernel {
     fn setattr_create_link(
         &self,
         path: &str,
-        zone_id: &str,
+        ctx: &OperationContext,
         link_target: &str,
     ) -> Result<SysSetAttrResult, KernelError> {
+        let inode = self.writable_inode_target(path, ctx)?;
         // Reject self-loops at write time; resolver assumes none ever land.
         if link_target == path {
             return Err(KernelError::PermissionDenied(format!(
@@ -1657,13 +1697,8 @@ impl Kernel {
                 "sys_setattr(DT_LINK): link_target must be absolute, got {link_target:?}"
             )));
         }
-        // One selection serves the lookup and the row. A lookup that failed
-        // is reported: read as "no link here" it would let this call replace
-        // a link that points elsewhere.
-        let route = self.select_route(path, zone_id)?;
-        let route = route.as_ref();
-        // Idempotent open: existing DT_LINK with the same target is OK.
-        if let Some(existing) = self.get_selected(route, path)? {
+        // Idempotent open: a failed lookup cannot establish absence.
+        if let Some(existing) = inode.get()? {
             if existing.entry_type == DT_LINK
                 && existing.link_target.as_deref() == Some(link_target)
             {
@@ -1686,6 +1721,10 @@ impl Kernel {
                     "sys_setattr(DT_LINK): {path:?} already a DT_LINK with different target"
                 )));
             }
+            return Err(KernelError::PermissionDenied(format!(
+                "entry_type immutable (cannot change {} → DT_LINK)",
+                existing.entry_type
+            )));
         }
         let meta = crate::meta_store::FileMetadata {
             path: path.to_string(),
@@ -1694,7 +1733,7 @@ impl Kernel {
             gen: 0,
             version: 1,
             entry_type: DT_LINK,
-            zone_id: Some(zone_id.to_string()),
+            zone_id: Some(inode.address.zone.clone()),
             mime_type: None,
             created_at_ms: None,
             modified_at_ms: None,
@@ -1704,9 +1743,17 @@ impl Kernel {
             link_target: Some(link_target.to_string()),
             owner_id: None,
         };
-        self.put_selected(route, path, meta)?;
-        // The metastore impl populates its own internal cache during
-        // ``put`` — no separate kernel-side cache to seed.
+        inode.put(meta)?;
+        let address = &inode.address;
+        self.wake_directory_waiters_in_zone(&address.path, &address.zone);
+        // Publish the new name only after the link is visible. An idempotent
+        // open or a rejected target change must leave one-shot watches armed.
+        self.file_watches
+            .notify_match(&crate::dispatch::FileEvent::with_zone(
+                crate::dispatch::FileEventType::MetadataChange,
+                path,
+                &ctx.zone_id,
+            ));
         Ok(SysSetAttrResult {
             path: path.to_string(),
             created: true,
@@ -1856,14 +1903,26 @@ impl Kernel {
         path: &str,
         capacity: usize,
         io_profile: &str,
-        zone: &str,
+        ctx: &OperationContext,
     ) -> Result<SysSetAttrResult, KernelError> {
-        let route = self
-            .select_route(path, zone)?
-            .map(|route| self.capture_metastore_route(route));
-        let address = StreamAddress::from_route(path, zone, route.as_ref());
-        if let Some(meta) = self.get_selected(route.as_ref(), path)? {
+        let inode = self.writable_inode_target(path, ctx)?;
+        let address = &inode.address;
+        let route = inode.route.as_ref();
+        if let Some(meta) = inode.get()? {
             if meta.entry_type == DT_STREAM {
+                // A WAL's byte budget belongs to the inode, even before the
+                // first cold segment exists. A reopen cannot turn a rolling
+                // log into a keep-forever one (or silently enable trimming).
+                let stored = usize::try_from(meta.size).map_err(|_| {
+                    KernelError::IOError("stream capacity exceeds platform limit".into())
+                })?;
+                if io_profile.trim() == "wal" && capacity == 0 && stored != 0 {
+                    // As with an immutable entry type below, a retry cannot
+                    // fix this conflict. Do not advertise a transient failure.
+                    return Err(KernelError::PermissionDenied(
+                        "stream retention immutable (finite to keep-forever)".into(),
+                    ));
+                }
                 if !self.stream_manager.has(&address.key()) {
                     // Reconstruct the SAME backend the creator installed — run
                     // the io_profile waterfall, NOT a memory-only create_stream.
@@ -1874,20 +1933,14 @@ impl Kernel {
                     // Without this a peer sending to someone else's message stream,
                     // or reading a mailbox created on the other machine, hits
                     // StreamNotFound. The inode already exists, so no re-write.
-                    self.install_stream_backend(
-                        &address,
-                        capacity,
-                        io_profile,
-                        path,
-                        route.as_ref(),
-                    )?;
+                    self.install_stream_backend(address, stored, io_profile, path, route)?;
                 }
                 return Ok(SysSetAttrResult {
                     path: path.to_string(),
                     created: false,
                     entry_type: DT_STREAM as i32,
                     backend_name: None,
-                    capacity: Some(capacity),
+                    capacity: Some(stored),
                     updated: Vec::new(),
                     shm_path: None,
                     data_rd_fd: None,
@@ -1901,8 +1954,8 @@ impl Kernel {
         }
 
         let (shm_path, data_rd_fd) =
-            self.install_stream_backend(&address, capacity, io_profile, path, route.as_ref())?;
-        self.keep_stream_with_inode(route.as_ref(), &address, path, capacity)
+            self.install_stream_backend(address, capacity, io_profile, path, route)?;
+        self.keep_stream_with_inode(&inode, capacity)
             .inspect_err(|_| {
                 #[cfg(unix)]
                 if let Some(shm) = &shm_path {
@@ -2032,7 +2085,11 @@ impl Kernel {
                 self.seal_policy(),
                 retention,
             ),
-            None => crate::core::stream::wal::WalStreamCore::new(store, address.path.clone()),
+            None => crate::core::stream::wal::WalStreamCore::hot_only(
+                store,
+                address.path.clone(),
+                retention,
+            ),
         };
         Ok(Some(Arc::new(core)))
     }
@@ -2194,20 +2251,18 @@ impl Kernel {
         written
     }
 
-    /// Write the inode of a stream whose backend was just installed at
-    /// `address`. A stream exists with its inode, so a refused inode takes
+    /// Write the inode of a stream whose backend was just installed.
+    /// A stream exists with its inode, so a refused inode takes
     /// this node's handle back, on every refusal and for the reason
     /// [`Self::keep_pipe_with_inode`] gives.
     fn keep_stream_with_inode(
         &self,
-        route: Option<&crate::vfs_router::RouteResult>,
-        address: &StreamAddress,
-        path: &str,
+        inode: &InodeTarget<'_>,
         capacity: usize,
     ) -> Result<(), KernelError> {
-        let written = self.write_stream_inode(route, address, path, capacity);
+        let written = self.write_stream_inode(inode, capacity);
         if written.is_err() {
-            let _ = self.stream_manager.destroy(&address.key());
+            let _ = self.stream_manager.destroy(&inode.address.key());
         }
         written
     }
@@ -2216,14 +2271,12 @@ impl Kernel {
     /// the stream its address.
     fn write_stream_inode(
         &self,
-        route: Option<&crate::vfs_router::RouteResult>,
-        address: &StreamAddress,
-        path: &str,
+        inode: &InodeTarget<'_>,
         capacity: usize,
     ) -> Result<(), KernelError> {
-        let meta = self.build_metadata(
-            path,
-            &address.zone,
+        inode.put(self.build_metadata(
+            inode.path,
+            &inode.address.zone,
             DT_STREAM,
             capacity as u64,
             None,
@@ -2232,22 +2285,21 @@ impl Kernel {
             None,
             None,
             None,
-        );
-        self.put_selected(route, path, meta)
+        ))
     }
 
     /// DT_DIR: create directory inode via metastore.
     fn setattr_create_dir(
         &self,
         path: &str,
-        zone_id: &str,
+        ctx: &OperationContext,
     ) -> Result<SysSetAttrResult, KernelError> {
         // Idempotent: if DT_DIR (or DT_MOUNT, which is directory-like since
         // a mount point IS a directory) already exists, no-op. This matches
         // ``mkdir(exist_ok=True)`` semantics — a mount creates the directory
         // slot, so a follow-up mkdir on the same path shouldn't fail.
-        let route = self.select_route(path, zone_id)?;
-        if let Some(meta) = self.get_selected(route.as_ref(), path)? {
+        let inode = self.writable_inode_target(path, ctx)?;
+        if let Some(meta) = inode.get()? {
             if meta.entry_type == DT_DIR || meta.entry_type == DT_MOUNT {
                 return Ok(SysSetAttrResult {
                     path: path.to_string(),
@@ -2274,7 +2326,7 @@ impl Kernel {
 
         let meta = self.build_metadata(
             path,
-            zone_id,
+            &inode.address.zone,
             DT_DIR,
             0,
             Some(contracts::BLAKE3_EMPTY.to_string()),
@@ -2284,7 +2336,7 @@ impl Kernel {
             Some(now_ms),
             Some(now_ms),
         );
-        self.put_selected(route.as_ref(), path, meta)?;
+        inode.put(meta)?;
 
         Ok(SysSetAttrResult {
             path: path.to_string(),
@@ -2566,8 +2618,8 @@ impl Kernel {
         zone_id: &str,
         stream_path: &str,
     ) -> Result<Arc<crate::core::stream::wal::WalStreamCore>, KernelError> {
-        let route = self.select_route(stream_path, zone_id)?;
-        let address = StreamAddress::from_route(stream_path, zone_id, route.as_ref());
+        let inode = self.inode_target(stream_path, zone_id)?;
+        let address = &inode.address;
         if address.zone != zone_id {
             return Err(KernelError::IOError(format!(
                 "audit stream {stream_path} must be mounted in zone {zone_id}"
@@ -2592,7 +2644,7 @@ impl Kernel {
             Arc::clone(&core) as Arc<dyn crate::stream::StreamBackend>,
         );
         // Seed the metastore inode so sys_read can locate the stream.
-        self.write_stream_inode(route.as_ref(), &address, stream_path, 0)?;
+        self.write_stream_inode(&inode, 0)?;
         Ok(core)
     }
 
@@ -3761,6 +3813,35 @@ mod tests {
     /// A backend may commit before its response is lost. Both public write
     /// paths must preserve that uncertainty and must not repeat the append.
     #[test]
+    fn keyed_writes_never_degrade_to_an_ordinary_write() {
+        use super::syscall::{KernelSyscall, WriteMode};
+        let k = Kernel::new();
+        let ctx = OperationContext::new("test", "root", true, None, true);
+        k.add_mount("/s", "root", None, None, None, false).unwrap();
+        setattr(&k, "/s/memory", DT_STREAM as i32).unwrap();
+        setattr(&k, "/s/pipe", DT_PIPE as i32).unwrap();
+        for path in ["/s/memory", "/s/pipe", "/s/missing"] {
+            let outcome =
+                KernelSyscall::sys_write(&k, path, &ctx, b"payload", WriteMode::StreamOnce(b"req"));
+            assert!(
+                matches!(outcome, Err(KernelError::NotCommitted(_))),
+                "{path}"
+            );
+        }
+        assert_eq!(k.stream_tail("/s/memory").unwrap(), 0);
+        assert!(matches!(
+            KernelSyscall::sys_write(&k, "/s/memory", &ctx, b"x", WriteMode::StreamOnce(b"")),
+            Err(KernelError::NotCommitted(_))
+        ));
+        KernelSyscall::sys_write(&k, "/s/memory", &ctx, b"ordinary", 0).unwrap();
+        // Memory uses framed byte offsets. The read receipt gives the next offset.
+        let (body, next) = k.stream_read_at("/s/memory", 0).unwrap().unwrap();
+        assert_eq!(body, b"ordinary");
+        assert_eq!(k.stream_tail("/s/memory").unwrap(), next);
+        assert!(k.stream_read_at("/s/memory", next).unwrap().is_none());
+    }
+
+    #[test]
     fn committed_stream_append_with_lost_reply_is_unknown_on_both_write_paths() {
         use crate::stream::{MemoryStreamBackend, StreamBackend, StreamError};
 
@@ -3802,10 +3883,8 @@ mod tests {
             let path = "/s/committed";
             let backend = Arc::new(LostReply(MemoryStreamBackend::new(4096)));
             k.stream_manager.register(path, backend.clone()).unwrap();
-            let route = k.select_route(path, "root").unwrap();
-            let address = StreamAddress::from_route(path, "root", route.as_ref());
-            k.write_stream_inode(route.as_ref(), &address, path, 4096)
-                .unwrap();
+            let inode = k.inode_target(path, "root").unwrap();
+            k.write_stream_inode(&inode, 4096).unwrap();
             let ctx = OperationContext::new("test", "root", true, None, true);
             let error = if use_syscall {
                 crate::kernel::syscall::KernelSyscall::sys_write(

@@ -393,6 +393,7 @@ fn proto_result_to_command_result(
             })
         }
         Some(ProtoVariant::ValueResult(bytes)) => CommandResult::Value(bytes),
+        Some(ProtoVariant::StreamReplay(offset)) => CommandResult::StreamReplay(offset),
         Some(ProtoVariant::MetadataResult(_)) | None => CommandResult::Success,
     }
 }
@@ -889,6 +890,7 @@ pub mod proto {
                 MemberReader::MountUnlink => Self::MountUnlink,
                 MemberReader::MountReplacement => Self::MountReplacement,
                 MemberReader::MetadataPresence => Self::MetadataPresence,
+                MemberReader::StreamDelivery => Self::StreamDelivery,
             }
         }
     }

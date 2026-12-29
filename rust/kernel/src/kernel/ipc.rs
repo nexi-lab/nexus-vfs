@@ -130,13 +130,11 @@ impl Kernel {
 
     /// Create a stream buffer in the IPC registry.
     pub fn create_stream(&self, path: &str, capacity: usize) -> Result<(), KernelError> {
-        let route = self.select_route(path, contracts::ROOT_ZONE_ID)?;
-        let address =
-            super::StreamAddress::from_route(path, contracts::ROOT_ZONE_ID, route.as_ref());
+        let inode = self.inode_target(path, contracts::ROOT_ZONE_ID)?;
         self.stream_manager
-            .create(&address.key(), capacity)
+            .create(&inode.address.key(), capacity)
             .map_err(stream_mgr_err)?;
-        self.keep_stream_with_inode(route.as_ref(), &address, path, capacity)
+        self.keep_stream_with_inode(&inode, capacity)
     }
 
     /// Destroy a stream buffer.
@@ -248,9 +246,26 @@ impl Kernel {
             }
             Ok(())
         })?;
-        self.stream_manager
-            .write_nowait(&address.key(), replacement.as_deref().unwrap_or(data))
+        self.append_authorized_frame(&address, replacement.as_deref().unwrap_or(data), None)
+            .map(|receipt| receipt.offset as usize)
             .map_err(stream_mgr_err)
+    }
+
+    /// Both write entry points have already authorized and stamped the frame.
+    /// StreamManager wakes blocking reads. A watch uses a separate registry,
+    /// keyed exactly as it is on replica apply. Wakeups may coalesce or repeat.
+    pub(super) fn append_authorized_frame(
+        &self,
+        address: &super::StreamAddress,
+        data: &[u8],
+        request: Option<[u8; 32]>,
+    ) -> Result<crate::meta_store::StreamAppend, crate::stream_manager::StreamManagerError> {
+        let key = address.key();
+        let receipt = self.stream_manager.write_frame(&key, data, request)?;
+        if !receipt.replayed {
+            self.wake_file_watch_in_zone(&address.path, &address.zone);
+        }
+        Ok(receipt)
     }
 
     /// A [`StreamSink`] that appends as `ctx`, for a producer outside this

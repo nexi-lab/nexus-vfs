@@ -191,6 +191,45 @@ fn samples(bytes: impl Fn(u8) -> Vec<u8>) -> Vec<(&'static str, Sample)> {
                 value: bytes(1),
             }),
         ),
+        (
+            "AppendStreamOnce",
+            Sample::Command(Command::AppendStreamOnce {
+                stream_prefix: KEY.into(),
+                request: [0xa5; 32],
+                data: bytes(1),
+            }),
+        ),
+        (
+            "CommitStreamFrame",
+            Sample::Command(Command::CommitStreamFrame {
+                stream_prefix: KEY.into(),
+                consumer: [0x62; 32],
+                lock_key: "/x".into(),
+                lock_id: "a".into(),
+                expected: 4,
+                now_secs: 7,
+            }),
+        ),
+        (
+            "AcquireExclusiveLease",
+            Sample::Command(Command::AcquireExclusiveLease {
+                path: KEY.into(),
+                lock_id: "a".into(),
+                ttl_secs: 5,
+                holder_info: "n".into(),
+                now_secs: 7,
+            }),
+        ),
+        (
+            "RenewExclusiveLease",
+            Sample::Command(Command::RenewExclusiveLease {
+                path: KEY.into(),
+                lock_id: "a".into(),
+                ttl_secs: 5,
+                holder_info: "n".into(),
+                now_secs: 7,
+            }),
+        ),
         ("FileVersion, Start", file(Operation::Start(bytes(1)))),
         (
             "FileVersion, Extend",
@@ -362,6 +401,10 @@ const FIXTURES: &[(&str, &str)] = &[
     ),
     ("AdmitRecordIoOwner", "1400000002000000000000002f6b0300000000000000b10b01"),
     ("CreateMetadata", "1f00000002000000000000002f6b0300000000000000b10b01"),
+    ("AppendStreamOnce", "2000000002000000000000002f6ba5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a50300000000000000b10b01"),
+    ("CommitStreamFrame", "2100000002000000000000002f6b626262626262626262626262626262626262626262626262626262626262626202000000000000002f7801000000000000006104000000000000000700000000000000"),
+    ("AcquireExclusiveLease", "2200000002000000000000002f6b0100000000000000610500000001000000000000006e0700000000000000"),
+    ("RenewExclusiveLease", "2300000002000000000000002f6b0100000000000000610500000001000000000000006e0700000000000000"),
     ("FileVersion, Start", "1a000000000000000300000000000000b10b01"),
     (
         "FileVersion, Extend",

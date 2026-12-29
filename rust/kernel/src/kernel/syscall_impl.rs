@@ -476,7 +476,7 @@ impl Kernel {
     ) -> Result<Option<(Vec<u8>, usize)>, KernelError> {
         let address = self
             .resolve_stream_address(path, ctx, |path, route, ctx| {
-                self.check_permission_with_route(path, route, Permission::Read, ctx)
+                self.check_captured_permission(path, route, Permission::Read, ctx)
             })
             // From this syscall `WouldBlock` says the wait below ended with no
             // frame, and a reader polls again. An address that did not resolve
@@ -485,14 +485,22 @@ impl Kernel {
                 KernelError::WouldBlock(message) => KernelError::IOError(message),
                 error => error,
             })?;
-        let key = address.key();
+        self.read_stream_at_key(&address.key(), offset, timeout_ms)
+    }
+
+    pub(super) fn read_stream_at_key(
+        &self,
+        key: &str,
+        offset: usize,
+        timeout_ms: u64,
+    ) -> Result<Option<(Vec<u8>, usize)>, KernelError> {
         if timeout_ms == 0 {
             self.stream_manager
-                .read_at(&key, offset)
+                .read_at(key, offset)
                 .map_err(super::stream_mgr_err)
         } else {
             self.stream_manager
-                .read_at_blocking(&key, offset, timeout_ms)
+                .read_at_blocking(key, offset, timeout_ms)
                 .map(Some)
                 .map_err(super::stream_mgr_err)
         }
@@ -507,7 +515,7 @@ impl Kernel {
         ctx: &OperationContext,
     ) -> Result<Vec<u8>, KernelError> {
         let address = self.resolve_stream_address(path, ctx, |path, route, ctx| {
-            self.check_permission_with_route(path, route, Permission::Read, ctx)
+            self.check_captured_permission(path, route, Permission::Read, ctx)
         })?;
         self.stream_manager
             .collect_all_payloads(&address.key())
@@ -913,14 +921,16 @@ impl Kernel {
         self.sys_write_batch_impl(reqs, ctx)
     }
 
-    pub(crate) fn sys_write_with_link_depth(
+    pub(crate) fn sys_write_with_link_depth<'a>(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        offset: u64,
+        mode: impl Into<super::syscall::WriteMode<'a>>,
         max_link_hops: u8,
     ) -> Result<SysWriteResult, KernelError> {
+        use super::syscall::WriteMode;
+        let mode = mode.into();
         let miss = || {
             Ok(SysWriteResult {
                 hit: false,
@@ -963,7 +973,7 @@ impl Kernel {
                 &target,
                 ctx,
                 effective_content,
-                offset,
+                mode,
                 max_link_hops - 1,
             );
         }
@@ -1000,12 +1010,25 @@ impl Kernel {
                     target,
                     ctx,
                     effective_content,
-                    offset,
+                    mode,
                     max_link_hops - 1,
                 );
             }
         }
 
+        let offset = match mode {
+            WriteMode::Offset(offset) => offset,
+            WriteMode::StreamOnce(_)
+                if entry.as_ref().is_some_and(|e| e.entry_type == DT_STREAM) =>
+            {
+                0
+            }
+            WriteMode::StreamOnce(_) => {
+                return Err(KernelError::NotCommitted(
+                    "idempotent append requires a durable DT_STREAM".into(),
+                ))
+            }
+        };
         // 3b. DT_PIPE / DT_STREAM: try Rust IPC registry
         if let Some(entry) = &entry {
             if entry.entry_type == DT_PIPE {
@@ -1053,7 +1076,7 @@ impl Kernel {
                 return miss();
             }
             if entry.entry_type == DT_STREAM {
-                // Append through `StreamManager::write_nowait` — the SSOT for
+                // Append through `StreamManager::write_frame` — the SSOT for
                 // "push a frame AND wake parked tail readers". A bare `buf.push`
                 // here (as this path used to do) silently skipped the wake, so a
                 // blocking `read_at_blocking` / `sys_read(timeout>0)` on the same
@@ -1073,11 +1096,11 @@ impl Kernel {
                     None
                 };
                 let effective_content = target_replacement.as_deref().unwrap_or(effective_content);
-                match self
-                    .stream_manager
-                    .write_nowait(&address.key(), effective_content)
-                {
-                    Ok(offset) => {
+                let request = mode.scoped_request(&target_ctx)?;
+                match self.append_authorized_frame(&address, effective_content, request) {
+                    Ok(receipt) => {
+                        let offset = receipt.offset;
+                        if !receipt.replayed {
                         // POST hooks fire on the IPC short-circuit
                         // path the same as for DT_REG. Hook
                         // self-exclusion (e.g. AuditHook on
@@ -1090,15 +1113,16 @@ impl Kernel {
                             is_new_file: false,
                             content_id: None,
                             new_version: 0,
-                            size_bytes: Some(offset as u64),
+                            size_bytes: Some(offset),
                         }));
+                        }
                         return Ok(SysWriteResult {
                             hit: true,
                             content_id: None,
-                            post_hook_needed: self.write_hook_count.load(Ordering::Relaxed) > 0,
+                            post_hook_needed: !receipt.replayed && self.write_hook_count.load(Ordering::Relaxed) > 0,
                             version: 0,
                             gen: 0,
-                            size: offset as u64,
+                            size: offset,
                             is_new: false,
                             old_content_id: None,
                             old_size: None,

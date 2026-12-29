@@ -1,4 +1,4 @@
-//! Wake stream readers after a Raft append has been applied.
+//! Wake stream readers and directory waiters after an append or publication.
 //!
 //! The consensus supplies the owning zone; the WAL key supplies the path
 //! within it. Kernel routing may expose that resource through different
@@ -31,12 +31,21 @@ pub fn install_stream_wakeup_observer(
     consensus.register_keyed_apply_observer(
         "a2a_stream_wakeup",
         Arc::new(move |entry: &AppliedEntry| {
+            // The metadata projection selects only committed row images.
+            // Subscribers re-enumerate with their own read authority.
+            if let Some(key) = entry.published_metadata_key() {
+                if let Some(kernel) = kernel.upgrade() {
+                    kernel.wake_directory_waiters_in_zone(key, &zone_id);
+                }
+                return;
+            }
             // The log also commits refusals. Only an assigned append offset
             // proves that this entry actually published a stream record.
             if !matches!(entry.result, CommandResult::Value(offset) if offset.len() == 8) {
                 return;
             }
             if let Command::AppendStreamEntry { stream_prefix, .. }
+            | Command::AppendStreamOnce { stream_prefix, .. }
             | Command::GuardedRecord {
                 mutation: GuardedRecordMutation::Append { stream_prefix, .. },
                 ..
@@ -45,7 +54,6 @@ pub fn install_stream_wakeup_observer(
                 if let Some(path) = watch_path_from_wal_stream_key(stream_prefix) {
                     if let Some(kernel) = kernel.upgrade() {
                         kernel.wake_stream_waiters_in_zone(path, &zone_id);
-                        kernel.wake_file_watch(path);
                     }
                 }
             }

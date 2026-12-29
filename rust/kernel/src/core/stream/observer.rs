@@ -55,6 +55,6 @@ impl MutationObserver for StreamEventObserver {
         let json = event.to_json();
         let _ = self
             .stream_manager
-            .write_nowait(&self.stream_path, json.as_bytes());
+            .write_frame(&self.stream_path, json.as_bytes(), None);
     }
 }

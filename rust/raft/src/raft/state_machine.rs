@@ -36,6 +36,7 @@ pub(crate) mod metadata_image;
 mod metadata_rename;
 #[cfg(feature = "grpc")]
 mod mount_projection;
+mod stream_delivery;
 #[cfg(feature = "grpc")]
 pub(crate) use mount_projection::MountUpdate;
 #[cfg(all(feature = "grpc", has_protos))]
@@ -56,7 +57,7 @@ mod snapshot_image;
 pub(crate) use snapshot_image::file_snapshot_image;
 mod storage_admission;
 #[cfg(feature = "consensus")]
-pub(crate) use storage_admission::snapshot_selects_metadata_presence;
+pub(crate) use storage_admission::snapshot_member_readers;
 pub(crate) mod volume_identity;
 pub use conditional_metadata::VersionedMetadata;
 pub use record_guard::GuardedRecordMutation;
@@ -401,6 +402,42 @@ pub enum Command {
         #[serde(with = "serde_bytes")]
         value: Vec<u8>,
     },
+    /// Idempotency key scoped by the kernel to the authenticated writer.
+    /// Like AppendStreamEntry, the offset is chosen only at Raft apply.
+    AppendStreamOnce {
+        stream_prefix: String,
+        request: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+    /// Advance one WAL frame under the active exclusive advisory lease.
+    /// The leader stamps the time at log admission, including forwarded commits.
+    CommitStreamFrame {
+        stream_prefix: String,
+        consumer: [u8; 32],
+        lock_key: String,
+        lock_id: String,
+        expected: u64,
+        now_secs: u64,
+    },
+    /// A versioned exclusive acquisition also expires stale hierarchy
+    /// conflicts. Legacy AcquireLock replay must retain its original decisions.
+    AcquireExclusiveLease {
+        path: String,
+        lock_id: String,
+        ttl_secs: u32,
+        holder_info: String,
+        now_secs: u64,
+    },
+    /// A heartbeat can only extend an existing live exclusive holder.
+    /// A different discriminant prevents decoding it as a fresh acquisition.
+    RenewExclusiveLease {
+        path: String,
+        lock_id: String,
+        ttl_secs: u32,
+        holder_info: String,
+        now_secs: u64,
+    },
 }
 
 enum MetadataCondition {
@@ -463,6 +500,14 @@ impl Command {
                 "zone operation journal requires a committed Raft decision",
             ));
         }
+        if matches!(
+            self,
+            Self::AppendStreamOnce { .. } | Self::CommitStreamFrame { .. }
+        ) {
+            return Err(super::RaftError::UnsupportedOperation(
+                "durable stream delivery requires strong submission",
+            ));
+        }
         if self.is_create_only() {
             return Err(super::RaftError::UnsupportedOperation(
                 "create-only metadata requires strong submission",
@@ -480,6 +525,8 @@ impl Command {
         matches!(
             self,
             Command::AcquireLock { .. }
+                | Command::AcquireExclusiveLease { .. }
+                | Command::RenewExclusiveLease { .. }
                 | Command::ReleaseLock { .. }
                 | Command::ForceReleaseLock { .. }
                 | Command::ExtendLock { .. }
@@ -557,6 +604,8 @@ pub enum CommandResult {
         protected: bool,
     },
     ParentMount(mount_parent::Outcome),
+    /// Original offset returned without publishing an entry or waking readers.
+    StreamReplay(u64),
 }
 
 // Advisory lock types — `HolderInfo`, `LockInfo`, `LockAcquireResult`,
@@ -2309,31 +2358,17 @@ impl FullStateMachine {
                 expected_version,
             } => self.apply_cas_set_metadata(key, value, *expected_version),
             Command::DeleteMetadata { key } => self.apply_delete_metadata(key),
-            Command::AcquireLock {
-                path,
-                lock_id,
-                max_holders,
-                ttl_secs,
-                holder_info,
-                now_secs,
-            } => self.apply_acquire_lock(
-                path,
-                lock_id,
-                *max_holders,
-                *ttl_secs,
-                holder_info,
-                *now_secs,
-            ),
-            Command::ReleaseLock { path, lock_id } => self.apply_release_lock(path, lock_id),
-            Command::ForceReleaseLock { path } => self.apply_force_release_lock(path),
-            Command::ExtendLock {
-                path,
-                lock_id,
-                new_ttl_secs,
-                now_secs,
-            } => self.apply_extend_lock(path, lock_id, *new_ttl_secs, *now_secs),
+            cmd @ (Command::AcquireLock { .. }
+                | Command::AcquireExclusiveLease { .. }
+                | Command::RenewExclusiveLease { .. }
+                | Command::ReleaseLock { .. }
+                | Command::ForceReleaseLock { .. }
+                | Command::ExtendLock { .. }) => self.apply_lock(cmd),
             Command::AdjustCounter { key, delta } => self.apply_adjust_counter(key, *delta),
-            Command::AppendStreamEntry { .. } => Err(super::RaftError::InvalidState(
+            Command::CommitStreamFrame { .. } => Err(super::RaftError::InvalidState(
+                "stream progress requires the metadata transaction".into(),
+            )),
+            Command::AppendStreamEntry { .. } | Command::AppendStreamOnce { .. } => Err(super::RaftError::InvalidState(
                 "AppendStreamEntry must apply via execute_metadata_in_txn (the offset is \
                  assigned atomically at raft apply); the non-txn path must never receive it"
                     .into(),
@@ -2539,9 +2574,30 @@ impl FullStateMachine {
                 Ok(CommandResult::Value(new_val.to_be_bytes().to_vec()))
             }
 
+            Command::CommitStreamFrame {
+                stream_prefix,
+                consumer,
+                lock_key,
+                lock_id,
+                expected,
+                now_secs,
+            } => self.commit_stream_frame(
+                txn,
+                stream_prefix,
+                consumer,
+                lock_key,
+                lock_id,
+                *expected,
+                *now_secs,
+            ),
             Command::AppendStreamEntry {
                 stream_prefix,
                 data,
+            }
+            | Command::AppendStreamOnce {
+                stream_prefix,
+                data,
+                ..
             }
             | Command::GuardedRecord {
                 mutation:
@@ -2564,12 +2620,32 @@ impl FullStateMachine {
                     .open_table(stream_def)
                     .map_err(|e| super::RaftError::Storage(format!("open stream_entries: {e}")))?;
                 let tail_key = stream_tail_key(stream_prefix);
-                let seq = table
+                let tail = table
                     .get(tail_key.as_bytes())
-                    .map_err(|e| super::RaftError::Storage(format!("get stream tail: {e}")))?
+                    .map_err(|e| super::RaftError::Storage(format!("get stream tail: {e}")))?;
+                let seq = tail
+                    .as_ref()
                     .and_then(|v| <[u8; 8]>::try_from(v.value()).ok())
-                    .map(u64::from_be_bytes)
-                    .unwrap_or(0);
+                    .map(u64::from_be_bytes);
+                if tail.is_some()
+                    && seq.is_none()
+                    && matches!(command, Command::AppendStreamOnce { .. })
+                {
+                    return Err(super::RaftError::Storage("invalid stream tail".into()));
+                }
+                drop(tail);
+                let seq = seq.unwrap_or(0);
+                if let Command::AppendStreamOnce { request, .. } = command {
+                    if let Some(result) = stream_delivery::reserve_append(
+                        &mut table,
+                        stream_prefix,
+                        request,
+                        data,
+                        seq,
+                    )? {
+                        return Ok(result);
+                    }
+                }
                 let entry_key = format!("{stream_prefix}{seq}");
                 table
                     .insert(entry_key.as_bytes(), data.as_slice())
@@ -2842,6 +2918,8 @@ impl FullStateMachine {
 
             // Lock commands never flow here.
             Command::AcquireLock { .. }
+            | Command::AcquireExclusiveLease { .. }
+            | Command::RenewExclusiveLease { .. }
             | Command::ReleaseLock { .. }
             | Command::ForceReleaseLock { .. }
             | Command::ExtendLock { .. } => Err(super::RaftError::InvalidState(
@@ -2957,6 +3035,36 @@ impl FullStateMachine {
     /// Apply a lock command to the advisory map under its own mutex.
     fn apply_lock(&self, command: &Command) -> Result<CommandResult> {
         match command {
+            Command::AcquireExclusiveLease {
+                path,
+                lock_id,
+                ttl_secs,
+                holder_info,
+                now_secs,
+            } => Ok(CommandResult::LockResult(
+                self.advisory.lock().apply_exclusive_lease(
+                    path,
+                    lock_id,
+                    *ttl_secs,
+                    holder_info,
+                    *now_secs,
+                ),
+            )),
+            Command::RenewExclusiveLease {
+                path,
+                lock_id,
+                ttl_secs,
+                holder_info,
+                now_secs,
+            } => Ok(CommandResult::LockResult(
+                self.advisory.lock().renew_exclusive_lease(
+                    path,
+                    lock_id,
+                    *ttl_secs,
+                    holder_info,
+                    *now_secs,
+                ),
+            )),
             Command::AcquireLock {
                 path,
                 lock_id,

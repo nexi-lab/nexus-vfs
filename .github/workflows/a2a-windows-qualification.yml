@@ -1,0 +1,71 @@
+name: A2A receiver on Windows
+on:
+  push:
+    branches: [ci/a2a-windows-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  receiver:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/setup-protoc
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Record source and locked dependencies
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          rustc -Vv
+          cargo tree --locked -p transport -i oid-registry
+      - name: Build and test receiver migration with the real WAL
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p transport --test receiver_migration -- --test-threads=1
+      - name: Exercise the receiver service and conversation provisioning
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p a2a --lib --test conversation_provisioning -- --test-threads=1
+      - name: Check append replay, consumer progress, handoff and snapshots
+        run: |
+          .github/scripts/named-tests.sh stream_delivery:: -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib
+      - name: Check replicated stream and first-contact wakeups
+        run: .github/scripts/named-tests.sh replicated_stream_append_wakes_a_parked_watch_only_with_the_observer -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_stream_wakeup_replication
+      - name: Check multi-version storage and consumer permissions
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_storage_upgrade_permission -- --test-threads=1
+      - name: Check durable stream retries and fencing through leader replacement
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh stream_append_and_progress_survive_a_replacement_leader unsent_counter_commits_once_through_a_replacement_leader -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_proposal_leadership_transition -- --exact --test-threads=1
+      - name: Verify authenticated forwarding and zone presence
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh stream_delivery_forwarded_by_an_authenticated_learner_uses_leader_time -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_mtls_federation -- --exact
+          .github/scripts/named-tests.sh directory::zone_presence_names_every_owners_online_agents_only -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --test runtime_observation_rpc -- --exact
+      - name: Check watcher and stream mount selection
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh inspection_keeps_the_unmounted_store_selected_before_authorization -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test boot_metastore -- --exact
+          .github/scripts/named-tests.sh a_read_checks_directory_links_in_the_selected_volume_instance -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test workspace_directory_links -- --exact
+      - name: Verify stream watch formatting
+        if: always()
+        run: |
+          rustfmt --edition 2021 --config skip_children=true --check \
+            rust/a2a/src/{lib,receiver,receiver_service}.rs \
+            rust/kernel/src/{core/file_watch,kernel/observability}.rs \
+            rust/raft/tests/test_proposal_leadership_transition.rs \
+            rust/transport/tests/receiver_migration.rs

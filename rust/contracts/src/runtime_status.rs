@@ -218,6 +218,10 @@ pub fn resolve_runtime_zone(
 #[serde(deny_unknown_fields)]
 pub struct PresenceRequest {
     pub zone_id: Option<String>,
+    /// Require a complete membership view and an answer from every content node.
+    /// Old senders omit this field. Old servers reject it as an unknown field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_complete: bool,
 }
 
 /// The Agents of a zone with at least one online instance. Every member of the
