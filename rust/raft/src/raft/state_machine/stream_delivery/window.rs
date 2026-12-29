@@ -146,6 +146,7 @@ mod tests {
     use crate::raft::{Command, FullStateMachine, StateMachine};
     use crate::storage::RedbStore;
     use kernel::core::stream::wal::wal_stream_prefix;
+    use redb::ReadableDatabase;
 
     fn digest(n: u64) -> [u8; 32] {
         *blake3::hash(&n.to_be_bytes()).as_bytes()
