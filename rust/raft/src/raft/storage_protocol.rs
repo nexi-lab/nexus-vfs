@@ -42,8 +42,10 @@ pub enum MemberReader {
 impl MemberReader {
     /// Readers that a member qualifies by offering a codec and installs only
     /// on accepting the corresponding log selection or snapshot.
+    #[cfg(feature = "consensus")]
     pub(crate) const LOG_CODECS: [Self; 2] = [Self::MetadataPresence, Self::StreamDelivery];
 
+    #[cfg(feature = "consensus")]
     pub(crate) fn is_log_codec(self) -> bool {
         Self::LOG_CODECS.contains(&self)
     }

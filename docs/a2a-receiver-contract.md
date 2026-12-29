@@ -460,6 +460,16 @@ Earlier records with the formerly reserved bit remain invalid. Older readers
 cannot reopen upgraded stores. Never activate this on a live zone without
 qualifying its membership, upgrade and recovery paths.
 
+### Cancelling a passive wait
+
+A host with an interruptible transport can use `claim_with_cancellation` and
+`RemoteWait::wait_until`. Only the advisory wait receives the local stop
+future. Dropping the transport request lets teardown join the receiver
+without waiting out a full poll interval. The server may still be finishing
+its bounded watch. Release the seat normally, and always recheck the durable
+position on handoff. Cancellation grants no commit authority and says
+nothing about a pending delivery or a prior commit.
+
 ### Offline import of ordinary peer conversations
 
 `a2a::migration::Import` consumes a complete frozen export of one pair and

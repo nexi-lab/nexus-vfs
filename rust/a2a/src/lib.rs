@@ -33,7 +33,9 @@ pub mod addresses;
 mod receiver;
 mod receiver_service;
 pub use receiver::{is_peer_message, migration, Receiver};
-pub use receiver_service::{ReceiveError, RemoteFrame, RemoteInbox, RemoteReceiver, RemoteWait};
+pub use receiver_service::{
+    ReceiveError, RemoteFrame, RemoteInbox, RemoteReceiver, RemoteWait, WaitCancellation,
+};
 #[cfg(feature = "experimental-domain-join")]
 pub mod collaboration_admin;
 #[cfg(feature = "experimental-domain-join")]

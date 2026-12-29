@@ -103,6 +103,7 @@ fn counter(value: Option<&[u8]>) -> Result<u64> {
 }
 
 impl super::FullStateMachine {
+    #[cfg(any(test, all(feature = "grpc", has_protos)))]
     pub(crate) fn stream_append_offset(
         &self,
         prefix: &str,

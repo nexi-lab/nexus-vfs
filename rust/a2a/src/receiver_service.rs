@@ -445,7 +445,11 @@ pub enum ReceiveError {
     Unknown,
 }
 
-type Invoke<'a> = dyn Fn(Action) -> Result<Reply, ReceiveError> + Send + Sync + 'a;
+/// Local cancellation for a passive hint. Never serialized or attached to
+/// a read, mutation, receipt, lease renewal or release.
+pub type WaitCancellation = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type Invoke<'a> =
+    dyn Fn(Action, Option<WaitCancellation>) -> Result<Reply, ReceiveError> + Send + Sync + 'a;
 
 /// One local admission point for the receiver and every proof it issued.
 /// An outstanding commit can outlive the borrow of the receiver. Serialize
@@ -486,7 +490,7 @@ impl<'a> Authority<'a> {
     ) -> Result<Reply, ReceiveError> {
         self.with(|grant| {
             check_wait(require_live(&mut grant.window)?, timeout_ms)?;
-            let reply = (grant.invoke)(action())?;
+            let reply = (grant.invoke)(action(), None)?;
             require_live(&mut grant.window)?;
             Ok(reply)
         })
@@ -522,10 +526,19 @@ impl<'a> RemoteReceiver<'a> {
     pub fn claim_with<E>(
         call_once: impl Fn(&str, &[u8]) -> Result<Vec<u8>, E> + Send + Sync + 'a,
     ) -> Result<Self, ReceiveError> {
+        Self::claim_with_cancellation(move |method, payload, _| call_once(method, payload))
+    }
+
+    /// As in [`Self::claim_with`], with transport-side cancellation for
+    /// [`RemoteWait::wait_until`]. Cancel only the local hint request.
+    pub fn claim_with_cancellation<E, F>(call_once: F) -> Result<Self, ReceiveError>
+    where
+        F: Fn(&str, &[u8], Option<WaitCancellation>) -> Result<Vec<u8>, E> + Send + Sync + 'a,
+    {
         let method = format!("{SERVICE}.{METHOD}");
-        let call = move |request: Request| -> Result<Reply, ReceiveError> {
+        let call = move |request: Request, cancel| -> Result<Reply, ReceiveError> {
             let bytes = serde_json::to_vec(&request).map_err(|_| ReceiveError::Refused)?;
-            let data = call_once(&method, &bytes).map_err(|_| ReceiveError::Unknown)?;
+            let data = call_once(&method, &bytes, cancel).map_err(|_| ReceiveError::Unknown)?;
             serde_json::from_slice(&data).map_err(|_| ReceiveError::Unknown)?
         };
         let mut window = LeaseWindow::start(TTL);
@@ -533,7 +546,7 @@ impl<'a> RemoteReceiver<'a> {
             zone,
             actor,
             handle,
-        } = call(Request::Claim {})?
+        } = call(Request::Claim {}, None)?
         else {
             return Err(ReceiveError::Unknown);
         };
@@ -549,11 +562,12 @@ impl<'a> RemoteReceiver<'a> {
             zone,
             authority: Authority::new(Some(Grant {
                 window,
-                invoke: Arc::new(move |action| {
-                    call(Request::Use {
+                invoke: Arc::new(move |action, cancel| {
+                    let request = Request::Use {
                         handle: handle.clone(),
                         action,
-                    })
+                    };
+                    call(request, cancel)
                 }),
             })),
         })
@@ -584,7 +598,7 @@ impl<'a> RemoteReceiver<'a> {
 
     pub fn renew(&mut self) -> Result<(), ReceiveError> {
         self.authority.with(|Grant { window, invoke }| {
-            renew_window(window, || match invoke(Action::Renew {})? {
+            renew_window(window, || match invoke(Action::Renew {}, None)? {
                 Reply::Renewed {} => Ok(()),
                 _ => Err(ReceiveError::Unknown),
             })
@@ -594,7 +608,7 @@ impl<'a> RemoteReceiver<'a> {
     pub fn release(self) -> Result<(), ReceiveError> {
         // A retired grant can still relinquish its original server handle.
         let grant = self.authority.take().ok_or(ReceiveError::Lost)?;
-        match (grant.invoke)(Action::Release {})? {
+        match (grant.invoke)(Action::Release {}, None)? {
             Reply::Released {} => Ok(()),
             _ => Err(ReceiveError::Unknown),
         }
@@ -687,9 +701,10 @@ impl RemoteFrame<'_> {
         let authority = self.authority.upgrade().ok_or(ReceiveError::Lost)?;
         authority.with(|grant| {
             require_live(&mut grant.window)?;
-            match (grant.invoke)(Action::Commit {
+            let action = Action::Commit {
                 receipt: self.receipt.clone(),
-            })? {
+            };
+            match (grant.invoke)(action, None)? {
                 Reply::Committed { receipt } if receipt == self.receipt => Ok(()),
                 _ => Err(ReceiveError::Unknown),
             }
@@ -719,12 +734,25 @@ pub struct RemoteWait<'a> {
 impl RemoteWait<'_> {
     /// True means rescan now. Also reconcile after timeout or a failed wait.
     pub fn wait(self) -> Result<bool, ReceiveError> {
+        self.dispatch(None)
+    }
+
+    /// The cancellation-aware transport may drop this advisory RPC when
+    /// the host stops. The server-side watch still has its finite deadline.
+    pub fn wait_until(
+        self,
+        cancel: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<bool, ReceiveError> {
+        self.dispatch(Some(Box::pin(cancel)))
+    }
+
+    fn dispatch(self, cancel: Option<WaitCancellation>) -> Result<bool, ReceiveError> {
         // Never upgrade this weak permit. One parked call cannot keep
         // another prepared wait alive after the dispatcher retires.
         if self.permit.strong_count() == 0 {
             return Err(ReceiveError::Lost);
         }
-        let result = (self.invoke)(self.action);
+        let result = (self.invoke)(self.action, cancel);
         if self.permit.strong_count() == 0 {
             return Err(ReceiveError::Lost);
         }

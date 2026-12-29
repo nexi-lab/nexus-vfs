@@ -82,8 +82,11 @@ jobs:
           npm ci --no-audit --no-fund
           npm run check-proto
           dest=$(mktemp -d)
-          archive=$(npm pack --silent --ignore-scripts --pack-destination "$dest")
-          tar -xzf "$dest/$archive" -C "$dest"
+          npm pack --pack-destination "$dest"
+          shopt -s nullglob
+          archives=("$dest"/*.tgz)
+          test "${#archives[@]}" -eq 1
+          tar -xzf "${archives[0]}" -C "$dest"
           for proto in "${protos[@]}"; do
             cmp "../../$proto" "$dest/package/$proto"
             echo "PACKED_PROTO_MATCH $proto"
@@ -98,30 +101,33 @@ jobs:
           python -m unittest discover -s scripts/tests -p test_kernel_extensions.py
       - name: Whole workspace formatting
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        id: formatting
         run: cargo fmt --all -- --check
       - name: Check workspace and feature boundaries independently
-        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
         run: |
           set -euo pipefail
-          cargo check --locked --workspace
-          cargo check --locked -p raft@0.1.0 --no-default-features
-          cargo check --locked -p raft@0.1.0 --no-default-features --features consensus
-          cargo check --locked -p kernel --no-default-features
+          result=0
+          cargo check --locked -p raft@0.1.0 --no-default-features || result=1
+          cargo check --locked -p raft@0.1.0 --no-default-features --features consensus || result=1
+          cargo check --locked -p kernel --no-default-features || result=1
+          cargo check --locked --workspace || result=1
+          exit "$result"
       - name: Verify generated contract bindings
-        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
         run: cargo run --locked -p contracts --bin contractgen -- --check
       - name: Check all workspace Clippy targets and features
-        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
+        run: cargo clippy --locked --workspace --all-targets --all-features --keep-going -- -D warnings
       - name: Check real storage selection, lease timing and receiver recovery
-        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
         run: |
           set -euo pipefail
           .github/scripts/named-tests.sh inspection_keeps_the_unmounted_store_selected_before_authorization -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test boot_metastore -- --exact
           .github/scripts/named-tests.sh a_forwarded_grant_and_renewal_start_at_the_accepting_leader forwarded_renewal_preserves_exclusive_ownership_against_a_leader_side_contender -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p transport --test receiver_migration -- --test-threads=1
       - name: Exercise the original released founder upgrade and rollback against the candidate
-        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.baseline.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' && steps.baseline.outcome == 'success' }}
         env:
           NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.baseline.outputs.binary }}
         run: |

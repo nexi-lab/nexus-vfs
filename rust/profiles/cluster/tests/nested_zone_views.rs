@@ -233,7 +233,7 @@ fn stream_registry_separates_zones_and_uses_the_callers_namespace(storage_upgrad
             .sys_setattr(
                 path,
                 &ctx,
-                DT_STREAM.into(),
+                i32::from(DT_STREAM),
                 "",
                 None,
                 None,

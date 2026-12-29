@@ -76,6 +76,30 @@ test('the typed content RPCs carry bytes intact', () => {
   assert.deepEqual(Buffer.from(decoded.content), bytes)
 })
 
+test('a keyed stream append preserves its opaque id and distinguishes offset zero from failure', () => {
+  const { WriteStreamOnce } = definition()['nexus.grpc.vfs.NexusVFSService']
+  const request = {
+    path: '/events',
+    content: Buffer.from([0xff, 0x00, 0x41]),
+    request_id: Buffer.from([0x00, 0x80, 0xff]),
+  }
+  const decoded = WriteStreamOnce.requestDeserialize(WriteStreamOnce.requestSerialize(request))
+  assert.equal(decoded.path, request.path)
+  assert.deepEqual(decoded.content, request.content)
+  assert.deepEqual(decoded.request_id, request.request_id)
+
+  const response = value => WriteStreamOnce.responseDeserialize(WriteStreamOnce.responseSerialize(value))
+  for (const offset of ['0', '9007199254740993']) {
+    const result = response({ offset })
+    assert.equal(result.outcome, 'offset')
+    assert.equal(result.offset, offset)
+  }
+  const unknown = response({ failure: { kind: 'UNKNOWN' } })
+  assert.equal(unknown.outcome, 'failure')
+  assert.equal(unknown.failure.kind, 'UNKNOWN')
+  assert.equal(response({}).outcome, undefined)
+})
+
 test('the loaded package exposes the service constructor', () => {
   const pkg = grpc.loadPackageDefinition(definition())
   assert.equal(typeof pkg.nexus.grpc.vfs.NexusVFSService, 'function')

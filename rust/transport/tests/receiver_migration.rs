@@ -92,17 +92,30 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
     with_wal(|kernel, path| {
         let a = actor("a");
         let b = actor("b");
-        let mut inbox = RemoteReceiver::claim_with(|method, data| {
+        let cancellations = std::sync::atomic::AtomicUsize::new(0);
+        let mut inbox = RemoteReceiver::claim_with_cancellation(|method, data, cancel| {
+            if cancel.is_some() {
+                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(());
+            }
             let (service, method) = method.split_once('.').unwrap();
             kernel
                 .dispatch_rust_call_ctx(&a, service, method, data)
                 .unwrap()
+                .map_err(|_| ())
         })
         .unwrap()
         .into_inbox();
         let peers = inbox.peers(&[], 0).unwrap();
         assert_eq!(peers, ["b"]);
         assert_eq!(inbox.head("b", 0).unwrap(), (0, None));
+        let stopped = inbox
+            .prepare_wait(peers.clone(), peers.clone(), 5000)
+            .unwrap();
+        assert_eq!(stopped.wait_until(async {}), Err(ReceiveError::Unknown));
+        assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(inbox.head("b", 0).unwrap(), (0, None));
+        assert_eq!(kernel.armed_watch_count(), 0);
         // The tail advanced before registration. The armed recheck must
         // catch it without waiting for a second publication.
         let before = inbox
