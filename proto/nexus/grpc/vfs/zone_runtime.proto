@@ -28,8 +28,8 @@ service ZoneRuntimeService {
   // request replays the original receipt, a different one is refused.
   rpc ZoneCreate(ZoneCreateRequest) returns (ZoneReceipt);
 
-  // Join an existing zone: request membership through the node's seed
-  // addresses. JOINED means this node's applied ConfState names it as the
+  // Join an existing zone: request membership through the members of the
+  // node's cluster, its seed addresses first. JOINED means this node's applied ConfState names it as the
   // requested learner or voter on a new execution. A replay returns the
   // evidence recorded by the original execution. No leader admitting it is UNAVAILABLE: the
   // operation stays PENDING with no replica left behind, and a retry of the
