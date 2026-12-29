@@ -14,7 +14,7 @@ mod native_disk;
 mod recorded_writer;
 #[path = "mounts/separate.rs"]
 mod separate;
-use super::{common, inspect, json_output, open_node, sha256};
+use super::{assert_refused, common, inspect, json_output, open_node, sha256};
 use nexus_raft::raft::{
     mount_backup::{MountBackup, MountEnrollment, VerifiedMountParent},
     mount_parent::{Status, VerifiedMountReplica},
@@ -156,12 +156,7 @@ async fn original_mount_backup_rejects_an_independent_namesake_with_the_same_rou
         )
     };
     let reject = |data: &Path, claims: &Value, reason: &str| {
-        let result = verify(data, claims);
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            !result.status.success() && result.stdout.is_empty() && error.contains(reason),
-            "{error}"
-        );
+        assert_refused(&verify(data, claims), reason);
     };
     let verified = json_output(verify(&data, &evidence));
     assert_eq!(verified["images"], inputs);

@@ -122,19 +122,13 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
     };
     let id = uuid::Uuid::now_v7();
     let immutable = recover(&data, &target, &["/runtime"], id);
-    assert!(
-        !immutable.status.success()
-            && String::from_utf8_lossy(&immutable.stderr).contains("separate directories")
-    );
+    assert_refused(&immutable, "separate directories");
     let state = working.join("root/sm");
     let saved = restored.path().join("saved-state");
     fs::rename(&state, &saved).unwrap();
     fs::hard_link(data.join("root/sm"), &state).unwrap();
     let linked = recover(&working, &target, &["/runtime"], id);
-    assert!(
-        !linked.status.success()
-            && String::from_utf8_lossy(&linked.stderr).contains("aliases the immutable backup")
-    );
+    assert_refused(&linked, "aliases the immutable backup");
     fs::remove_file(&state).unwrap();
     fs::rename(saved, &state).unwrap();
     let bad = recover(&working, &target, &["/missing", "/runtime"], id);
@@ -234,13 +228,7 @@ async fn backup_verification_detects_an_unaccounted_original_mount() {
     let before = image(&mixed_data, "root");
     let mixed_target = image(&mixed_data, "library");
     let invalid = recover(&mixed_data, &target, &["/runtime"], id);
-    assert!(
-        !invalid.status.success()
-            && invalid.stdout.is_empty()
-            && String::from_utf8_lossy(&invalid.stderr).contains("staged state origin"),
-        "{}",
-        String::from_utf8_lossy(&invalid.stderr)
-    );
+    assert_refused(&invalid, "staged state origin");
     assert_eq!(before, image(&mixed_data, "root"));
     assert_eq!(mixed_target, image(&mixed_data, "library"));
     // The working state from before the election is a durable applied prefix of
@@ -318,14 +306,7 @@ fn check_deletion_authority(working: &Path, recover: impl Fn() -> std::process::
     let voters = || [image(working, "root"), image(working, "library")];
     let before = voters();
     let refused = |expected: &str| {
-        let output = recover();
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && output.stdout.is_empty() && error.contains(expected),
-            "expected {expected:?}; exit {}, stdout {}, stderr {error}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout)
-        );
+        assert_refused(&recover(), expected);
         assert_eq!(before, voters());
     };
     refused(epoch);

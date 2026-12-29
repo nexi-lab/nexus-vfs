@@ -1,4 +1,7 @@
-use super::{common, inspect, json_output, open_node, publication_digest, sha256, submit_import};
+use super::{
+    assert_refused, common, inspect, json_output, open_node, publication_digest, sha256,
+    submit_import,
+};
 use nexus_raft::transport::proto::nexus::raft::raft_query_response;
 use serde_json::json;
 use std::fs;
@@ -129,8 +132,7 @@ async fn both_zone_backups_preserve_their_version_of_one_nested_filename() {
         assert_eq!(receipt["source"]["zone"], zone);
         assert_eq!(receipt["verified_regular_files"], 1);
         let refusal = verify(other);
-        assert!(!refusal.status.success() && refusal.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&refusal.stderr).contains("SHA-256"));
+        assert_refused(&refusal, "SHA-256");
 
         let destinations = [restored.join("data"), copy.join("data")];
         let recovered = fs::read(temp.path().join(name)).unwrap();
