@@ -134,13 +134,13 @@ pub(crate) use zone_registry::wait_until_caught_up;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::NewZone;
 #[cfg(all(feature = "grpc", has_protos))]
-pub(crate) use zone_registry::ReplicaRemoval;
-#[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::RESUME_STALL_BUDGET;
 #[cfg(all(feature = "grpc", has_protos))]
 pub(crate) use zone_registry::{deleted_zone_recreate_forced, SetupError};
 #[cfg(all(feature = "grpc", has_protos))]
 pub use zone_registry::{LeaderlessZone, ZoneLoadPolicy, ZoneMaterializedCb, ZoneRaftRegistry};
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) use zone_registry::{LeftAt, ReplicaRemoval};
 
 /// A proposal to be replicated through Raft.
 #[derive(Debug)]

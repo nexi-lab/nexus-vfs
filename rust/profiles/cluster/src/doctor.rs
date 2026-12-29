@@ -424,11 +424,7 @@ fn audit_zones(
                  RECOVERY: stop the daemon, then either\n  \
                  (a) run `nexusd-cluster join <leader_node_id>@<leader_addr> {zone_id} \
                  /<mount> --data-dir <data_dir> --no-tls` against the leader, then restart, or\n  \
-                 (b) `rm -rf {raft_dir_parent}` (this zone only) and restart in static mode.",
-                raft_dir_parent = raft_dir
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| zone_id.clone()),
+                 (b) restart the daemon with the address of a member of the zone in `--peers`.",
             );
         } else {
             println!("  OK");
