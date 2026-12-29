@@ -89,6 +89,13 @@ jobs:
           .github/scripts/named-tests.sh retirement_receipts_survive_upgrade_and_rollback -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test force_refound_zone_resumes -- --ignored --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test deleted_zone_no_resurrection -- --ignored --test-threads=1
           .github/scripts/named-tests.sh upgrade_preserves_a_released_nested_mount_on_an_offline_parent -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test joinable_cluster_contract -- --ignored --exact
+      - name: Home zones beside the released daemon, through a rolling upgrade, the way back and forward again, and a root that awaits its operator
+        if: ${{ !cancelled() && steps.released_cluster.outcome == 'success' }}
+        env:
+          NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.released_cluster.outputs.binary }}
+        run: .github/scripts/named-tests.sh a_rolling_upgrade_ends_with_every_home_zone_followed_and_a_node_can_go_back a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_once a_node_that_went_back_and_lost_its_data_directory_returns_as_another_node a_vote_the_released_daemon_granted_in_a_home_zone_is_reported_by_its_owner -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test home_zones -- --ignored --exact --test-threads=1
+      - name: A zone store lost under a kept node id gives no vote and no second founding, and its node joins anew
+        run: cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test lost_zone_store -- --test-threads=1
       - name: Forwarded lease timing and exclusive ownership
         run: cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time
       - name: "Database bootstrap: Committed record notifications on the native filesystem"

@@ -73,6 +73,11 @@ pub const ROOT_ZONE_ID: &str = "root";
 /// Headless — it carries no VFS mount, only the control store.
 pub const CONTROL_ZONE_ID: &str = "__control__";
 
+/// What the id of a node's home zone begins with; the owner's node id in
+/// decimal follows ([`crate::home_zone_id`]). A node derives these ids, so
+/// the zone-id contract admits none of that form where an id is chosen.
+pub const HOME_ZONE_ID_PREFIX: &str = "home-";
+
 /// Maximum signed lifetime of a user-runtime TLS credential.
 pub const USER_RUNTIME_MAX_VALIDITY_SECS: u64 = 300;
 

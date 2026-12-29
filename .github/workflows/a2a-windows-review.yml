@@ -150,3 +150,12 @@ jobs:
           set -euo pipefail
           .github/scripts/named-tests.sh released_learner_blocks_stream_delivery_until_its_in_place_upgrade -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --exact
           git diff --exit-code
+      - name: Verify home zone replication, disconnection, upgrade and lost-store recovery
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' && steps.baseline.outcome == 'success' }}
+        env:
+          NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.baseline.outputs.binary }}
+        run: |
+          set -euo pipefail
+          cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_lost_zone_store --test test_zone_runtime_removal -- --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test home_zones --test lost_zone_store -- --include-ignored --test-threads=1
+          git diff --exit-code

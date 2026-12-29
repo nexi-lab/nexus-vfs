@@ -269,8 +269,7 @@ impl ZoneConsensus<FullStateMachine> {
         target_zone: &str,
     ) -> Result<Option<std::num::NonZeroU64>> {
         if parent_zone != contracts::ROOT_ZONE_ID
-            || contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, target_zone)
-                .is_err()
+            || contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, target_zone).is_err()
         {
             return Ok(None);
         }

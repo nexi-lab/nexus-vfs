@@ -98,7 +98,7 @@ impl VfsServiceImpl {
             .ok_or_else(|| Status::unavailable("native peer transport is unavailable"))?;
         let relay = self.mount_relay_id(&req)?;
         let body = req.into_inner();
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &body.zone)
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, &body.zone)
             .map_err(|_| Status::invalid_argument("invalid data zone"))?;
         let zone = peers
             .registry()?

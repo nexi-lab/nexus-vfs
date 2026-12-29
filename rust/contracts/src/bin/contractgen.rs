@@ -95,6 +95,13 @@ fn generated_outputs(
         .map(|name| constant_value(constants, name))
         .collect::<Result<Vec<_>, _>>()?;
 
+    // A reserved numbered family: one of these prefixes, then decimal digits
+    // alone (`numbered_family` in zone_id.rs).
+    let numbered = strings(zone_id_spec, &["reserved", "numbered_prefix_constants"])?
+        .iter()
+        .map(|name| constant_value(constants, name).map(|prefix| regex_literal(&prefix)))
+        .collect::<Result<Vec<_>, _>>()?;
+
     let format_pattern = zone_id_pattern(charset, no_leading, no_trailing);
     let format_schema = json!({
         "type": "string",
@@ -102,12 +109,27 @@ fn generated_outputs(
         "maxLength": max,
         "pattern": format_pattern
     });
+    let data_rules = vec![format_schema.clone(), json!({"not": {"enum": reserved}})];
+    let mut tenant_rules = data_rules.clone();
+    if !numbered.is_empty() {
+        let family = format!("^(?:{})[0-9]+$", numbered.join("|"));
+        // The type is repeated beside the pattern: a strict JSON Schema
+        // engine refuses a string keyword whose schema names no type.
+        tenant_rules.push(json!({"not": {"type": "string", "pattern": family}}));
+    }
     let tenant_schema = json!({
         "$schema": SCHEMA_DIALECT,
         "$id": "https://nexus-vfs.dev/contracts/zone-id/tenant-zone-id-create.schema.gen.json",
         "title": "TenantZoneIdCreate",
-        "description": "Zone id admitted for creation of a tenant or data zone.",
-        "allOf": [format_schema.clone(), {"not": {"enum": reserved}}]
+        "description": "Zone id admitted where an id is chosen for a new tenant or data zone.",
+        "allOf": tenant_rules
+    });
+    let data_schema = json!({
+        "$schema": SCHEMA_DIALECT,
+        "$id": "https://nexus-vfs.dev/contracts/zone-id/data-zone-id.schema.gen.json",
+        "title": "DataZoneId",
+        "description": "Id of a zone that holds data, whoever chose or derived it; grants no create authority.",
+        "allOf": data_rules
     });
     let reference_schema = |title: &str, id: &str, description: &str| {
         json!({
@@ -155,6 +177,10 @@ fn generated_outputs(
         (
             zone_id_dir.join("tenant-zone-id-create.schema.gen.json"),
             tenant_schema,
+        ),
+        (
+            zone_id_dir.join("data-zone-id.schema.gen.json"),
+            data_schema,
         ),
         (
             zone_id_dir.join("system-zone-id.schema.gen.json"),

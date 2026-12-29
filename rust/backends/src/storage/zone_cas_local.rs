@@ -64,7 +64,7 @@ impl ZoneCasLocalStores {
     /// The namespace is derived from the validated zone identity at this single
     /// boundary, rather than selected by file metadata or a remote request.
     pub fn prepare(&self, zone_id: &str) -> io::Result<Arc<ZoneCasLocal>> {
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, zone_id)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         if let Some(store) = self.get(zone_id)? {
             return Ok(store);

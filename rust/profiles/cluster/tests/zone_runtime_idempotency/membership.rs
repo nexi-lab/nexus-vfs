@@ -87,6 +87,59 @@ async fn a_member_on_this_build_settles_its_requests_under_a_released_leader() {
     }
 }
 
+/// A join asks the members of the cluster. The node that founded the cluster
+/// has no seed address, and the seed of another member does not hold every
+/// zone. Each reaches the member that founded the zone among the members of
+/// the control zone, and that member's group names both as its learners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zone_is_joined_through_the_members_of_the_cluster() {
+    use nexus_raft::transport::{generate_zone_ca, RaftApiClient};
+
+    let home = tempfile::tempdir().unwrap();
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let [a, b, c] = [41, 42, 43].map(|id| Member::new(home.path(), id, &ca, &key));
+    for peer in [&b, &c] {
+        std::fs::remove_file(peer.data.join("tls/ca-key.pem")).unwrap();
+    }
+    let _founder = a.start(common::bin(), "discovery", BUDGET).await;
+    let _owner = b.discover(common::bin(), &a, BUDGET).await;
+    let _third = c.discover(common::bin(), &a, BUDGET).await;
+    let created = b
+        .operator(BUDGET)
+        .await
+        .zone_create(ZONE, OP, "")
+        .await
+        .unwrap();
+    assert_eq!(created.outcome, "CREATED");
+
+    // The third member's only seed is the founder, which does not hold the
+    // zone. The founder has no seed.
+    for (member, operation) in [(&c, "the-third-learns"), (&a, "the-founder-learns")] {
+        let joined = member
+            .operator(BUDGET)
+            .await
+            .zone_join(ZONE, true, operation, "")
+            .await
+            .unwrap_or_else(|refusal| panic!("member {}: {refusal}", member.id));
+        assert_eq!(joined.outcome, "JOINED", "member {}", member.id);
+    }
+
+    let group = RaftApiClient::connect(&b.endpoint(), b.client_config())
+        .await
+        .unwrap()
+        .with_zone_id(ZONE.into())
+        .get_cluster_info()
+        .await
+        .unwrap();
+    assert!(group.is_leader, "the member that founded the zone leads it");
+    let config = group.config.unwrap();
+    let voters: Vec<u64> = config.voters.iter().map(|node| node.id).collect();
+    let mut learners: Vec<u64> = config.learners.iter().map(|node| node.id).collect();
+    learners.sort_unstable();
+    assert_eq!(voters, [b.id]);
+    assert_eq!(learners, [a.id, c.id]);
+}
+
 async fn retry_with_namesake(released: Option<&str>) {
     use nexus_raft::transport::generate_zone_ca;
 

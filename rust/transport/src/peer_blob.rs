@@ -139,7 +139,7 @@ impl PeerBlobClient {
         content_id: &str,
     ) -> Result<Vec<u8>, String> {
         if let Some(zone_id) = zone_id {
-            contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone_id)
+            contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, zone_id)
                 .map_err(|error| error.to_string())?;
         }
         // Global cap: total concurrent fetches across all peers.

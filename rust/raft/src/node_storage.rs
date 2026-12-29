@@ -7,6 +7,8 @@ use std::{
 
 pub(crate) const ID_FILE: &str = ".node_id";
 pub(crate) const HOST: &str = ".node-state";
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) const ZONES_FILE: &str = ".zones";
 const MANAGED: &[u8] = b"NEXUS-NODE-LAYOUT-1\n";
 
 fn stored_id(path: &Path, record: &[u8]) -> io::Result<u64> {
@@ -86,6 +88,41 @@ pub(crate) fn initialize_private(root: &Path) -> io::Result<u64> {
     Ok(node_id)
 }
 
+/// The zones this node began a replica of under its node id, one id a line.
+///
+/// The record lies beside the node id and lasts as long as that id: an
+/// installation that lost both mints another id and is another member. It is
+/// what tells a zone this id never held from one whose store is gone, and so
+/// what this id acknowledged or voted in it.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn begun_zones(root: &Path) -> io::Result<std::collections::BTreeSet<String>> {
+    match fs::read_to_string(host_directory(root)?.join(ZONES_FILE)) {
+        Ok(zones) => Ok(zones.lines().map(str::to_owned).collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replace the record of the zones this node began under its node id.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn record_begun_zones(
+    root: &Path,
+    zones: &std::collections::BTreeSet<String>,
+) -> io::Result<()> {
+    use std::io::Write;
+
+    let host = host_directory(root)?;
+    let mut staged = tempfile::NamedTempFile::new_in(&host)?;
+    for zone in zones {
+        writeln!(staged, "{zone}")?;
+    }
+    staged.as_file().sync_all()?;
+    staged.persist(host.join(ZONES_FILE)).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    lib::file_durability::sync_directory(&host)?;
+    Ok(())
+}
+
 /// Validate an explicit serving root for an installed managed node.
 pub fn validate_serving_root(home: &Path, mount: &Path) -> io::Result<()> {
     crate::node_mount::validate(home, None, mount)
@@ -94,4 +131,32 @@ pub fn validate_serving_root(home: &Path, mount: &Path) -> io::Result<()> {
 /// The host directory is outside the replica catalog.
 pub fn is_host_entry(root: &Path, name: &std::ffi::OsStr) -> io::Result<bool> {
     Ok(name == HOST && host_directory(root)? != root)
+}
+
+#[cfg(all(test, feature = "grpc", has_protos))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_record_of_begun_zones_lies_beside_the_node_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let flat = dir.path().join("flat");
+        fs::create_dir(&flat).unwrap();
+        crate::distributed_coordinator::read_or_mint_node_id(flat.to_str().unwrap()).unwrap();
+        let managed = dir.path().join("managed");
+        fs::create_dir(&managed).unwrap();
+        initialize_private(&managed).unwrap();
+
+        for (root, beside_the_id) in [(&flat, flat.clone()), (&managed, managed.join(HOST))] {
+            assert!(beside_the_id.join(ID_FILE).is_file());
+            assert!(begun_zones(root).unwrap().is_empty());
+            let zones = ["sharedzone", "home-7"].map(str::to_owned).into();
+            record_begun_zones(root, &zones).unwrap();
+            assert_eq!(begun_zones(root).unwrap(), zones);
+            assert_eq!(
+                fs::read(beside_the_id.join(ZONES_FILE)).unwrap(),
+                b"home-7\nsharedzone\n"
+            );
+        }
+    }
 }

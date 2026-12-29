@@ -1247,6 +1247,13 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
         !self.msg_tx.is_closed() && membership.initialized && membership.members == observed
     }
 
+    /// Whether this replica's configuration names this node and no other
+    /// member, voter or learner: no other node holds a replica of the zone.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn is_only_member(&self) -> bool {
+        self.cached_membership.read().members == [self.id()]
+    }
+
     /// Get the current raft log commit index (atomic read, no channel).
     /// Monotonically non-decreasing; grows each time a log entry commits.
     /// Zero until the driver has executed at least one advance().
