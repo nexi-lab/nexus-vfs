@@ -99,8 +99,14 @@ impl Kernel {
                     return MountScan::SkipSubtree;
                 }
                 let lookup_zone = contracts::ROOT_ZONE_ID;
-                let Some(route) = self.vfs_router.route(mount, lookup_zone) else {
-                    return MountScan::MayContainRows;
+                let route = match self.vfs_router.try_route(mount, lookup_zone) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => return MountScan::MayContainRows,
+                    // Its locks are unknown, not absent.
+                    Err(error) => {
+                        tracing::warn!(%error, mount, "lock listing incomplete");
+                        return MountScan::MayContainRows;
+                    }
                 };
                 if extract_zone_from_canonical(&route.mount_point).1 != mount {
                     return MountScan::MayContainRows;
@@ -144,8 +150,14 @@ impl Kernel {
                         // A more-specific mount can shadow an older root-zone row.
                         // Only expose the lock through a spelling that still routes
                         // to this exact domain/key.
-                        let Some(route) = self.vfs_router.route(&path, lookup_zone) else {
-                            continue;
+                        let route = match self.vfs_router.try_route(&path, lookup_zone) {
+                            Ok(Some(route)) => route,
+                            Ok(None) => continue,
+                            // An unconfirmed spelling is withheld like a shadowed one.
+                            Err(error) => {
+                                tracing::warn!(%error, %path, "lock listing incomplete");
+                                continue;
+                            }
                         };
                         if &route.zone_id != zone || route.logical_path(&path) != info.path {
                             continue;

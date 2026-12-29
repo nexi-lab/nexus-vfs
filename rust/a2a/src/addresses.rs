@@ -108,7 +108,7 @@ pub const AGENT_CONVERSATIONS_SEGMENT: &str = "/conversations";
 /// A2A's entire promise is that a message reaches an agent on ANOTHER machine.
 /// That holds only if the paths it writes route into a federation zone: an
 /// unmounted prefix falls back to this node's own SOLO `root` zone (the
-/// fallback in `VFSRouter::route`), where the write succeeds, a local read
+/// fallback in `VFSRouter::try_route`), where the write succeeds, a local read
 /// returns it, and the peer never sees it. Nothing errors — the operator finds
 /// out from a conversation that silently never arrives.
 ///

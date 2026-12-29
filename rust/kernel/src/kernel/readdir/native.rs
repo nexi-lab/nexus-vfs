@@ -85,10 +85,7 @@ impl Kernel {
         ctx: &OperationContext,
     ) -> Result<PeerDirectory, KernelError> {
         validate_path_fast(path)?;
-        let route = self
-            .vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+        let route = self.select_route(path, &ctx.zone_id)?;
         self.check_metadata_permission_at(path, route.as_ref(), crate::Permission::Read, ctx)?;
         let route =
             route.ok_or_else(|| KernelError::WouldBlock("no native directory mount".into()))?;
@@ -244,13 +241,9 @@ impl Kernel {
         parent: &RouteResult,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        let child = self
-            .vfs_router
-            .try_route(path, &ctx.zone_id)
-            .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
-            .ok_or_else(|| {
-                KernelError::WouldBlock("directory mount changed during listing".into())
-            })?;
+        let child = self.select_route(path, &ctx.zone_id)?.ok_or_else(|| {
+            KernelError::WouldBlock("directory mount changed during listing".into())
+        })?;
         if child.zone_id != parent.zone_id
             && extract_zone_from_canonical(&child.mount_point).1 != path
         {

@@ -1410,7 +1410,7 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
         // Mount the /proc namespace this service stamps into. VFSRouter
         // routes by mount-point lookup, so `sys_unlink` on
         // `/proc/{pid}/...` paths needs the mount entry to exist
-        // (`route()` returns NotMounted otherwise and unlink no-ops).
+        // (`try_route()` finds no mount otherwise and unlink no-ops).
         // Process inodes have the same lifetime as the kernel-owned PCBs.
         // Keep their namespace outside the durable file metastore, preserving
         // an existing process namespace if this service is installed again.

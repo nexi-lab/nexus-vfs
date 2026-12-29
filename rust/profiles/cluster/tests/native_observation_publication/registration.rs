@@ -113,7 +113,8 @@ fn replaced_mount_cannot_reclaim_its_subtree_after_the_new_owner_loses_a_reply()
     let route = || {
         kernel
             .vfs_router_arc()
-            .route("/shelf", "root")
+            .try_route("/shelf", "root")
+            .unwrap()
             .unwrap()
             .observer
     };

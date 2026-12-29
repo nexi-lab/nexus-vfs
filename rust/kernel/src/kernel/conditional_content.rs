@@ -249,8 +249,7 @@ impl Kernel {
             return Err(ConditionalContentError::Unsupported);
         }
         let route = self
-            .vfs_router
-            .route(path, &ctx.zone_id)
+            .select_route(path, &ctx.zone_id)?
             .ok_or(ConditionalContentError::Unsupported)?;
         let durable = route
             .backend

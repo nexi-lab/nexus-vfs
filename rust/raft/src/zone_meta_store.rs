@@ -1,8 +1,8 @@
 //! Kernel ``MetaStore`` impl backed by a Raft ``ZoneConsensus``.
 //!
 //! Federation mounts install a ``ZoneMetaStore`` on the kernel's per-mount
-//! metastore slot so ``Kernel::with_metastore(mount_point)`` hits the
-//! zone's Raft state machine on cold-dcache lookups. Writes go through
+//! metastore slot so a route selected through the mount hits the zone's
+//! Raft state machine on cold-dcache lookups. Writes go through
 //! ``propose`` (Raft consensus); reads hit the local state machine
 //! directly.
 //!
@@ -279,8 +279,8 @@ impl ZoneMetaStore {
     ///
     /// ``mount_point`` is mandatory: every caller is a VFS mount.
     /// The value should be the canonical form
-    /// (e.g. ``"/corp"``, ``"/"`` for the root zone) — the same key
-    /// ``Kernel::with_metastore`` routes against.
+    /// (e.g. ``"/corp"``, ``"/"`` for the root zone) — the key of the mount
+    /// whose route carries this store.
     ///
     /// Self-registers an apply-side invalidator on ``node`` so the
     /// internal cache stays coherent with raft commits — see the
@@ -683,7 +683,7 @@ pub(crate) fn kernel_to_proto(meta: &KernelFileMetadata) -> Result<Vec<u8>, Meta
         // both mean.
         target_subtree: target_subtree.clone().unwrap_or_default(),
         // For DT_LINK entries this carries the link target path the
-        // route() one-hop resolver follows. Empty for non-DT_LINK entries.
+        // try_route() one-hop resolver follows. Empty for non-DT_LINK entries.
         link_target: link_target.clone().unwrap_or_default(),
         owner_id: owner_id.clone().unwrap_or_default(),
         ..Default::default()

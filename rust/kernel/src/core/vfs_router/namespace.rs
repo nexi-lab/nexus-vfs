@@ -80,6 +80,24 @@ impl RemoteMountPath {
             format!("{}/{}", self.surface.trim_end_matches('/'), self.relative)
         }
     }
+
+    /// The zone that owns the path, where the parent's mount row names it:
+    /// at the mount point. Below it the mounted zone may mount another, and
+    /// only a member that holds the mounted zone resolves that.
+    pub fn owner_at_mount_point(&self) -> Option<&str> {
+        self.relative
+            .is_empty()
+            .then_some(self.target_zone.as_str())
+    }
+
+    /// The answer to an operation that needs the route of this mount on a
+    /// member that does not serve it.
+    pub fn not_served_here(&self) -> MetaStoreError {
+        MetaStoreError::Unavailable(format!(
+            "mount '{}:{}' selects remote volume '{}'",
+            self.parent_zone, self.slot, self.target_zone
+        ))
+    }
 }
 
 pub enum ZoneImage {

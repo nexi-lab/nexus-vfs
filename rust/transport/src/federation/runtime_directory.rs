@@ -43,7 +43,10 @@ impl DirectoryService {
         // zone. The mount table and coordinator remain the routing SSOT.
         let peer_zone = kernel
             .vfs_router_arc()
-            .route(&self.namespace, zone)
+            .try_route(&self.namespace, zone)
+            .map_err(|error| {
+                RustCallError::Internal(format!("runtime namespace route selection: {error}"))
+            })?
             .ok_or_else(|| RustCallError::Internal("runtime namespace is unroutable".into()))?
             .zone_id;
         let mut peers = kernel

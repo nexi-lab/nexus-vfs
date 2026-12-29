@@ -451,7 +451,11 @@ fn read_follows_the_current_content_id_on_the_same_disk() {
         )
         .unwrap();
     let router = kernel.vfs_router_arc();
-    let mount = router.route("/document.txt", "root").unwrap().mount_point;
+    let mount = router
+        .try_route("/document.txt", "root")
+        .unwrap()
+        .unwrap()
+        .mount_point;
     router.install_metastore(&mount, store);
     assert_eq!(read(&kernel, &context).unwrap(), b"current revision");
 }
