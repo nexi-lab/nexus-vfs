@@ -196,7 +196,10 @@ mod tests {
         ));
         assert_eq!(restored.stream_tail(&p).unwrap(), LIMIT + 2);
         assert_eq!(
-            restored.get_stream_entry(&format!("{p}0")).unwrap().unwrap(),
+            restored
+                .get_stream_entry(&format!("{p}0"))
+                .unwrap()
+                .unwrap(),
             b"frame"
         );
         let read = restored.stream_entries.raw_db().begin_read().unwrap();
