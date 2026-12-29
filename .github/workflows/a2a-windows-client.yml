@@ -1,0 +1,86 @@
+name: Windows Node client control and candidate
+on:
+  push:
+    branches: [ci/a2a-windows-client-20261229]
+permissions:
+  contents: read
+jobs:
+  client:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc95717691588e2a36fcd20556af1e5e485936a8
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Record client sources
+        id: sources
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          node -v
+          npm -v
+          for src in control candidate; do
+            git -C "$src" rev-parse HEAD HEAD:clients/node HEAD:proto
+          done
+      - name: Install control
+        id: control
+        if: ${{ !cancelled() && steps.sources.outcome == 'success' }}
+        working-directory: control/clients/node
+        run: npm ci --no-audit --no-fund
+      - name: Compare control packaged protocols
+        if: ${{ !cancelled() && steps.control.outcome == 'success' }}
+        working-directory: control/clients/node
+        run: |
+          set -euxo pipefail
+          npm run check-proto
+          dest=$(mktemp -d)
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$dest")
+          tar -xzf "$dest/$archive" -C "$dest"
+          node scripts/sync-proto.mjs --list > "$dest/manifest"
+          mapfile -t protos < "$dest/manifest"
+          test "${#protos[@]}" -gt 0
+          for proto in "${protos[@]}"; do
+            cmp "../../$proto" "$dest/package/$proto"
+            echo "PACKED_PROTO_MATCH $proto"
+          done
+      - name: Test control
+        if: ${{ !cancelled() && steps.control.outcome == 'success' }}
+        working-directory: control/clients/node
+        run: npm test
+      - name: Install candidate
+        id: candidate
+        if: ${{ !cancelled() && steps.sources.outcome == 'success' }}
+        working-directory: candidate/clients/node
+        run: npm ci --no-audit --no-fund
+      - name: Compare candidate packaged protocols
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        working-directory: candidate/clients/node
+        run: |
+          set -euxo pipefail
+          npm run check-proto
+          dest=$(mktemp -d)
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$dest")
+          tar -xzf "$dest/$archive" -C "$dest"
+          node scripts/sync-proto.mjs --list > "$dest/manifest"
+          mapfile -t protos < "$dest/manifest"
+          test "${#protos[@]}" -gt 0
+          for proto in "${protos[@]}"; do
+            cmp "../../$proto" "$dest/package/$proto"
+            echo "PACKED_PROTO_MATCH $proto"
+          done
+      - name: Test candidate
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        working-directory: candidate/clients/node
+        run: npm test
