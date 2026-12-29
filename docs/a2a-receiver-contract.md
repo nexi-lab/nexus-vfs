@@ -187,8 +187,10 @@ and descendants under the same mutex before acquisition. Unversioned Raft
 `AcquireLock` keeps its original replay semantics. A lease on the actor
 directory also prevents unrelated workspace and session locks. The embedded
 receiver therefore uses the existing agent-scoped advisory key during
-migration. The spelling `/agents/A/receiver.lock` is internal to A2A. It
-does not create an inode. Never switch just one side to the conversations
+migration. Both generations use `a2a::receiver_resource`. Its spelling
+`/agents/A/receiver.lock` is internal to A2A. It creates no VFS inode.
+The standalone disk client prefixes its own root and takes an OS file lock.
+Never switch just one side to the conversations
 directory. Retiring the key requires a common fenced binding across clients
 and a migration of the durable cursor's resource binding.
 
@@ -607,6 +609,11 @@ original UTF-8 send ID bytes. Historical records without IDs remain distinct
 by original storage kind and position in a disjoint key namespace. Pending
 ID-less input must keep the same WAL path and position for delivery identity.
 A record whose identity would move needs separate host reconciliation.
+Check pending submissions at the original host before switching. Even with
+a stable send ID, collapsing duplicates or converting byte offsets to WAL
+positions can change a host's frame range and invalidate its receipt.
+Resolve uncertain input on the old host first. Never transfer an ACK to a
+different range or infer consumption from a matching message body.
 
 Only ordinary pair messages with a single envelope per frame are admitted.
 Self schedules, session control, historical control messages, multi-record

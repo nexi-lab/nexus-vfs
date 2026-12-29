@@ -413,6 +413,10 @@ fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
         assert!(Receiver::claim(kernel, &a, 60).unwrap().is_none());
         assert!(kernel.sys_unlock(legacy, &holder, false).unwrap());
         let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        // Keep the old writer's literal address independent of the new
+        // resolver. Both acquisition orders must exclude the other holder.
+        let contender = kernel.sys_lock(legacy, "", 1, 60, "legacy").unwrap();
+        assert!(contender.is_none());
         let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
         assert_eq!(import.restore([&alice, &bob]).unwrap(), expected);
         // An ambiguous completion must be safely repeatable.

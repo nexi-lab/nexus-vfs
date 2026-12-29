@@ -59,10 +59,12 @@ pub use mailbox_stamping_hook::MailboxStampingHook;
 // to them. Keep it that way — moving a symbol between these two lists is free,
 // dropping one from the root is a breaking change for the other repo.
 pub use addresses::{
-    agent_conversation_link_path, agent_state_path, conversation_id, conversation_reader_path,
-    conversation_transcript_path, is_conversation_reader_path, is_conversation_transcript_path,
-    A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, AGENT_STATE_SUFFIX, CONVERSATIONS_BASE,
-    MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES, TRANSCRIPT_LEAF,
+    agent_conversation_link_path, agent_state_path, conversation_id, conversation_index,
+    conversation_reader_path, conversation_root_path, conversation_transcript_path,
+    is_conversation_reader_path, is_conversation_transcript_path, receiver_resource,
+    valid_agent_segment, A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, AGENT_STATE_SUFFIX,
+    CONVERSATIONS_BASE, MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES,
+    TRANSCRIPT_LEAF,
 };
 // The envelope and the claimed suffixes ARE the public contract, not
 // internals: a consumer deciding whether a path is an A2A log, or what an
@@ -154,11 +156,11 @@ fn provision_conversation<K: KernelSyscall>(
     peer_name: &str,
     stream: (&str, usize),
 ) -> Result<(), String> {
-    if !addresses::valid_agent_segment(agent_name) || !addresses::valid_agent_segment(peer_name) {
+    if !valid_agent_segment(agent_name) || !valid_agent_segment(peer_name) {
         return Err("conversation participants must each be one valid agent name".into());
     }
     let cid = conversation_id(agent_name, peer_name);
-    let conversation_root = format!("{CONVERSATIONS_BASE}/{cid}");
+    let conversation_root = conversation_root_path(&cid);
     let transcript = conversation_transcript_path(&cid);
 
     // Steady-state exit: ONE `sys_stat` instead of the eleven `sys_setattr`
@@ -207,7 +209,7 @@ fn provision_conversation<K: KernelSyscall>(
     // derive the wrong transcript.
     for (name, peer) in [(agent_name, peer_name), (peer_name, agent_name)] {
         ensure_dir(kernel, ctx, &format!("{A2A_INBOX_BASE}/{name}"))?;
-        ensure_dir(kernel, ctx, &addresses::conversation_index(name))?;
+        ensure_dir(kernel, ctx, &conversation_index(name))?;
         index_conversation(
             kernel,
             ctx,

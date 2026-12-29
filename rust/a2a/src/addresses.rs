@@ -71,7 +71,8 @@ pub fn agent_state_path(agent_name: &str) -> String {
 // "where has this agent read to" a property of whichever machine ran it, and
 // two inboxes that never merge cannot express "has my peer read this" — there
 // is no shared offset space to point at. One append-only transcript both
-// parties write, plus one reader register per participant, answers both.
+// parties write gives them a shared offset space. Durable streams keep each
+// participant's progress in stream metadata. Only legacy readers use files.
 
 /// Root of the conversation store. Flat and cid-keyed: a conversation belongs
 /// to its participants, not to either one's subtree, so it cannot live under
@@ -84,9 +85,8 @@ pub const CONVERSATIONS_BASE: &str = "/conversations";
 /// transcript both participants append to. SSOT for the leaf name; the stamp
 /// hook's suffix list and the path predicates below all read it from here.
 ///
-/// Singular because it IS one object (a DT_STREAM here, one JSONL file on a
-/// host backend) sitting next to a real `readers/` directory — a plural leaf
-/// there would read as a directory you could list.
+/// Durable conversations have one DT_STREAM here. The disk backend stores
+/// one JSONL file at the corresponding path under its isolation root.
 pub const TRANSCRIPT_LEAF: &str = "/transcript";
 
 /// Path segment introducing a conversation id. Load-bearing for the
@@ -159,30 +159,35 @@ pub fn conversation_id(a: &str, b: &str) -> String {
     hasher.finalize().to_hex()[..32].to_string()
 }
 
+fn conversation_path(cid: &str, suffix: impl std::fmt::Display) -> String {
+    format!("{CONVERSATIONS_BASE}/{cid}{suffix}")
+}
+
+/// Canonical target of both contact links for one conversation.
+#[must_use]
+pub fn conversation_root_path(cid: &str) -> String {
+    conversation_path(cid, "")
+}
+
 /// The append-only transcript of conversation `cid`
 /// (`/conversations/{cid}/transcript`).
 #[must_use]
 pub fn conversation_transcript_path(cid: &str) -> String {
-    format!("{CONVERSATIONS_BASE}/{cid}{TRANSCRIPT_LEAF}")
+    conversation_path(cid, TRANSCRIPT_LEAF)
 }
 
-/// `agent`'s reader register in conversation `cid`
-/// (`/conversations/{cid}/readers/{agent}`) — the mutable
-/// `{holder, lease_expires_at, read_offset}` record.
-///
-/// A register rather than frames in the transcript: a read position is mutable
-/// state with one current value, while the transcript is an append-only log.
-/// Welding them would mean recovering a position by scanning BACKWARD for your
-/// own last receipt, and a DT_STREAM is forward offset-addressed — O(tail scan)
-/// where a register is O(1).
-///
-/// It lives beside the transcript, in the conversation, so the position is a
-/// property of the agent rather than of whichever machine happened to run it.
-/// That is what lets a peer observe readiness directly, and what makes a lost
-/// client config home a non-event instead of an agent that looks brand new.
+/// Legacy reader register. A durable receiver uses its stream read receipt.
 #[must_use]
 pub fn conversation_reader_path(cid: &str, agent_name: &str) -> String {
-    format!("{CONVERSATIONS_BASE}/{cid}{READERS_SEGMENT}{agent_name}")
+    conversation_path(cid, format_args!("{READERS_SEGMENT}{agent_name}"))
+}
+
+/// Both generations must compete for one resource before the first contact.
+/// On VFS this advisory name creates no inode. A lock on the agent directory
+/// would also cover its workspace and a lock on the index would cover peers.
+#[must_use]
+pub fn receiver_resource(agent_name: &str) -> String {
+    format!("{A2A_INBOX_BASE}/{agent_name}/receiver.lock")
 }
 
 /// The immediate children name this actor's contacts.

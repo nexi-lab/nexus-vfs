@@ -3,8 +3,8 @@
 //! redirect the log, or supply authority to acknowledge a frame.
 
 use crate::addresses::{
-    conversation_id, conversation_index, conversation_transcript_path, valid_agent_segment,
-    A2A_INBOX_BASE,
+    conversation_id, conversation_index, conversation_transcript_path, receiver_resource,
+    valid_agent_segment,
 };
 use kernel::kernel::stream_delivery::{ConsumerFrame, StreamLease};
 use kernel::kernel::{Kernel, KernelError, OperationContext};
@@ -112,10 +112,7 @@ impl<'a> Receiver<'a> {
         let actor = authenticated_agent(ctx).ok_or_else(|| {
             KernelError::PermissionDenied("receiver requires an authenticated agent".into())
         })?;
-        // This agent-scoped advisory key creates no inode. Keep the wire
-        // spelling during migration. Its sibling conversations/ can have
-        // another holder and its parent would also lock the agent's workspace.
-        let resource = format!("{A2A_INBOX_BASE}/{actor}/receiver.lock");
+        let resource = receiver_resource(actor);
         let lease = kernel.claim_stream_consumer(&resource, ctx, ttl_secs)?;
         Ok(lease.map(|lease| Self {
             kernel,
