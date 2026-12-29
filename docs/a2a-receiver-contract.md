@@ -337,10 +337,17 @@ select a receiving actor, storage path, lease ID or progress value.
 One runtime holds the transient seat handles and read proofs. It keeps
 neither message bodies nor caller credentials between calls. The VFS owns
 durable progress. Use one dispatcher per seat and return to the same runtime.
-The VFS grants 60 seconds measured from the whole Unix second of admission.
+The remote service and client share one 30-second lease. A claim must
+name that exact lifetime in `lease_seconds`. This is a compatibility
+check, not a duration selected by the caller. Missing and mismatched
+values fail before acquisition. In particular the previous experimental
+empty claim assumed 60 seconds and cannot safely reuse a shorter grant.
+Old seats keep their original expiry. Never force-release a busy seat.
+
+The VFS measures expiry from the whole Unix second of admission.
 The expiry second already belongs to a possible successor. For example, a
-grant at 100.999 can expire at 160.000. Both the service and the host budget
-at most 59 seconds from the start of their claim or renewal request. Time
+grant at 100.999 can expire at 130.000. Both the service and the host budget
+at most 29 seconds from the start of their claim or renewal request. Time
 spent waiting for the reply counts. Moving a receiver into an inbox preserves
 this budget. Renew early and bound waits to 10 seconds or less, strictly
 below the remaining budget.

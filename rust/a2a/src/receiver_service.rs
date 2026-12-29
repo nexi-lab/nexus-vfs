@@ -15,7 +15,10 @@ use std::time::Duration;
 
 const SERVICE: &str = "a2a";
 const METHOD: &str = "receive_v1";
-const TTL: u32 = 60;
+// The host renews at half this interval. Reject callers with a different
+// cached lifetime before acquiring the agent's only seat.
+const TTL: u32 = 30;
+const CLAIM: Request = Request::Claim { lease_seconds: TTL };
 const MAX_WAIT_MS: u64 = 10_000;
 const MAX_SEATS: usize = 4096;
 const MAX_PENDING: usize = 128;
@@ -23,7 +26,7 @@ const MAX_PENDING: usize = 128;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum Request {
-    Claim {},
+    Claim { lease_seconds: u32 },
     Use { handle: String, action: Action },
 }
 
@@ -332,7 +335,10 @@ impl Service {
         request: Request,
     ) -> Result<Reply, ReceiveError> {
         match request {
-            Request::Claim {} => {
+            Request::Claim { lease_seconds } => {
+                if lease_seconds != TTL {
+                    return Err(ReceiveError::Refused);
+                }
                 let mut window = LeaseWindow::start(TTL);
                 let Some(receiver) = Receiver::claim(kernel, ctx, TTL)? else {
                     return Err(ReceiveError::Busy);
@@ -543,7 +549,7 @@ impl<'a> RemoteReceiver<'a> {
             zone,
             actor,
             handle,
-        } = call(Request::Claim {}, None)?
+        } = call(CLAIM, None)?
         else {
             return Err(ReceiveError::Unknown);
         };
@@ -954,7 +960,7 @@ mod tests {
         let mut raw = RemoteReceiver::claim_with(|_, payload| {
             calls.fetch_add(1, Ordering::SeqCst);
             match serde_json::from_slice::<Request>(payload).unwrap() {
-                Request::Claim {} => {
+                Request::Claim { .. } => {
                     Ok(serde_json::to_vec(&Ok::<_, ReceiveError>(Reply::Claimed {
                         actor: "alice".into(),
                         zone: "root".into(),
@@ -987,7 +993,7 @@ mod tests {
         RemoteReceiver::claim_with(move |_, payload| -> Result<_, std::io::ErrorKind> {
             let mut calls = calls.lock().unwrap();
             let reply = match serde_json::from_slice::<Request>(payload).unwrap() {
-                Request::Claim {} => {
+                Request::Claim { .. } => {
                     calls.push("claim");
                     Reply::Claimed {
                         actor: "alice".into(),
@@ -1161,7 +1167,7 @@ mod tests {
             let calls = AtomicUsize::new(0);
             let claim = RemoteReceiver::claim_with(|method, payload| {
                 assert_eq!(method, "a2a.receive_v1");
-                assert_eq!(payload, br#"{"claim":{}}"#);
+                assert_eq!(payload, br#"{"claim":{"lease_seconds":30}}"#);
                 calls.fetch_add(1, Ordering::SeqCst);
                 reply.clone()
             });
@@ -1176,7 +1182,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let raw = RemoteReceiver::claim_with(|_, payload| -> Result<_, ()> {
             let reply = match serde_json::from_slice::<Request>(payload).unwrap() {
-                Request::Claim {} => Ok(Reply::Claimed {
+                Request::Claim { .. } => Ok(Reply::Claimed {
                     actor: "alice".into(),
                     zone: "root".into(),
                     handle: token(),
@@ -1253,7 +1259,7 @@ mod tests {
             .bring_up_services(vec![crate::service_decl(false)])
             .unwrap();
         let ctx = actor("alice");
-        let claim = br#"{"claim":{}}"#;
+        let claim = br#"{"claim":{"lease_seconds":30}}"#;
         assert!(no_auth
             .dispatch_rust_call_ctx(&ctx, SERVICE, METHOD, claim)
             .is_none());
@@ -1266,7 +1272,9 @@ mod tests {
             Some(Err(RustCallError::NotFound))
         ));
         for payload in [
+            r#"{"claim":{}}"#,
             r#"{"claim":{"actor":"alice"}}"#,
+            r#"{"claim":{"lease_seconds":30,"actor":"alice"}}"#,
             r#"{"use":{"handle":"x","action":{"commit":{"receipt":"old","next_offset":90}}}}"#,
             r#"{"use":{"handle":"x","action":{"read":{"peer":"bob","timeout_ms":0,"path":"/other"}}}}"#,
         ] {
@@ -1299,6 +1307,49 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_claims_leave_the_real_receiver_available() {
+        let kernel = Arc::new(Kernel::new());
+        kernel.vfs_router_arc().add_mount("/", "root", None, false);
+        kernel
+            .bring_up_services(vec![crate::service_decl(true)])
+            .unwrap();
+        let ctx = actor("alice");
+        let locks = kernel.lock_manager_arc();
+        let path = "/agents/alice/receiver.lock";
+        // A prior client expects 60 seconds and sends an empty claim.
+        let dispatch = |data: &[u8]| {
+            kernel
+                .dispatch_rust_call_ctx(&ctx, SERVICE, METHOD, data)
+                .unwrap()
+        };
+        assert!(matches!(
+            dispatch(br#"{"claim":{}}"#),
+            Err(RustCallError::InvalidArgument(_))
+        ));
+        for lease_seconds in [0, 29, 31, 60, u32::MAX] {
+            let wrong = Request::Claim { lease_seconds };
+            assert!(matches!(
+                execute(&kernel, &ctx, wrong),
+                Err(ReceiveError::Refused)
+            ));
+        }
+        assert!(locks.get_lock_info(path).is_none());
+
+        let claim = || RemoteReceiver::claim_with(|_, data| dispatch(data));
+        let mut receiver = claim().unwrap();
+        let lock = locks.get_lock_info(path).unwrap();
+        assert_eq!(lock.holders.len(), 1);
+        let initial = &lock.holders[0];
+        assert_eq!(initial.expires_at_secs - initial.acquired_at_secs, 30);
+        receiver.renew().unwrap();
+        let renewed = locks.get_lock_info(path).unwrap();
+        assert_eq!(renewed.holders[0].lock_id, initial.lock_id);
+        assert!(matches!(claim(), Err(ReceiveError::Busy)));
+        receiver.release().unwrap();
+        assert!(locks.get_lock_info(path).is_none());
+    }
+
+    #[test]
     fn leaked_handles_cannot_renew_release_or_commit_as_another_identity() {
         let kernel = Arc::new(Kernel::new());
         kernel.vfs_router_arc().add_mount("/", "root", None, false);
@@ -1310,7 +1361,7 @@ mod tests {
             handle,
             actor: claimed,
             zone,
-        }) = execute(&kernel, &alice, Request::Claim {})
+        }) = execute(&kernel, &alice, CLAIM)
         else {
             panic!("claim failed")
         };
