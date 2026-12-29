@@ -2786,40 +2786,58 @@ fn pipe_mgr_err(e: crate::pipe_manager::PipeManagerError) -> KernelError {
 }
 
 fn stream_mgr_err(e: crate::stream_manager::StreamManagerError) -> KernelError {
-    use crate::stream_manager::StreamManagerError;
-    match e {
-        StreamManagerError::Exists(p) => KernelError::StreamExists(p),
-        StreamManagerError::NotFound(p) => KernelError::StreamNotFound(p),
-        StreamManagerError::Closed(p) => KernelError::StreamClosed(p),
-        StreamManagerError::WouldBlock(msg) => KernelError::WouldBlock(msg),
-        StreamManagerError::Resolve(msg) => KernelError::IOError(msg),
-        StreamManagerError::Backend(be) => {
-            use crate::stream::StreamError;
-            match be {
-                StreamError::Full(u, c) => KernelError::StreamFull(format!("{u}/{c} bytes used")),
-                StreamError::Closed(msg) => KernelError::StreamClosed(msg.to_string()),
-                StreamError::Oversized(s, c) => {
-                    KernelError::StreamFull(format!("msg {s} > capacity {c}"))
-                }
-                StreamError::Truncated(earliest, req) => {
-                    KernelError::StreamTruncated(earliest, req)
-                }
-                // An append that did not commit is an append failure, NOT a
-                // closed stream: the reason travels verbatim so the client sees
-                // what happened instead of a Debug dump of the variant.
-                StreamError::MetadataVisibility(error) => KernelError::MetadataVisibility(error),
-                StreamError::ReceiptExpired => KernelError::StreamReceiptExpired,
-                StreamError::NotReplicated(why) => {
-                    KernelError::NotCommitted(format!("stream append did not commit: {why}"))
-                }
-                StreamError::OutcomeUnknown(why) => KernelError::OutcomeUnknown(format!(
-                    "stream append has UNKNOWN outcome; it may have committed; reconcile before retry: {why}"
-                )),
-                StreamError::ReadFailed(why) => {
-                    KernelError::IOError(format!("stream read failed: {why}"))
-                }
-                other => KernelError::IOError(format!("stream: {other:?}")),
-            }
+    stream_mgr_err_at(e, None)
+}
+
+// sys_write and the stream helpers must agree on whether it is safe to retry.
+// Only sys_write interprets transient Full as a miss, before calling this.
+fn stream_mgr_err_at(
+    e: crate::stream_manager::StreamManagerError,
+    append_path: Option<&str>,
+) -> KernelError {
+    use crate::stream::StreamError;
+    use crate::stream_manager::StreamManagerError::{self as Manager, Backend};
+    let append = || match append_path {
+        Some(path) => format!("DT_STREAM append at {path}"),
+        None => "stream append".to_owned(),
+    };
+    match (e, append_path) {
+        (Backend(StreamError::Closed(msg)), _) => KernelError::StreamClosed(msg.to_string()),
+        (Backend(StreamError::MetadataVisibility(error)), _) => {
+            KernelError::MetadataVisibility(error)
+        }
+        (Backend(StreamError::ReceiptExpired), _) => KernelError::StreamReceiptExpired,
+        (Backend(StreamError::NotReplicated(why)), _) => {
+            KernelError::NotCommitted(format!("{} did not commit: {why}", append()))
+        }
+        (Backend(StreamError::OutcomeUnknown(why)), _) => KernelError::OutcomeUnknown(format!(
+            "{} has UNKNOWN outcome; it may have committed; reconcile before retry: {why}",
+            append()
+        )),
+        (other, Some(path)) => {
+            KernelError::IOError(format!("DT_STREAM append at {path} failed: {other:?}"))
+        }
+        (Manager::Exists(p), None) => KernelError::StreamExists(p),
+        (Manager::NotFound(p), None) => KernelError::StreamNotFound(p),
+        (Manager::Closed(p), None) => KernelError::StreamClosed(p),
+        (Manager::WouldBlock(msg), None) => KernelError::WouldBlock(msg),
+        (Manager::Resolve(msg), None) => KernelError::IOError(msg),
+        (Backend(StreamError::Full(u, c)), None) => {
+            KernelError::StreamFull(format!("{u}/{c} bytes used"))
+        }
+        (Backend(StreamError::Oversized(s, c)), None) => {
+            KernelError::StreamFull(format!("msg {s} > capacity {c}"))
+        }
+        (Backend(StreamError::Truncated(earliest, req)), None) => {
+            KernelError::StreamTruncated(earliest, req)
+        }
+        (Backend(StreamError::ReadFailed(why)), None) => {
+            KernelError::IOError(format!("stream read failed: {why}"))
+        }
+        (Backend(other @ StreamError::Empty), None)
+        | (Backend(other @ StreamError::ClosedEmpty), None)
+        | (Backend(other @ StreamError::InvalidOffset(..)), None) => {
+            KernelError::IOError(format!("stream: {other:?}"))
         }
     }
 }
