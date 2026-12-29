@@ -455,6 +455,15 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
 
     // The same lookup can select different installation instances on
     // successive calls. Inspection and stream reads must each select once.
+    // The second volume has a stream inode. Arming its watch must reuse
+    // the selection made by stat, even though it must also read the tail.
+    selections.store(1, Ordering::SeqCst);
+    let watch = kernel.watch_with_recheck(classified, 0, || {
+        Some(selections.load(Ordering::SeqCst))
+    });
+    assert_eq!(watch.break_value(), Some(2));
+    assert_eq!(kernel.armed_watch_count(), 0);
+
     let stream_alias = format!("{path}/events");
     selections.store(0, Ordering::SeqCst);
     for (index, target) in ["/first", "/second"].into_iter().enumerate() {
@@ -494,4 +503,36 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
     assert_eq!(selections.load(Ordering::SeqCst), 5);
     let outer = KernelSyscall::sys_read(kernel.as_ref(), "/alias/shelf/page", &ctx, 0, 0).unwrap();
     assert_eq!(outer.data.as_deref(), Some(b"outer link".as_slice()));
+
+    // The next two selections resolve the same alias to different streams.
+    // Authorizing the first and resolving again would use the denied second
+    // installation in a single write. Each hop must authorize its own target.
+    selections.store(0, Ordering::SeqCst);
+    let write = || KernelSyscall::sys_write(kernel.as_ref(), &stream_alias, &ctx, b"-one", 0);
+    write().unwrap();
+    assert_eq!(selections.load(Ordering::SeqCst), 1);
+    assert!(matches!(write(), Err(KernelError::PermissionDenied(_))));
+    assert_eq!(selections.load(Ordering::SeqCst), 2);
+    let contents = |path| kernel.stream_collect_all(path).unwrap();
+    assert_eq!(contents("/first/events"), b"/first-one");
+    assert_eq!(contents("/second/events"), b"/second");
+
+    // A keyed write takes the identical route. The first target is a
+    // memory stream, so it must refuse durable append without falling back.
+    selections.store(0, Ordering::SeqCst);
+    let keyed = || {
+        KernelSyscall::sys_write(
+            kernel.as_ref(),
+            &stream_alias,
+            &ctx,
+            b"-keyed",
+            kernel::kernel::syscall::WriteMode::StreamOnce(b"request"),
+        )
+    };
+    assert!(matches!(keyed(), Err(KernelError::NotCommitted(_))));
+    assert_eq!(selections.load(Ordering::SeqCst), 1);
+    assert!(matches!(keyed(), Err(KernelError::PermissionDenied(_))));
+    assert_eq!(selections.load(Ordering::SeqCst), 2);
+    assert_eq!(contents("/first/events"), b"/first-one");
+    assert_eq!(contents("/second/events"), b"/second");
 }

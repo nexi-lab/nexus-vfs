@@ -956,15 +956,20 @@ impl Kernel {
             return miss();
         }
 
-        // 1c. Permission gate (§13) + native INTERCEPT PRE hooks (§11) — via
-        // the shared write seam, so every write path (file / stream / pipe)
-        // enforces the SAME gate + mutating hooks (e.g. the A2A `from` stamp),
-        // not just this one. SSOT: `apply_mutating_write_hooks` runs
-        // `check_permission(Write)` first, then the hooks.
-        let replacement = self.apply_mutating_write_hooks(path, ctx, content)?;
+        // Bind permission, the sender stamp, link lookup and the actual write
+        // to one installation. A link hop starts a new gated selection.
+        let declared = self.vfs_router.mount_namespace.get().is_some();
+        let route = self
+            .file_route(path, ctx)?
+            .map(|route| self.capture_metastore_route(route));
+        let replacement =
+            self.apply_mutating_write_hooks_with_route(path, route.as_ref(), ctx, content)?;
         let effective_content: &[u8] = replacement.as_deref().unwrap_or(content);
 
-        if let Some(target) = self.directory_link_target(path, &ctx.zone_id)? {
+        let ancestor_route = route.as_ref().filter(|_| declared);
+        if let Some(target) =
+            self.routed_directory_link_target(path, &ctx.zone_id, ancestor_route)?
+        {
             if max_link_hops == 0 {
                 return Err(KernelError::PermissionDenied(format!(
                     "DT_LINK chain rejected (ELOOP) at {path}"
@@ -979,21 +984,7 @@ impl Kernel {
             );
         }
 
-        // 2. Route (check write access)
-        let route = match self.file_route(path, ctx)? {
-            Some(r) => r,
-            None => return miss(),
-        };
-
-        // 3. Load entry (dcache + metastore fallback) — needed both for
-        //    DT_LINK transparent follow (cold-cache + cross-mount safe)
-        //    and the existing DT_PIPE / DT_STREAM IPC registry dispatch.
-        //    The metastore fallback is what fixes the cold-cache DT_LINK
-        //    bug; for DT_PIPE / DT_STREAM it's a no-op in practice (those
-        //    entries normally only land in dcache via the IPC registry
-        //    setattr path) but is harmless on the rare cross-call cold
-        //    path.
-        let route = self.capture_metastore_route(route);
+        let Some(route) = route else { return miss() };
         let entry = read_metadata(route.metastore.as_deref(), path)?;
 
         // 3a. DT_LINK transparent follow
@@ -1077,6 +1068,7 @@ impl Kernel {
                 return miss();
             }
             if entry.entry_type == DT_STREAM {
+                self.check_unscoped_content_io(path, &route)?;
                 // Append through `StreamManager::write_frame` — the SSOT for
                 // "push a frame AND wake parked tail readers". A bare `buf.push`
                 // here (as this path used to do) silently skipped the wake, so a

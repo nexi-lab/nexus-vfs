@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::dispatch::{FileEvent, FileEventType, MutationObserver};
 
-use super::{Kernel, OperationContext, RwLockExt};
+use super::{Kernel, KernelError, OperationContext, RwLockExt};
 
 impl Kernel {
     // ── Observer registry ─────────────────────────────────────────────
@@ -133,10 +133,14 @@ impl Kernel {
         timeout_ms: u64,
         recheck: impl FnOnce() -> Option<T>,
     ) -> std::ops::ControlFlow<T, Option<FileEvent>> {
-        let stream = self
-            .sys_stat(pattern, contracts::ROOT_ZONE_ID)
-            .filter(|entry| entry.entry_type == crate::meta_store::DT_STREAM)
-            .map(|_| self.stream_address(pattern, contracts::ROOT_ZONE_ID));
+        let stream = match self.watch_stream_address(pattern, contracts::ROOT_ZONE_ID) {
+            Ok(address) => address,
+            Err(KernelError::InvalidPath(_)) => None,
+            Err(error) => {
+                tracing::warn!(%error, pattern, "sys_watch: the watched entry was not observed");
+                None
+            }
+        };
         let watch = match &stream {
             Some(address) => self
                 .file_watches
@@ -175,7 +179,7 @@ impl Kernel {
         timeout_ms: u64,
         recheck: impl FnOnce() -> Option<T>,
     ) -> Result<std::ops::ControlFlow<T, bool>, super::KernelError> {
-        use super::{KernelError, StreamAddress};
+        use super::StreamAddress;
         let resolve = || {
             Self::validate_metadata_access(directory, ctx)?;
             let route = self

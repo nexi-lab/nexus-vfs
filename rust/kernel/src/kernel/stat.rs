@@ -125,6 +125,26 @@ impl Kernel {
         self.observe_point_stat(path, zone, self.stat_target(path, zone, None)?, true)
     }
 
+    /// A watch must arm on the same installation that identified the stream.
+    /// A second selection after stat could silently follow a remount.
+    pub(super) fn watch_stream_address(
+        &self,
+        path: &str,
+        zone: &str,
+    ) -> Result<Option<super::StreamAddress>, KernelError> {
+        let target = self.stat_target(path, zone, None)?;
+        let route = match &target {
+            StatTarget::Mount(route) => Some(route),
+            StatTarget::Observed(_) => None,
+            StatTarget::Remote(_) => return Ok(None),
+        };
+        let address = super::StreamAddress::from_route(path, zone, route);
+        Ok(self
+            .observe_point_stat(path, zone, target, true)?
+            .filter(|entry| entry.entry_type == DT_STREAM)
+            .map(|_| address))
+    }
+
     /// Inspect a validated I/O target in its selected installation. Preserve
     /// virtual paths, native views and implicit directories without rerouting.
     pub(super) fn io_entry_type(

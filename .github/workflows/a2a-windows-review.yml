@@ -124,6 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           .github/scripts/named-tests.sh inspection_keeps_the_unmounted_store_selected_before_authorization -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test boot_metastore -- --exact
+          .github/scripts/named-tests.sh a_read_checks_directory_links_in_the_selected_volume_instance -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test workspace_directory_links -- --exact
           .github/scripts/named-tests.sh a_forwarded_grant_and_renewal_start_at_the_accepting_leader forwarded_renewal_preserves_exclusive_ownership_against_a_leader_side_contender -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p transport --test receiver_migration -- --test-threads=1
           .github/scripts/named-tests.sh receiver_service_over_rpc_fences_replaced_proofs_and_redelivers_uncommitted_input stream_delivery_rpc_replays_zero_and_never_falls_back_to_an_unkeyed_write -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --lib -- --test-threads=1
