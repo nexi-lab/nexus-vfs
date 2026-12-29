@@ -46,8 +46,11 @@ jobs:
           set -euxo pipefail
           npm run check-proto
           dest=$(mktemp -d)
-          archive=$(npm pack --silent --ignore-scripts --pack-destination "$dest")
-          tar -xzf "$dest/$archive" -C "$dest"
+          npm pack --pack-destination "$dest"
+          shopt -s nullglob
+          archives=("$dest"/*.tgz)
+          test "${#archives[@]}" -eq 1
+          tar -xzf "${archives[0]}" -C "$dest"
           node scripts/sync-proto.mjs --list > "$dest/manifest"
           mapfile -t protos < "$dest/manifest"
           test "${#protos[@]}" -gt 0
@@ -71,8 +74,11 @@ jobs:
           set -euxo pipefail
           npm run check-proto
           dest=$(mktemp -d)
-          archive=$(npm pack --silent --ignore-scripts --pack-destination "$dest")
-          tar -xzf "$dest/$archive" -C "$dest"
+          npm pack --pack-destination "$dest"
+          shopt -s nullglob
+          archives=("$dest"/*.tgz)
+          test "${#archives[@]}" -eq 1
+          tar -xzf "${archives[0]}" -C "$dest"
           node scripts/sync-proto.mjs --list > "$dest/manifest"
           mapfile -t protos < "$dest/manifest"
           test "${#protos[@]}" -gt 0
