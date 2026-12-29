@@ -1128,6 +1128,7 @@ impl Kernel {
                         crate::stream::StreamError::Full(_, _),
                     )) => return miss(),
                     Err(e) => return Err(super::stream_mgr_err_at(e, Some(path))),
+                }
             }
         }
 
