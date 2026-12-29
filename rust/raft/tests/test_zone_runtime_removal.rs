@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kernel::kernel::vfs_proto::{ZoneMutationHeader, ZoneRemoveReplicaRequest};
+use nexus_raft::transport::NodeAddress;
 use nexus_raft::zone_deletion_registry::ZoneDeletionRegistry;
 use nexus_raft::zone_op_journal::ZoneOpJournal;
 use nexus_raft::zone_runtime::ZoneRuntimeBackend;
@@ -79,9 +80,27 @@ async fn remove_replica_keeps_remote_data_and_replays_its_original_receipt() {
     assert_eq!(after.voters, members.voters);
     assert_eq!(after.learners, members.learners);
 
-    // Reopening the same local zone is a new action. Replaying an old removal
-    // returns its recorded result and leaves this new incarnation intact.
-    cluster::join_as_learner(&target, &learner, &leader, &learner.bind).await;
+    // Joining the zone again is a new action: the leader takes the node out
+    // of the membership it kept and admits it as a member that holds nothing.
+    // Replaying an old removal returns its recorded result and leaves this
+    // new incarnation intact.
+    let rejoining = Arc::clone(&target);
+    let (id, advertised) = (learner.id, learner.bind.clone());
+    let seed = NodeAddress::parse(&leader.bind, false).expect("the leader's address");
+    tokio::task::spawn_blocking(move || {
+        nexus_raft::distributed_coordinator::join_zone_via_peers(
+            &rejoining,
+            cluster::ZONE,
+            id,
+            &advertised,
+            &[seed],
+            Some(nexus_raft::distributed_coordinator::BOUNDED_JOIN_ATTEMPTS),
+            true,
+        )
+    })
+    .await
+    .unwrap()
+    .expect("the learner joins the zone again");
     cluster::eventually("rejoined durable data", || async {
         cluster::has_key(&target, "/after-removal").await
     })

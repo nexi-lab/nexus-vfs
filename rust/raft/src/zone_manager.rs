@@ -1386,6 +1386,38 @@ impl ZoneManager {
         ))
     }
 
+    /// Whether this node began a replica of `zone_id` under its node id and
+    /// holds none: it lost the zone's store, and takes the zone again by a
+    /// join ([`crate::distributed_coordinator::join_zone_via_peers`]).
+    pub fn lost_store(&self, zone_id: &str) -> Result<bool> {
+        self.registry
+            .lost_store(zone_id)
+            .map_err(|e| RaftError::zone_open(e, format_args!("zone '{zone_id}'")))
+    }
+
+    /// The zones whose store this node lost ([`Self::lost_store`]).
+    pub fn lost_stores(&self) -> Result<Vec<String>> {
+        self.registry
+            .lost_stores()
+            .map_err(|e| RaftError::zone_open(e, "zones begun under this node id"))
+    }
+
+    /// Begin a replica of a zone whose store this node lost. `left` is the
+    /// answer of the zone's leader once it had taken this node out of the
+    /// zone's membership: every join asks for it ahead of its first round.
+    /// `learner` is the role the join asks for, as in [`Self::join_zone`].
+    pub(crate) fn rejoin_zone(
+        &self,
+        zone_id: &str,
+        learner: bool,
+        left: crate::raft::LeftAt,
+    ) -> Result<()> {
+        self.registry
+            .rejoin_zone(zone_id, learner, left, self.rt().handle())
+            .map(drop)
+            .map_err(|e| RaftError::zone_open(e, "Failed to join zone"))
+    }
+
     /// Get an existing zone handle, or `None`.
     pub fn get_zone(&self, zone_id: &str) -> Option<Arc<ZoneHandle>> {
         self.registry
@@ -1761,19 +1793,28 @@ impl ZoneManager {
     /// Remove this node's replica, enforcing the reference guard unless forced.
     /// Other members keep their storage and committed membership.
     pub fn remove_local_replica(&self, zone_id: &str, force: bool) -> Result<()> {
+        self.remove_replica(zone_id, force, crate::raft::ReplicaRemoval::Local)
+    }
+
+    /// Remove the replica a join began and no leader ever reached. It held
+    /// nothing, so this node may begin the zone anew.
+    pub(crate) fn remove_unadmitted_replica(&self, zone_id: &str) -> Result<()> {
+        self.remove_replica(zone_id, true, crate::raft::ReplicaRemoval::Unadmitted)
+    }
+
+    fn remove_replica(
+        &self,
+        zone_id: &str,
+        force: bool,
+        removal: crate::raft::ReplicaRemoval,
+    ) -> Result<()> {
         self.check_zone_removal(zone_id, force)?;
         bridge_block_on(
             self.rt().handle(),
-            self.registry
-                .remove_zone_for(zone_id, crate::raft::ReplicaRemoval::Local),
+            self.registry.remove_zone_for(zone_id, removal),
         )
         .map(drop)
         .map_err(|e| RaftError::Raft(format!("Failed to remove zone: {}", e)))
-    }
-
-    /// Local teardown after the caller has authorized forced removal.
-    pub fn remove_local_zone(&self, zone_id: &str) -> Result<()> {
-        self.remove_local_replica(zone_id, true)
     }
 
     pub(crate) fn remove_retired_replica(
@@ -2649,64 +2690,91 @@ mod tests {
         (zm, dir)
     }
 
-    /// A node id has one home zone founding, whichever caller asks for it. Its
-    /// record lies outside the zone's store, so a store that is gone is told
-    /// from a zone that never was. The record follows the founding: a process
-    /// that stopped between the two holds the zone without it, and completes
-    /// it when it next opens the store.
+    /// A zone has one founding under a node id, whichever caller asks for it.
+    /// The record of the zones a node began lies outside their stores, so a
+    /// store that is gone is told from a zone that never was. The record
+    /// follows the founding: a process that stopped between the two holds the
+    /// zone without it, and completes it from the stores it finds at its next
+    /// start.
     #[test]
-    fn a_home_zone_is_founded_once_and_its_lost_store_is_not_replaced() {
-        use crate::node_storage::{founded_home_zone, HOME_ZONE_FILE};
+    fn a_zone_is_founded_once_and_its_lost_store_is_not_replaced() {
+        use crate::node_storage::{begun_zones, ZONES_FILE};
 
-        let zone = contracts::home_zone_id(7);
-        for stopped_before_the_record in [false, true] {
-            let dir = TempDir::new().expect("tempdir");
-            let path = dir.path().to_str().expect("utf-8").to_string();
-            let manager = || {
-                ZoneManager::with_node_id("h1", 7, &path, vec![], "127.0.0.1:0", None, None, None)
+        let home = contracts::home_zone_id(7);
+        for (zone, joins_by) in [
+            (home.as_str(), "does not join"),
+            ("books", "out of the zone's membership"),
+        ] {
+            for stopped_before_the_record in [false, true] {
+                let dir = TempDir::new().expect("tempdir");
+                let path = dir.path().to_str().expect("utf-8").to_string();
+                let manager = || {
+                    ZoneManager::with_node_id(
+                        "h1",
+                        7,
+                        &path,
+                        vec![],
+                        "127.0.0.1:0",
+                        None,
+                        None,
+                        None,
+                    )
                     .expect("zone manager")
-            };
-            let recorded = || founded_home_zone(dir.path()).expect("read the record");
-            let founder = manager();
-            assert_eq!(recorded(), None);
-            founder.found_federation_zone(&zone).expect("the founding");
-            assert_eq!(recorded().as_deref(), Some(&*zone));
-            founder
-                .found_federation_zone(&zone)
-                .expect("a held home zone stays");
-            let other = contracts::home_zone_id(8);
-            let refused = founder
-                .found_federation_zone(&other)
-                .err()
-                .expect("a node founds no home zone but its own")
-                .to_string();
-            assert!(refused.contains("which founds it"), "{refused}");
-            assert!(founder.hosts_zone(&zone) && !founder.hosts_zone(&other));
-            founder.shutdown();
-            drop(founder);
-            if stopped_before_the_record {
-                std::fs::remove_file(dir.path().join(HOME_ZONE_FILE)).expect("lose the record");
+                };
+                let recorded = || {
+                    begun_zones(dir.path())
+                        .expect("read the record")
+                        .contains(zone)
+                };
+                let founder = manager();
+                assert!(!recorded());
+                founder.found_federation_zone(zone).expect("the founding");
+                assert!(recorded());
+                founder
+                    .found_federation_zone(zone)
+                    .expect("a held zone stays");
+                let other = contracts::home_zone_id(8);
+                let refused = founder
+                    .found_federation_zone(&other)
+                    .err()
+                    .expect("a node founds no home zone but its own")
+                    .to_string();
+                assert!(refused.contains("which founds it"), "{refused}");
+                assert!(founder.hosts_zone(zone) && !founder.hosts_zone(&other));
+                founder.shutdown();
+                drop(founder);
+                if stopped_before_the_record {
+                    std::fs::remove_file(dir.path().join(ZONES_FILE)).expect("lose the record");
+                }
+
+                let restarted = manager();
+                restarted
+                    .found_federation_zone(zone)
+                    .expect("a zone held after a restart stays");
+                assert!(recorded());
+                assert!(!restarted.lost_store(zone).expect("read the record"));
+                restarted.shutdown();
+                drop(restarted);
+
+                std::fs::remove_dir_all(dir.path().join(zone)).expect("lose the store");
+                let bereft = manager();
+                assert!(bereft.lost_store(zone).expect("read the record"));
+                let refused = bereft
+                    .found_federation_zone(zone)
+                    .err()
+                    .expect("a founded zone is not founded again")
+                    .to_string();
+                assert!(refused.contains("is founded once"), "{refused}");
+                let refused = bereft
+                    .join_zone(zone, true)
+                    .err()
+                    .expect("a lost store is not replaced by a join of this node's own")
+                    .to_string();
+                assert!(refused.contains(joins_by), "{refused}");
+                assert!(!bereft.hosts_zone(zone));
+                assert!(!dir.path().join(zone).exists(), "no store was laid down");
+                bereft.shutdown();
             }
-
-            let restarted = manager();
-            restarted
-                .found_federation_zone(&zone)
-                .expect("a home zone held after a restart stays");
-            assert_eq!(recorded().as_deref(), Some(&*zone));
-            restarted.shutdown();
-            drop(restarted);
-
-            std::fs::remove_dir_all(dir.path().join(&zone)).expect("lose the store");
-            let bereft = manager();
-            let refused = bereft
-                .found_federation_zone(&zone)
-                .err()
-                .expect("a founded home zone is not founded again")
-                .to_string();
-            assert!(refused.contains("is founded once"), "{refused}");
-            assert!(!bereft.hosts_zone(&zone));
-            assert!(!dir.path().join(&zone).exists(), "no store was laid down");
-            bereft.shutdown();
         }
     }
 

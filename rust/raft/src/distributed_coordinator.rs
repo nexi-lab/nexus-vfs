@@ -881,8 +881,10 @@ fn create_founder_zone(
 /// ever reached it — no log entry, no leader contact, no ConfState naming
 /// this node — through the zone's ordinary local removal. Such a replica
 /// holds nothing; one a leader reached may already be a member's, and stays.
-/// Returns whether no replica of the zone remains.
-fn discard_unadmitted_replica(zm: &ZoneManager, zone_id: &str) -> bool {
+/// `lost_before` says the join found the zone's store lost: the replica then
+/// stood where one that held the zone had stood, and the node stays recorded
+/// as having begun the zone. Returns whether no replica of the zone remains.
+fn discard_unadmitted_replica(zm: &ZoneManager, zone_id: &str, lost_before: bool) -> bool {
     let zone = match zm.try_get_zone(zone_id) {
         Ok(Some(zone)) => zone,
         Ok(None) => return true,
@@ -899,7 +901,12 @@ fn discard_unadmitted_replica(zm: &ZoneManager, zone_id: &str) -> bool {
     if reached {
         return false;
     }
-    match zm.remove_local_zone(zone_id) {
+    let removed = if lost_before {
+        zm.remove_local_replica(zone_id, true)
+    } else {
+        zm.remove_unadmitted_replica(zone_id)
+    };
+    match removed {
         Ok(()) => true,
         Err(error) => {
             tracing::warn!(zone = %zone_id, %error, "unadmitted join replica not removed");
@@ -1035,6 +1042,57 @@ impl From<String> for JoinRoundFailure {
     }
 }
 
+/// Begin this node's replica of a zone whose store it lost, ahead of a join
+/// round.
+///
+/// The zone's leader still counts the lost replica: a vote, if the node was
+/// a voter, and the log it acknowledged, by which the leader decides what to
+/// send it next and whether it has caught up. An empty replica under the
+/// same id would stand for both. So the leader first takes the node out of
+/// the zone's membership, which a quorum that does not count this node
+/// commits. The empty replica begins on that leader's answer, in the role the
+/// join asks for (`as_learner`) and in the term the leader reports, and the
+/// join goes on as a first join does.
+fn leave_after_store_loss(
+    zm: &ZoneManager,
+    zone_id: &str,
+    node_id: u64,
+    peer_addrs: &[NodeAddress],
+    join_runtime: &tokio::runtime::Handle,
+    rpc_timeout_secs: u64,
+    as_learner: bool,
+) -> Result<(), String> {
+    let left = join_runtime
+        .block_on(crate::transport::leave_zone_round(
+            peer_addrs.iter().map(|peer| peer.endpoint.clone()),
+            zone_id,
+            node_id,
+            &zm.registry().shared_tls(),
+            rpc_timeout_secs,
+        ))
+        .map_err(|refusals| {
+            format!(
+                "this node holds no store of '{zone_id}', and no leader took it out of the \
+                 zone's membership: {refusals}"
+            )
+        })?;
+    let at = crate::raft::LeftAt {
+        term: left.term,
+        leader: left.leader,
+    };
+    zm.rejoin_zone(zone_id, as_learner, at)
+        .map_err(|e| format!("local join_zone setup failed: {e}"))?;
+    tracing::info!(
+        zone = %zone_id,
+        local_node_id = node_id,
+        endpoint = %left.endpoint,
+        term = left.term,
+        "this node lost the zone's store, and the leader took the node out of the zone's \
+         membership; it begins an empty replica and joins the zone anew",
+    );
+    Ok(())
+}
+
 // Same rationale as `bootstrap_or_join_zone` above — every arg is a
 // primitive descriptor the caller already names, bundling them adds
 // boilerplate without expressive gain.
@@ -1050,14 +1108,28 @@ fn attempt_join_zone_round(
     as_learner: bool,
 ) -> Result<(), JoinRoundFailure> {
     // Register locally with skip_bootstrap FIRST so this node's gRPC server
-    // can serve append-entries from the leader once AddNode commits.
+    // can serve append-entries from the leader once AddNode commits. A node
+    // that lost the zone's store registers once the leader has taken it out
+    // of the zone's membership.
     if zm
         .try_get_zone(zone_id)
         .map_err(|e| e.to_string())?
         .is_none()
     {
-        zm.join_zone(zone_id, as_learner)
-            .map_err(|e| format!("local join_zone setup failed: {e}"))?;
+        if zm.lost_store(zone_id).map_err(|e| e.to_string())? {
+            leave_after_store_loss(
+                zm,
+                zone_id,
+                node_id,
+                peer_addrs,
+                join_runtime,
+                rpc_timeout_secs,
+                as_learner,
+            )?;
+        } else {
+            zm.join_zone(zone_id, as_learner)
+                .map_err(|e| format!("local join_zone setup failed: {e}"))?;
+        }
     }
     let round = join_runtime.block_on(crate::transport::join_zone_round(
         peer_addrs.iter().map(|peer| peer.endpoint.clone()),
@@ -1341,8 +1413,8 @@ pub fn bootstrap_or_join_zone(
                          (a) stop the daemon, run `nexusd-cluster join \
                          <leader_host:port> {zone_id} /<mount> \
                          --data-dir <data_dir> --no-tls`, then restart in restart mode; or\n  \
-                         (b) `rm -rf <data_dir>/{zone_id}` (this zone's subdirectory only) \
-                         and restart in static mode."
+                         (b) restart the daemon with the address of a member of the zone \
+                         in `--peers`: it asks that member's leader for the zone again."
                     ));
                 }
                 tracing::warn!(
@@ -1406,6 +1478,7 @@ pub fn bootstrap_or_join_zone(
             "founder path — probing peers for an existing live cluster before creating local root",
         );
         let join_runtime = join_runtime()?;
+        let lost_before = zm.lost_store(zone_id).map_err(|e| e.to_string())?;
         let mut last_err = String::new();
         for _ in 0..FOUNDER_REJOIN_PROBE_ATTEMPTS {
             match attempt_join_zone_round(
@@ -1431,7 +1504,7 @@ pub fn bootstrap_or_join_zone(
             last_error = %last_err,
             "founder probe found no existing cluster; creating local 1-voter zone",
         );
-        if !discard_unadmitted_replica(zm, zone_id) {
+        if !discard_unadmitted_replica(zm, zone_id, lost_before) {
             return Err(format!(
                 "the {zone_id} replica the founder probe set up was reached by a leader \
                  without admitting this node; refusing to found the zone over it"
@@ -1511,7 +1584,10 @@ pub fn join_zone_via_peers(
         .try_get_zone(zone_id)
         .map_err(JoinZoneError::Local)?
         .is_none();
-    if created {
+    // A node that lost the zone's store registers its replica in the round,
+    // once the zone's leader has taken it out of the membership.
+    let lost_before = created && zm.lost_store(zone_id).map_err(JoinZoneError::Local)?;
+    if created && !lost_before {
         zm.join_zone(zone_id, as_learner)
             .map_err(JoinZoneError::Local)?;
     }
@@ -1542,7 +1618,7 @@ pub fn join_zone_via_peers(
             Ok(false) => std::thread::sleep(JOIN_ZONE_RETRY_INTERVAL),
             Err(reason) => {
                 if created {
-                    discard_unadmitted_replica(zm, zone_id);
+                    discard_unadmitted_replica(zm, zone_id, lost_before);
                 }
                 return Err(JoinZoneError::NotAdmitted(reason));
             }

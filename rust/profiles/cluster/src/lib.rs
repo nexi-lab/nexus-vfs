@@ -3145,7 +3145,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
                     zones,
                     JoinMounts::FromPeers,
                     as_learner_per_zone,
-                    None,
+                    JoinFor::Boot,
                 )
                 .await?;
             }
@@ -3247,6 +3247,23 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             return Err(anyhow::anyhow!(
                 "nexusd-cluster boot refused ({reason}): {hint}"
             ));
+        }
+    }
+
+    // A daemon serves the zones it holds. A zone whose store this node lost
+    // and that this start did not join anew is reported here, whichever arm
+    // ran and whether or not a seed answered. The pass that follows the home
+    // zones reports those.
+    let lost = zm
+        .lost_stores()
+        .map_err(|e| anyhow::anyhow!("zones whose store this node lost: {e}"))?;
+    for zone in lost {
+        if contracts::home_zone_owner(&zone).is_none() {
+            tracing::error!(
+                zone = %zone,
+                "this node lost its store of the zone and did not join it anew; it serves its \
+                 other zones, and asks for the zone again at its next start",
+            );
         }
     }
 
@@ -4300,7 +4317,7 @@ async fn reconcile_federation_from_peers(
         discovered_zone_order,
         JoinMounts::Declared(publication.mounts),
         learners,
-        None,
+        JoinFor::Boot,
     )
     .await?;
     Ok(reconciled)
@@ -4309,6 +4326,21 @@ async fn reconcile_federation_from_peers(
 enum JoinMounts {
     Declared(std::collections::BTreeMap<String, nexus_raft::zone_manager::MountDecl>),
     FromPeers,
+}
+
+/// What brings zones up through [`join_zones_for_boot`].
+#[derive(Clone, Copy)]
+enum JoinFor {
+    /// A daemon's boot. Readiness stays closed until each mount settles. The
+    /// daemon serves the zones it holds, so the boot goes on without a zone
+    /// whose store this node lost and that it did not join anew, and reports
+    /// the zone once its zones are up. The zone's mounts need it open and are
+    /// not asked for; a path the root already mounts the zone at stays the
+    /// zone's.
+    Boot,
+    /// The `join` command, which ends with the outcome of its join. Its mount
+    /// waits this long for a leader.
+    Command { mount_wait: Duration },
 }
 
 /// Boot-time joiner primitive shared by the offline `join` sidecar
@@ -4349,7 +4381,7 @@ async fn join_zones_for_boot(
     zone_ids: Vec<String>,
     mounts: JoinMounts,
     as_learner_per_zone: Vec<bool>,
-    mount_quorum_wait: Option<Duration>,
+    caller: JoinFor,
 ) -> Result<()> {
     assert_eq!(
         zone_ids.len(),
@@ -4394,6 +4426,7 @@ async fn join_zones_for_boot(
         })?;
     }
 
+    let mut left_out = Vec::new();
     for (zone_id, &as_learner) in zone_ids.iter().zip(as_learner_per_zone.iter()) {
         let zm_for_join = zm.clone();
         let self_addr_for_join = self_address.clone();
@@ -4419,10 +4452,25 @@ async fn join_zones_for_boot(
         })
         .await
         .map_err(|e| anyhow::anyhow!("boot joiner join task panicked ({zone_id}): {}", e))?
-        .map_err(|e| anyhow::anyhow!("bootstrap_or_join_zone({zone_id}): {}", e))?;
+        .or_else(|error| {
+            let lost = matches!(caller, JoinFor::Boot)
+                && zm
+                    .lost_store(zone_id)
+                    .map_err(|e| anyhow::anyhow!("bootstrap_or_join_zone({zone_id}): {e}"))?;
+            if !lost {
+                anyhow::bail!("bootstrap_or_join_zone({zone_id}): {error}");
+            }
+            tracing::warn!(
+                zone = %zone_id,
+                %error,
+                "the zone whose store this node lost was not joined anew",
+            );
+            left_out.push(zone_id.clone());
+            Ok(())
+        })?;
     }
 
-    let mounts = match mounts {
+    let mut mounts = match mounts {
         JoinMounts::Declared(mounts) => mounts,
         JoinMounts::FromPeers => {
             federation_mounts::discover(&zm, &peers, Some(&zone_ids))
@@ -4431,6 +4479,7 @@ async fn join_zones_for_boot(
                 .mounts
         }
     };
+    mounts.retain(|_, decl| !left_out.contains(&decl.zone));
 
     // The parent must be able to accept namespace proposals after reopening.
     if !zm
@@ -4446,8 +4495,12 @@ async fn join_zones_for_boot(
         );
     }
 
+    let mount_wait = match caller {
+        JoinFor::Boot => None,
+        JoinFor::Command { mount_wait } => Some(mount_wait),
+    };
     for (local_path, decl) in &mounts {
-        zm.install_joined_mount(&parent_zone, local_path, decl, mount_quorum_wait)
+        zm.install_joined_mount(&parent_zone, local_path, decl, mount_wait)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("mount({local_path} -> {}:{}): {e}", decl.zone, decl.subtree)
@@ -4537,7 +4590,9 @@ async fn run_join(
         vec![remote_zone_id.to_string()],
         JoinMounts::Declared(mounts),
         vec![as_learner],
-        Some(JOIN_QUORUM_WAIT),
+        JoinFor::Command {
+            mount_wait: JOIN_QUORUM_WAIT,
+        },
     )
     .await?;
 

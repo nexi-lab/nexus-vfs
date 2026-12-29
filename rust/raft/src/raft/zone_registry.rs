@@ -47,7 +47,12 @@ enum ZoneOp {
 }
 
 pub(crate) enum ReplicaRemoval {
+    /// This node drops its replica, and the zone's membership stays as it
+    /// is. The other members go on counting this node, so the zone stays
+    /// recorded as begun under its id, unless this node is the only member.
     Local,
+    /// A replica a join began and no leader ever reached.
+    Unadmitted,
     LegacyGlobal,
     Published(ReplicaDeletion),
 }
@@ -59,6 +64,17 @@ enum SetupSource {
     ThisNode,
     /// A peer's Raft message names a zone this node does not hold.
     RaftMessage,
+    /// This node joins a zone whose store it lost, and the zone's leader has
+    /// taken the node out of the zone's membership.
+    Readmission(LeftAt),
+}
+
+/// What a zone's leader reported once it had taken this node out of the
+/// zone's membership: the term the zone had reached, and the leader's id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeftAt {
+    pub(crate) term: u64,
+    pub(crate) leader: u64,
 }
 
 impl SetupSource {
@@ -70,6 +86,35 @@ impl SetupSource {
         self == Self::ThisNode
             && matches!(origin, Setup::Create(_))
             && deleted_zone_recreate_forced()
+    }
+
+    /// What a replica that begins by this setup holds before the zone's
+    /// leader reaches it.
+    ///
+    /// A node the leader took out of a zone may have voted there, under its
+    /// id, in any term the zone had reached by then, and it holds no record
+    /// of those votes. A candidate of such a term may still count the id
+    /// among its voters. So the replica starts in the term the leader
+    /// reported, with its vote of that term given to that leader, and
+    /// grants none in a term it may have voted in. In a later term the
+    /// members that committed the removal vote only for a candidate whose
+    /// log holds it, and no candidate the lost replica voted for does.
+    fn found(self, history: &RaftStorage) -> Result<(), TransportError> {
+        let Self::Readmission(left) = self else {
+            return Ok(());
+        };
+        let promise = raft::eraftpb::HardState {
+            term: left.term,
+            vote: left.leader,
+            ..Default::default()
+        };
+        history
+            .write(super::LogWrite::hard_state(&promise))
+            .map_err(|error| {
+                TransportError::Connection(format!(
+                    "cannot record the term at which this node left the zone: {error}"
+                ))
+            })
     }
 }
 
@@ -105,8 +150,10 @@ pub(crate) fn deleted_zone_recreate_forced() -> bool {
     std::env::var_os(contracts::env::FORCE_DELETED_ZONE_RECREATE).is_some()
 }
 
-fn home_record_error(zone_id: &str, error: std::io::Error) -> TransportError {
-    TransportError::Connection(format!("founding record of '{zone_id}': {error}"))
+fn begun_record_error(error: std::io::Error) -> TransportError {
+    TransportError::Connection(format!(
+        "record of the zones begun under this node id: {error}"
+    ))
 }
 
 /// How long resuming a persisted zone waits for its state machine to apply
@@ -413,6 +460,9 @@ pub struct ZoneRaftRegistry {
     /// Recently removed zone IDs. Transport-side auto-join consults this
     /// guard so stale Raft messages cannot resurrect a deleted dynamic zone.
     recently_removed: DashMap<String, Instant>,
+    /// The zones begun under this node id, as the record beside the node id
+    /// names them: read once, then replaced together with the record.
+    begun: parking_lot::Mutex<Option<std::collections::BTreeSet<String>>>,
     /// Set at boot by [`Self::arm_materialization`] — what a hosted zone needs
     /// to become resident on first access. `None` (the default) means this
     /// registry never materializes anything on its own: an embedded or test
@@ -470,6 +520,16 @@ impl ZoneRaftRegistry {
     /// Whole-cluster registries may discover groups through Raft ingress.
     /// A local-root runtime admits data zones explicitly through its owner.
     pub(crate) fn permits_automatic_zone_join(&self) -> bool {
+        matches!(self.storage_policy, ZoneStoragePolicy::Managed)
+    }
+
+    /// Whether this registry keeps the record of the zones begun under its
+    /// node id. A cluster node does: it asks a zone's leader for its own
+    /// membership, and so can have the leader take it out of a zone whose
+    /// store it lost. A local-root runtime is admitted to a data zone by its
+    /// owner, which alone changes the zone's membership for it, so how the
+    /// runtime returns after a loss is its owner's to arrange.
+    fn records_begun_zones(&self) -> bool {
         matches!(self.storage_policy, ZoneStoragePolicy::Managed)
     }
 
@@ -556,6 +616,7 @@ impl ZoneRaftRegistry {
             deletion_epoch_source: RwLock::new(None),
             creating: DashMap::new(),
             recently_removed: DashMap::new(),
+            begun: parking_lot::Mutex::new(None),
             materialization: RwLock::new(None),
             on_materialized: RwLock::new(Vec::new()),
         }
@@ -743,65 +804,149 @@ impl ZoneRaftRegistry {
             .then(|| format!("zone '{zone_id}' was recently removed on this node"))
     }
 
-    /// Why this node begins no replica of the home zone `zone_id` this way:
-    /// by a founding (`founds`), or by a join.
+    /// Why this node begins no replica of `zone_id` this way: by a founding
+    /// (`founds`), or by a join that `source` asks for.
     ///
-    /// The node a home zone is named after founds it, once. Raft has one
-    /// founding per zone id, and the other members hold replicas of the
-    /// history this id was founded with, so a node whose record names a zone
-    /// it holds no store of has lost that store and founds nothing under the
-    /// id. That node never joins the zone either: no leader could fill the
-    /// replica, which would stand where the lost store stood. Every other
-    /// node joins the zone, and founds nothing under an id that names another
-    /// node.
+    /// Raft has one founding per zone id and counts on a member to keep what
+    /// it acknowledged and whom it voted for. A node whose record names a
+    /// zone it holds no store of has lost both for that zone, while the other
+    /// members hold replicas of the history the id was founded with, and the
+    /// zone's leader still counts the lost replica: its vote, and the log it
+    /// acknowledged. So the node founds nothing under the id, and it begins a
+    /// replica again only once the leader has taken it out of the zone's
+    /// membership ([`SetupSource::Readmission`]).
+    ///
+    /// The node a home zone is named after founds it and never joins it: no
+    /// leader could fill the replica, which would stand where the lost store
+    /// stood. Every other node joins that zone, and founds nothing under an
+    /// id that names another node.
     #[allow(clippy::result_large_err)]
-    fn home_zone_refusal(
+    fn begin_refusal(
         &self,
         zone_id: &str,
         founds: bool,
+        source: SetupSource,
     ) -> Result<Option<String>, TransportError> {
-        let Some(owner) = contracts::home_zone_owner(zone_id) else {
+        if let Some(owner) = contracts::home_zone_owner(zone_id) {
+            match (owner == self.node_id, founds) {
+                (true, false) => {
+                    return Ok(Some(format!(
+                        "zone '{zone_id}' is this node's home zone, which it founds and does not \
+                         join"
+                    )))
+                }
+                (false, true) => {
+                    return Ok(Some(format!(
+                        "zone '{zone_id}' is the home zone of node {owner}, which founds it; \
+                         every other node joins it"
+                    )))
+                }
+                _ => {}
+            }
+        }
+        if !self.lost_store(zone_id)? {
             return Ok(None);
-        };
-        Ok(match (owner == self.node_id, founds) {
-            (false, false) => None,
-            (true, false) => Some(format!(
-                "zone '{zone_id}' is this node's home zone, which it founds and does not join"
+        }
+        Ok(match (founds, source) {
+            (true, _) => Some(format!(
+                "this node began '{zone_id}' under its node id and holds no store of it; a zone \
+                 is founded once, so it is not founded again under this id. A node that starts \
+                 over does so with an empty data directory, which gives it another id"
             )),
-            (false, true) => Some(format!(
-                "zone '{zone_id}' is the home zone of node {owner}, which founds it; every \
-                 other node joins it"
+            (false, SetupSource::Readmission(_)) => None,
+            (false, _) => Some(format!(
+                "this node began '{zone_id}' under its node id and holds no store of it; it \
+                 begins a replica again once the zone's leader has taken it out of the zone's \
+                 membership, which a join of the zone asks for"
             )),
-            (true, true) => self.home_founding_recorded(zone_id)?.then(|| {
-                format!(
-                    "this node founded '{zone_id}' and holds no store of it; a home zone is \
-                     founded once, so it is not founded again under this id"
-                )
-            }),
         })
     }
 
-    /// Whether the record beside this node's id names `zone_id` as the home
-    /// zone this installation founded.
+    /// Whether this node began a replica of `zone_id` under its node id and
+    /// holds none: the store is lost, or the node removed its replica while
+    /// the zone lives on.
+    ///
+    /// The root is each node's own and no other node holds a replica of it.
+    /// A zone with a recorded deletion ended for every member, and the
+    /// deletion decides what may begin under its id.
     #[allow(clippy::result_large_err)]
-    fn home_founding_recorded(&self, zone_id: &str) -> Result<bool, TransportError> {
-        crate::node_storage::founded_home_zone(&self.base_path)
-            .map(|founded| founded.as_deref() == Some(zone_id))
-            .map_err(|error| home_record_error(zone_id, error))
+    pub(crate) fn lost_store(&self, zone_id: &str) -> Result<bool, TransportError> {
+        if zone_id == contracts::ROOT_ZONE_ID
+            || self.hosted.contains(zone_id)
+            || self.replica_deletion(zone_id).is_some()
+        {
+            return Ok(false);
+        }
+        Ok(self.begun()?.contains(zone_id))
     }
 
-    /// Record that this installation founded its home zone, whose store is
-    /// open. The record follows the founding, so a process that stopped
-    /// between the two completes it when it next opens the store.
+    /// The zones whose store this node lost ([`Self::lost_store`]).
     #[allow(clippy::result_large_err)]
-    fn record_home_founding(&self, zone_id: &str) -> Result<(), TransportError> {
-        if contracts::home_zone_owner(zone_id) != Some(self.node_id)
-            || self.home_founding_recorded(zone_id)?
-        {
+    pub(crate) fn lost_stores(&self) -> Result<Vec<String>, TransportError> {
+        let begun: Vec<String> = self.begun()?.iter().cloned().collect();
+        let mut lost = Vec::new();
+        for zone in begun {
+            if self.lost_store(&zone)? {
+                lost.push(zone);
+            }
+        }
+        Ok(lost)
+    }
+
+    /// The zones begun under this node id; none for a registry that keeps
+    /// no record. A peer's message for a zone this node holds no replica of
+    /// asks for it, so the record is read from disk once and answered from
+    /// memory after that.
+    #[allow(clippy::result_large_err)]
+    fn begun(
+        &self,
+    ) -> Result<parking_lot::MappedMutexGuard<'_, std::collections::BTreeSet<String>>, TransportError>
+    {
+        let mut slot = self.begun.lock();
+        let begun = match slot.take() {
+            Some(begun) => begun,
+            None if !self.records_begun_zones() => Default::default(),
+            None => {
+                crate::node_storage::begun_zones(&self.base_path).map_err(begun_record_error)?
+            }
+        };
+        Ok(parking_lot::MutexGuard::map(slot, |slot| {
+            slot.insert(begun)
+        }))
+    }
+
+    /// Drop `zone_id` from the record of the zones begun under this node id.
+    /// A record that cannot be replaced keeps the entry, and the node then
+    /// begins nothing under the id: the removal goes on, and says so.
+    fn forget_begun(&self, zone_id: &str) {
+        if let Err(error) = self.update_begun(|begun| begun.remove(zone_id)) {
+            tracing::error!(
+                zone = %zone_id,
+                %error,
+                "the zone stays recorded as begun under this node id, so this node founds or \
+                 joins nothing under the id until the record is replaced"
+            );
+        }
+    }
+
+    /// Apply `change` to the record of the zones begun under this node id, and
+    /// replace the record when it says it changed something.
+    #[allow(clippy::result_large_err)]
+    fn update_begun(
+        &self,
+        change: impl FnOnce(&mut std::collections::BTreeSet<String>) -> bool,
+    ) -> Result<(), TransportError> {
+        if !self.records_begun_zones() {
             return Ok(());
         }
-        crate::node_storage::record_home_zone(&self.base_path, zone_id)
-            .map_err(|error| home_record_error(zone_id, error))
+        let mut begun = self.begun()?;
+        let mut replacement = begun.clone();
+        if change(&mut replacement) {
+            crate::node_storage::record_begun_zones(&self.base_path, &replacement)
+                .map_err(begun_record_error)?;
+            *begun = replacement;
+        }
+        Ok(())
     }
 
     /// Sweep catalogued replicas under the same per-zone ownership as setup and removal.
@@ -975,13 +1120,29 @@ impl ZoneRaftRegistry {
         // answered here, ahead of the wait for the zone's slot.
         let source = SetupSource::RaftMessage;
         let origin = Setup::Create(NewZone::Plain);
-        let refusal = self
-            .setup_refusal(zone_id, source, origin)
-            .or(self.home_zone_refusal(zone_id, false)?);
+        let mut refusal = self.setup_refusal(zone_id, source, origin);
+        if refusal.is_none() && !self.hosted.contains(zone_id) {
+            refusal = self.begin_refusal(zone_id, false, source)?;
+        }
         if let Some(refusal) = refusal {
             return Err(SetupError::Refused(refusal));
         }
         self.join_zone_as(zone_id, learner, runtime_handle, source)
+    }
+
+    /// Join a zone whose store this node lost. `left` is the answer of the
+    /// zone's leader once it had taken this node out of the zone's
+    /// membership.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn rejoin_zone(
+        &self,
+        zone_id: &str,
+        learner: bool,
+        left: LeftAt,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<ZoneConsensus<FullStateMachine>, TransportError> {
+        let source = SetupSource::Readmission(left);
+        Ok(self.join_zone_as(zone_id, learner, runtime_handle, source)?)
     }
 
     #[allow(clippy::result_large_err)]
@@ -1222,6 +1383,18 @@ impl ZoneRaftRegistry {
                 self.hosted.insert(zone_id);
             }
         }
+        // Every replica found here was begun under this node id: by a release
+        // that kept no record, or by a process that stopped before it wrote one.
+        self.update_begun(|begun| {
+            let recorded = begun.len();
+            begun.extend(
+                self.hosted
+                    .iter()
+                    .map(|zone| zone.key().clone())
+                    .filter(|zone| zone != contracts::ROOT_ZONE_ID),
+            );
+            begun.len() > recorded
+        })?;
         tracing::info!(
             hosted_zones = self.hosted.len(),
             base_path = %self.base_path.display(),
@@ -1395,7 +1568,8 @@ impl ZoneRaftRegistry {
         // founding, or by a join, which leaves the history to the zone's leader.
         let begins = matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id);
         if begins {
-            if let Some(refusal) = self.home_zone_refusal(zone_id, !config.skip_bootstrap)? {
+            let founds = !config.skip_bootstrap;
+            if let Some(refusal) = self.begin_refusal(zone_id, founds, source)? {
                 return Err(SetupError::Refused(refusal));
             }
         }
@@ -1427,7 +1601,10 @@ impl ZoneRaftRegistry {
                     .map_err(|e| TransportError::Connection(e.to_string()))?;
             }
         }
-        let found = |history: &RaftStorage| origin.found(history, &config, zone_id);
+        let found = |history: &RaftStorage| {
+            origin.found(history, &config, zone_id)?;
+            source.found(history)
+        };
         let mode = if begins {
             ReplicaOpen::CreateIfVacant(&found)
         } else {
@@ -1505,17 +1682,20 @@ impl ZoneRaftRegistry {
                 |e| TransportError::Connection(format!("Failed to create ZoneConsensus: {}", e)),
             )?;
 
-        // The founding record of this node's home zone follows the founding,
-        // and no step that rolls a new store back follows the record: every
-        // one of them is above. A store whose record could not be written is
-        // kept and catalogued, as it is when the process stops between the
-        // two, and the record is completed when the store is next opened.
-        // Rolled back, it could leave a record of a zone this node does not
-        // hold, which the node would never found again.
-        if !matches!(origin, Setup::Verify(..)) {
-            if let Err(error) = self.record_home_founding(zone_id) {
+        // The record that this node began the zone under its id follows the
+        // replica, and no step that rolls a new store back follows the record:
+        // every one of them is above. A store whose record could not be
+        // written is kept and catalogued, as it is when the process stops
+        // between the two, and the next start completes the record from the
+        // catalogue. Rolled back, it could leave a record of a zone this node
+        // never held, which the node would then refuse to found. The zone is
+        // catalogued ahead of its record: a recorded zone the catalogue lacks
+        // reads as a lost store, at every moment.
+        if begins && zone_id != contracts::ROOT_ZONE_ID {
+            self.hosted.insert(zone_id.to_string());
+            let recorded = self.update_begun(|begun| begun.insert(zone_id.to_owned()));
+            if let Err(error) = recorded {
                 persistence.commit();
-                self.hosted.insert(zone_id.to_string());
                 return Err(error.into());
             }
         }
@@ -1856,6 +2036,7 @@ impl ZoneRaftRegistry {
             zone_id: zone_id.to_string(),
         };
 
+        let local = matches!(removal, ReplicaRemoval::Local);
         if matches!(removal, ReplicaRemoval::LegacyGlobal) {
             self.check_legacy_global_removal(zone_id)?;
         }
@@ -1868,6 +2049,7 @@ impl ZoneRaftRegistry {
                     .insert(zone_id.to_owned(), ZoneOp::Retiring(target));
             }
             if !self.zones.contains_key(zone_id) {
+                self.forget_begun(zone_id);
                 ZonePersistence::cleanup_tombstoned(&self.base_path, zone_id)
                     .map_err(|error| TransportError::Connection(error.to_string()))?;
                 self.hosted.remove(zone_id);
@@ -1892,6 +2074,14 @@ impl ZoneRaftRegistry {
             (entry, lifetime)
         };
         let _removal_lifetime = removal_lifetime;
+        // Whether the removal leaves no member counting this node in the
+        // zone, so that the node may begin the zone anew under its id. Ahead
+        // of the tombstone: a process that stops between the two keeps the
+        // store, and its next start records the zone again.
+        let forgets = !local || entry.node.is_only_member();
+        if forgets {
+            self.forget_begun(zone_id);
+        }
 
         let ZoneEntry {
             resources,
@@ -1955,6 +2145,14 @@ impl ZoneRaftRegistry {
             }
             self.recently_removed.remove(zone_id);
             self.hosted.insert(zone_id.to_string());
+            // The replica stays, so it stays recorded. A record that cannot
+            // be replaced now is completed from the catalogue at the next
+            // start.
+            if forgets {
+                if let Err(error) = self.update_begun(|begun| begun.insert(zone_id.to_owned())) {
+                    tracing::warn!(zone = %zone_id, %error, "the kept replica is not recorded as begun");
+                }
+            }
             return Err(TransportError::Connection(format!(
                 "Failed to write tombstone for zone '{}': {}",
                 zone_id, e
@@ -2559,17 +2757,21 @@ mod tests {
         reg.shutdown().released().await;
     }
 
-    /// The founding record names a zone the node holds. A founding that fails
+    /// The record names the zones this node began. A founding that fails
     /// after its stores were laid down rolls them back and records nothing,
     /// so the node founds the zone when it is asked again.
     #[tokio::test]
-    async fn a_home_zone_whose_founding_failed_is_not_recorded() {
+    async fn a_zone_whose_founding_failed_is_not_recorded() {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().to_path_buf();
         let reg = ZoneRaftRegistry::new(base.clone(), 7);
         let handle = tokio::runtime::Handle::current();
         let own = contracts::home_zone_id(7);
-        let recorded = || crate::node_storage::founded_home_zone(&base).unwrap();
+        let recorded = || {
+            crate::node_storage::begun_zones(&base)
+                .unwrap()
+                .contains(&own)
+        };
 
         // The stores are opened first, and a configuration raft-rs refuses
         // ends the setup after them.
@@ -2592,12 +2794,122 @@ mod tests {
             failed.err()
         );
         assert!(!base.join(&own).exists(), "the stores were rolled back");
-        assert_eq!(recorded(), None);
+        assert!(!recorded());
 
         reg.create_zone(&own, &handle)
             .expect("the owner founds its home zone");
-        assert_eq!(recorded().as_deref(), Some(own.as_str()));
+        assert!(recorded());
         reg.shutdown().released().await;
+    }
+
+    /// A node that began a zone under its id and holds no store of it begins
+    /// no replica by a founding, by a join of its own or by a peer's message:
+    /// the zone's members may count what the lost replica held. It begins one
+    /// once the zone's leader has taken it out of the membership. A local
+    /// removal leaves the members counting the node, so the zone stays
+    /// recorded. A replica no leader reached held nothing, and a zone whose
+    /// only member removed it has no member left: the node then founds or
+    /// joins either as a zone it never held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_store_is_replaced_only_by_a_rejoin() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 7);
+        let handle = tokio::runtime::Handle::current();
+        reg.join_zone("books", true, &handle).unwrap();
+        assert!(!reg.lost_store("books").unwrap());
+        reg.remove_zone_for("books", ReplicaRemoval::Local)
+            .await
+            .unwrap();
+        reg.recently_removed.clear();
+        assert!(reg.lost_store("books").unwrap());
+
+        let refusal = |refused: Option<TransportError>| refused.map(|error| error.to_string());
+        let founded = refusal(reg.create_zone("books", &handle).err());
+        assert!(
+            founded
+                .as_deref()
+                .is_some_and(|why| why.contains("is founded once")),
+            "{founded:?}"
+        );
+        let joined = refusal(reg.join_zone("books", true, &handle).err());
+        assert!(
+            joined
+                .as_deref()
+                .is_some_and(|why| why.contains("out of the zone's membership")),
+            "{joined:?}"
+        );
+        let messaged = reg.join_zone_from_ingress("books", true, &handle);
+        assert!(
+            matches!(&messaged, Err(SetupError::Refused(why)) if why.contains("out of the zone's membership")),
+            "{:?}",
+            messaged.err()
+        );
+        assert!(!base.join("books").exists(), "no replica was laid down");
+
+        assert_eq!(reg.lost_stores().unwrap(), ["books"]);
+
+        // The replica starts in the term the leader reported, its vote of
+        // that term given: it may have voted in every term up to it.
+        let left = LeftAt { term: 7, leader: 9 };
+        let rejoined = reg
+            .rejoin_zone("books", true, left, &handle)
+            .expect("a node the leader took out of the zone begins its replica");
+        assert_eq!(rejoined.term(), 7);
+        drop(rejoined);
+        assert!(reg.hosts("books") && !reg.lost_store("books").unwrap());
+        assert!(reg.lost_stores().unwrap().is_empty());
+
+        reg.remove_zone_for("books", ReplicaRemoval::Unadmitted)
+            .await
+            .unwrap();
+        reg.recently_removed.clear();
+        assert!(!reg.lost_store("books").unwrap());
+        reg.create_zone("books", &handle)
+            .expect("a zone this node holds nothing of is founded");
+        reg.remove_zone_for("books", ReplicaRemoval::Local)
+            .await
+            .unwrap();
+        reg.recently_removed.clear();
+        assert!(!reg.lost_store("books").unwrap());
+        reg.create_zone("books", &handle)
+            .expect("a zone its only member removed is founded again");
+        reg.shutdown().released().await;
+    }
+
+    /// A node the leader took out of a zone kept no record of the votes it
+    /// gave there. Its new replica starts in the term the leader reported
+    /// with its vote of that term given to that leader, so it grants none in
+    /// a term it may have voted in, and it holds nothing else: the zone's
+    /// leader supplies its membership and entries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_readmitted_replica_starts_in_the_term_it_left_at_with_its_vote_given() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 7);
+        let handle = tokio::runtime::Handle::current();
+        reg.join_zone("books", true, &handle).unwrap();
+        reg.remove_zone_for("books", ReplicaRemoval::Local)
+            .await
+            .unwrap();
+        let left = LeftAt { term: 7, leader: 9 };
+        let rejoined = reg.rejoin_zone("books", true, left, &handle).unwrap();
+        assert!(rejoined.voters().is_empty());
+        assert_eq!(rejoined.last_index(), 0);
+        drop(rejoined);
+        reg.shutdown().released().await;
+        drop(reg);
+
+        let stored = RaftStorage::inspect(&ZonePersistence::history_dir(&base.join("books")))
+            .unwrap()
+            .state;
+        assert_eq!(
+            (stored.hard_state.term, stored.hard_state.vote),
+            (7, 9),
+            "the term and the vote the replica starts with"
+        );
+        assert_eq!(stored.hard_state.commit, 0);
+        assert!(stored.conf_state.voters.is_empty() && stored.conf_state.learners.is_empty());
     }
 
     /// A node can set a replica up before it has read the zone's deletion.

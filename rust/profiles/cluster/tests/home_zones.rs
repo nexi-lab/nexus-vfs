@@ -7,8 +7,9 @@
 //! after it started, ask an owner again after a join that stopped half way,
 //! stay ready while another owner is away, keep writing its zone while the
 //! link to every other member is down, come back from a lost data directory
-//! as another node with another zone, and leave the id of a zone whose store
-//! alone was lost as it is, whoever asks for it. Four journeys run the
+//! as another node with another zone, leave the id of a zone whose store
+//! alone was lost as it is, whoever asks for it, and take another member's
+//! zone again after losing its replica of it. Four journeys run the
 //! released daemon: one moves a cluster to this build one node at a time, one
 //! opens a root whose mounts wait for their operator, and two meet what a node
 //! that went back to it brings forward, home zones it remembers and a second
@@ -46,7 +47,10 @@ const OWN_UNSETTLED: &str = "home zone of this node not settled, it is tried aga
 /// has yet to enroll.
 const ROOT_AWAITS_ENROLLMENT: &str = "requires parent enrollment";
 /// Why, when the node founded its home zone and holds no store of it.
-const STORE_LOST: &str = "holds no store of it; a home zone is founded once";
+const STORE_LOST: &str = "holds no store of it; a zone is founded once";
+/// What a node logs when it begins a replica again after the loss of one: the
+/// zone's leader has taken it out of the membership, and it joins anew.
+const JOINS_ANEW: &str = "the leader took the node out of the zone's membership";
 /// What a node logs the first time another member's home zone does not settle.
 const OTHER_UNSETTLED: &str = "home zone not settled, it is tried again";
 /// What a member is answered when it addresses a home zone's owner that holds
@@ -701,6 +705,44 @@ async fn a_lost_home_zone_is_not_founded_again_by_declaring_it() {
         !store.exists(),
         "no home zone is founded again under the id"
     );
+}
+
+/// A member that lost its replica of another node's home zone, and kept its
+/// node id, holds the zone again without an operator: its pass has the owner
+/// take the member out of the zone and joins anew, so what the zone held
+/// reaches the member though its owner writes nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_lost_its_replica_of_a_home_zone_takes_it_again_from_its_owner() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    let home = founder.home();
+    let notes = format!("{}/notes.txt", contracts::home_path(founder.id()));
+    write_when_led(&founder, &notes, b"from the founder").await;
+    let mut at_second = second.vfs().await;
+    await_replicated(&mut at_second, &notes, "", BUDGET).await;
+    drop(at_second);
+    s.stop().await;
+    let store = Path::new(&second.data).join(&home);
+    std::fs::remove_dir_all(&store).expect("remove the replica of the founder's home zone");
+
+    let mut s = second.serve().await;
+    s.wait_for_log(JOINS_ANEW, BUDGET)
+        .await
+        .expect("the member joins the owner's zone anew");
+    await_members(&second, &home, founder.id(), &[second.id()]).await;
+    await_members(&founder, &home, founder.id(), &[second.id()]).await;
+    let mut at_second = second.vfs().await;
+    await_replicated(&mut at_second, &notes, "", BUDGET).await;
+    assert_eq!(
+        at_second.stat_zone(&notes, "").await,
+        Some(home),
+        "the zone of {notes} at the member that lost its replica"
+    );
+    assert!(store.exists(), "the member holds a replica again");
+    drop((f, s));
 }
 
 /// A join that stopped before the owner answered leaves a replica that names

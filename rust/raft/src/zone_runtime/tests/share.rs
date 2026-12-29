@@ -119,6 +119,13 @@ fn sharing_a_subtree_requires_a_reference_for_each_nested_mount() {
     backend.zm.shutdown();
     drop(backend);
     // A new physical target with the old name cannot satisfy the original source grant.
+    // This node began `books` and founds no second zone under the id, so the
+    // namesake is one an operator installs after taking the zone out of the
+    // node's record of the zones it began.
+    let record = crate::node_storage::host_directory(home.path())
+        .unwrap()
+        .join(crate::node_storage::ZONES_FILE);
+    std::fs::remove_file(record).unwrap();
     let backend = open(&["original", "shared"]);
     let other = backend
         .zm

@@ -1771,11 +1771,95 @@ pub enum JoinRound {
     },
 }
 
-/// One JoinZone round: ask each of `endpoints` in turn, following a
-/// follower's redirect to its leader once, until a leader admits
+/// What a member answered a request that only the zone's leader carries out.
+enum LeaderAnswer<T, D> {
+    /// The leader carried the request out.
+    Done(T),
+    /// This member did not. `leader` is where it says the leader is, and
+    /// `detail` what else its answer tells the caller.
+    Declined {
+        reason: String,
+        leader: Option<String>,
+        detail: Option<D>,
+    },
+}
+
+/// Put one request to the leader of `zone_id`: ask each of `endpoints` in
+/// turn, following a follower's redirect to its leader once, until a leader
+/// carries the request out, and return that leader's endpoint with its
+/// answer. Otherwise
+/// return what each endpoint answered, in the order asked, with the last
+/// detail a member gave: a member that does not hold the zone says so, and
+/// its answer must not stand for the member that does. Each endpoint and
+/// redirect reads the current credentials.
+async fn ask_zone_leader<T, D, Asked>(
+    endpoints: impl IntoIterator<Item = String>,
+    zone_id: &str,
+    request: &'static str,
+    credentials: &lib::transport_primitives::SharedTlsConfig,
+    ask: impl Fn(String, Option<super::TlsConfig>) -> Asked,
+) -> std::result::Result<(String, T), (String, Option<D>)>
+where
+    Asked: std::future::Future<Output = Result<LeaderAnswer<T, D>>>,
+{
+    let mut refusals = Vec::new();
+    let mut last_detail = None;
+    for seed in endpoints {
+        let mut endpoint = seed;
+        let mut redirected = false;
+        loop {
+            let snapshot = credentials.snapshot();
+            let tls = match snapshot.config() {
+                Ok(tls) => tls.cloned(),
+                Err(error) => return Err((error.to_owned(), last_detail)),
+            };
+            match ask(endpoint.clone(), tls).await {
+                Ok(LeaderAnswer::Done(answer)) => return Ok((endpoint, answer)),
+                Ok(LeaderAnswer::Declined {
+                    reason,
+                    leader,
+                    detail,
+                }) => {
+                    if let Some(leader) = leader
+                        .filter(|leader| !redirected && !leader.is_empty() && *leader != endpoint)
+                    {
+                        tracing::info!(
+                            from = %endpoint,
+                            to = %leader,
+                            zone = %zone_id,
+                            "{request} redirect to leader",
+                        );
+                        endpoint = leader;
+                        redirected = true;
+                        continue;
+                    }
+                    if detail.is_some() {
+                        last_detail = detail;
+                    }
+                    refusals.push(format!("{endpoint}: {reason}"));
+                }
+                Err(error) => refusals.push(format!("{endpoint}: {error}")),
+            }
+            tracing::debug!(
+                zone = %zone_id,
+                error = refusals.last().map(String::as_str),
+                "{request} not carried out; next endpoint",
+            );
+            break;
+        }
+    }
+    let refusals = if refusals.is_empty() {
+        String::from("no endpoint to ask for the zone's leader")
+    } else {
+        refusals.join("; ")
+    };
+    Err((refusals, last_detail))
+}
+
+/// One JoinZone round: ask the zone's leader, through `endpoints`, to admit
 /// `node_id` (advertising `node_address`). The one round data nodes and
 /// witnesses run; the replica they host and the retry policy around the
-/// round are theirs. Each endpoint and redirect reads the current credentials.
+/// round are theirs.
 pub async fn join_zone_round(
     endpoints: impl IntoIterator<Item = String>,
     zone_id: &str,
@@ -1785,73 +1869,99 @@ pub async fn join_zone_round(
     credentials: &lib::transport_primitives::SharedTlsConfig,
     timeout_secs: u64,
 ) -> JoinRound {
-    let mut refusals = Vec::new();
-    let mut catching_up = None;
-    for seed in endpoints {
-        let mut endpoint = seed;
-        let mut redirected = false;
-        loop {
-            let snapshot = credentials.snapshot();
-            let tls = match snapshot.config() {
-                Ok(tls) => tls.cloned(),
-                Err(error) => {
-                    return JoinRound::Refused {
-                        refusals: error.to_owned(),
-                        catching_up,
-                    };
-                }
-            };
-            match call_join_zone_rpc(
-                &endpoint,
-                zone_id,
-                node_id,
-                node_address,
-                as_learner,
-                tls,
-                timeout_secs,
-            )
-            .await
-            {
-                Ok(result) if result.success => return JoinRound::Admitted { endpoint },
-                Ok(result) => {
-                    if let Some(leader) = result
-                        .leader_address
-                        .filter(|leader| !redirected && !leader.is_empty() && *leader != endpoint)
-                    {
-                        tracing::info!(
-                            from = %endpoint,
-                            to = %leader,
-                            zone = %zone_id,
-                            "JoinZone redirect to leader",
-                        );
-                        endpoint = leader;
-                        redirected = true;
-                        continue;
-                    }
-                    if result.catching_up {
-                        catching_up = Some((result.commit_index, result.applied_index));
-                    }
-                    refusals.push(format!("{endpoint}: {}", result.error.unwrap_or_default()));
-                }
-                Err(error) => refusals.push(format!("{endpoint}: {error}")),
+    let ask = move |endpoint: String, tls| async move {
+        let result = call_join_zone_rpc(
+            &endpoint,
+            zone_id,
+            node_id,
+            node_address,
+            as_learner,
+            tls,
+            timeout_secs,
+        )
+        .await?;
+        Ok::<LeaderAnswer<(), (u64, u64)>, TransportError>(if result.success {
+            LeaderAnswer::Done(())
+        } else {
+            LeaderAnswer::Declined {
+                reason: result.error.unwrap_or_default(),
+                leader: result.leader_address,
+                detail: result
+                    .catching_up
+                    .then_some((result.commit_index, result.applied_index)),
             }
-            tracing::debug!(
-                zone = %zone_id,
-                error = refusals.last().map(String::as_str),
-                "JoinZone not admitted; next endpoint"
-            );
-            break;
-        }
-    }
-    let refusals = if refusals.is_empty() {
-        String::from("no endpoint to request membership from")
-    } else {
-        refusals.join("; ")
+        })
     };
-    JoinRound::Refused {
-        refusals,
-        catching_up,
+    match ask_zone_leader(endpoints, zone_id, "JoinZone", credentials, ask).await {
+        Ok((endpoint, ())) => JoinRound::Admitted { endpoint },
+        Err((refusals, catching_up)) => JoinRound::Refused {
+            refusals,
+            catching_up,
+        },
     }
+}
+
+/// What the leader of a zone reported once it had taken a node out of the
+/// zone's membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftZone {
+    /// The leader that committed the removal.
+    pub endpoint: String,
+    /// The term that leader had reached after the removal.
+    pub term: u64,
+    /// That leader's node id.
+    pub leader: u64,
+}
+
+/// One round that takes `node_id` out of the membership of `zone_id`: ask
+/// the zone's leader, through `endpoints`, to commit the removal, and then
+/// for the term it has reached. The removal ends the vote of `node_id`, if
+/// it had one, and the replication progress the leader kept for its replica,
+/// so a member admitted under the id afterwards is replicated to from the
+/// start. The term bounds the terms in which the removed member may have
+/// voted. A zone that does not name the node answers as one that removed it.
+pub async fn leave_zone_round(
+    endpoints: impl IntoIterator<Item = String>,
+    zone_id: &str,
+    node_id: u64,
+    credentials: &lib::transport_primitives::SharedTlsConfig,
+    timeout_secs: u64,
+) -> std::result::Result<LeftZone, String> {
+    let ask = move |endpoint: String, tls: Option<super::TlsConfig>| async move {
+        let result =
+            call_remove_voter_rpc(&endpoint, zone_id, node_id, tls.clone(), timeout_secs).await?;
+        if !result.success {
+            return Ok::<LeaderAnswer<(u64, u64), ()>, TransportError>(LeaderAnswer::Declined {
+                reason: result.error.unwrap_or_default(),
+                leader: result.leader_address,
+                detail: None,
+            });
+        }
+        let info = connect_zone_api(&endpoint, tls, timeout_secs, "GetClusterInfo")
+            .await?
+            .get_cluster_info(GetClusterInfoRequest {
+                zone_id: zone_id.to_string(),
+            })
+            .await
+            .map_err(|e| TransportError::Rpc(format!("GetClusterInfo RPC failed: {e}")))?
+            .into_inner();
+        if info.term == 0 || info.node_id == 0 {
+            return Err(TransportError::Rpc(format!(
+                "the member that removed node {node_id} from '{zone_id}' reports term {} as \
+                 node {}",
+                info.term, info.node_id
+            )));
+        }
+        Ok(LeaderAnswer::Done((info.term, info.node_id)))
+    };
+    ask_zone_leader(endpoints, zone_id, "RemoveVoter", credentials, ask)
+        .await
+        .map(|(endpoint, (term, leader))| LeftZone {
+            endpoint,
+            term,
+            leader,
+        })
+        .map_err(|(refusals, _)| refusals)
 }
 
 /// One federation zone reported by [`call_discover_zones_rpc`] —
