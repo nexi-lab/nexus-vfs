@@ -33,6 +33,7 @@ jobs:
           .github/scripts/named-tests.sh \
             retained_replay_precedes_expiry_and_loss_never_becomes_a_new_write \
             trial_ring_rollback_snapshot_and_unkeyed_gaps_preserve_the_fence \
+            never_admit_a_trial_write_into_an_unmarked_legacy_history \
             repeated_rollovers_bound_the_physical_receipts_and_refuse_incomplete_state \
             lost_reply_replays_offset_across_reopen_trim_and_snapshot \
             -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- --test-threads=1

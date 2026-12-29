@@ -138,7 +138,9 @@ fn exercise(
         request: id,
         data: data.to_vec(),
     };
-    let result = sm.execute_metadata_in_txn(tail + 1, &txn, &command).unwrap();
+    let result = sm
+        .execute_metadata_in_txn(tail + 1, &txn, &command)
+        .unwrap();
     assert!(matches!(result, CommandResult::Value(v) if v == tail.to_be_bytes()));
     if abort {
         txn.abort().unwrap();
@@ -227,6 +229,28 @@ fn trial_ring_rollback_snapshot_and_unkeyed_gaps_preserve_the_fence() {
     assert_eq!(put(&restored, &p, ticket(5, 4)), Outcome::Fresh(5));
     assert_eq!(put(&restored, &p, ticket(2, 1)), Outcome::ExpiredUnknown);
     assert_eq!(restored.stream_tail(&p).unwrap(), 6);
+}
+
+#[test]
+fn never_admit_a_trial_write_into_an_unmarked_legacy_history() {
+    let store = RedbStore::open_temporary().unwrap();
+    let mut sm = FullStateMachine::new(&store).unwrap();
+    let p = wal_stream_prefix("/window");
+    let legacy = Command::AppendStreamOnce {
+        stream_prefix: p.clone(),
+        request: [7; 32],
+        data: b"legacy".to_vec(),
+    };
+    assert!(matches!(
+        sm.apply(1, &legacy).unwrap(),
+        CommandResult::Value(_)
+    ));
+    assert_eq!(put(&sm, &p, ticket(1, 1)), Outcome::MissingIndex);
+    assert_eq!(sm.stream_tail(&p).unwrap(), 1);
+    assert!(matches!(
+        sm.apply(2, &legacy).unwrap(),
+        CommandResult::StreamReplay(0)
+    ));
 }
 
 #[test]
