@@ -7,6 +7,8 @@ use std::{
 
 pub(crate) const ID_FILE: &str = ".node_id";
 pub(crate) const HOST: &str = ".node-state";
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) const HOME_ZONE_FILE: &str = ".home_zone";
 const MANAGED: &[u8] = b"NEXUS-NODE-LAYOUT-1\n";
 
 fn stored_id(path: &Path, record: &[u8]) -> io::Result<u64> {
@@ -86,6 +88,38 @@ pub(crate) fn initialize_private(root: &Path) -> io::Result<u64> {
     Ok(node_id)
 }
 
+/// The home zone this installation founded, if it founded one.
+///
+/// The record lies beside the node id the zone is named after and lasts as
+/// long as that id: an installation that lost both mints another id and
+/// founds another zone. It is what tells a home zone that was never founded
+/// from one whose store is gone.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn founded_home_zone(root: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(host_directory(root)?.join(HOME_ZONE_FILE)) {
+        Ok(zone) => Ok(Some(zone.trim_end().to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Record that this installation founded `zone` as its home zone.
+#[cfg(all(feature = "grpc", has_protos))]
+pub(crate) fn record_home_zone(root: &Path, zone: &str) -> io::Result<()> {
+    use std::io::Write;
+
+    let host = host_directory(root)?;
+    let mut staged = tempfile::NamedTempFile::new_in(&host)?;
+    writeln!(staged, "{zone}")?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(host.join(HOME_ZONE_FILE))
+        .map_err(|e| e.error)?;
+    #[cfg(unix)]
+    lib::file_durability::sync_directory(&host)?;
+    Ok(())
+}
+
 /// Validate an explicit serving root for an installed managed node.
 pub fn validate_serving_root(home: &Path, mount: &Path) -> io::Result<()> {
     crate::node_mount::validate(home, None, mount)
@@ -94,4 +128,31 @@ pub fn validate_serving_root(home: &Path, mount: &Path) -> io::Result<()> {
 /// The host directory is outside the replica catalog.
 pub fn is_host_entry(root: &Path, name: &std::ffi::OsStr) -> io::Result<bool> {
     Ok(name == HOST && host_directory(root)? != root)
+}
+
+#[cfg(all(test, feature = "grpc", has_protos))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_founding_record_of_a_home_zone_lies_beside_the_node_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let flat = dir.path().join("flat");
+        fs::create_dir(&flat).unwrap();
+        crate::distributed_coordinator::read_or_mint_node_id(flat.to_str().unwrap()).unwrap();
+        let managed = dir.path().join("managed");
+        fs::create_dir(&managed).unwrap();
+        initialize_private(&managed).unwrap();
+
+        for (root, beside_the_id) in [(&flat, flat.clone()), (&managed, managed.join(HOST))] {
+            assert!(beside_the_id.join(ID_FILE).is_file());
+            assert_eq!(founded_home_zone(root).unwrap(), None);
+            record_home_zone(root, "home-7").unwrap();
+            assert_eq!(founded_home_zone(root).unwrap().as_deref(), Some("home-7"));
+            assert_eq!(
+                fs::read(beside_the_id.join(HOME_ZONE_FILE)).unwrap(),
+                b"home-7\n"
+            );
+        }
+    }
 }

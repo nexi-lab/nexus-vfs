@@ -71,7 +71,7 @@ impl StorageActivationView {
         self.protocol == RaftMessageProtocol::Legacy
             && !self.configuration.voters.contains(&id)
             && join_as_learner.unwrap_or_else(|| self.configuration.learners.contains(&id))
-            && contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, zone).is_ok()
+            && contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, zone).is_ok()
     }
 
     /// Include every configured member, including learners and witnesses.

@@ -43,6 +43,7 @@ mod federation_mounts;
 mod file_backup;
 mod file_zone;
 mod founder_mounts;
+mod home_zones;
 mod mount_recovery;
 mod replica_recovery;
 mod zone_inspection;
@@ -3349,6 +3350,18 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         );
     }
 
+    // Home zones: this node's own is founded and mounted here, ahead of
+    // readiness, so a node whose root takes the mount serves its home path
+    // from the first request. A root that takes no mount for now does not
+    // hold the boot: the pass started below settles this node's zone and the
+    // other members', at any time after boot. Only where a control zone
+    // exists: its members are the nodes to follow.
+    let mut home_zones =
+        (!common.no_tls).then(|| home_zones::HomeZones::new(Arc::clone(&zm), self_address.clone()));
+    if let Some(home) = &mut home_zones {
+        home.settle_own().await;
+    }
+
     // Auth-key store (Control-Plane HAL §3.B.3) + the cache eviction that
     // makes a revocation take effect without waiting out a TTL.
     //
@@ -3958,6 +3971,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         tokio::spawn(renewal.run())
     });
 
+    let home_zones_handle = home_zones.map(|home| tokio::spawn(home.run()));
+
     // R12 runtime self-heal: re-run the deletion purge on a timer. The
     // boot sweep only sees the LOCAL control-zone replica; a node whose
     // replica was behind at boot can have resumed a deleted zone in that
@@ -3988,6 +4003,9 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     topology_handle.abort();
     sweep_handle.abort();
     if let Some(handle) = renewal_handle {
+        handle.abort();
+    }
+    if let Some(handle) = home_zones_handle {
         handle.abort();
     }
 
@@ -4231,9 +4249,12 @@ async fn reconcile_federation_from_peers(
     peers: Vec<NodeAddress>,
     intent: &[nexus_raft::identity::IdentityZone],
 ) -> Result<usize> {
+    // The zones this node chose narrow what it takes from a publication. The
+    // root and the home zones it holds by rule are no choice: a node that
+    // holds nothing else takes what its seeds publish.
     let selected: Vec<_> = intent
         .iter()
-        .filter(|zone| zone.zone_id != contracts::ROOT_ZONE_ID)
+        .filter(|zone| nexus_raft::identity::selects_membership(&zone.zone_id))
         .map(|zone| zone.zone_id.clone())
         .collect();
     let scope = (!selected.is_empty()).then_some(selected.as_slice());

@@ -10,10 +10,11 @@
     "that there is now exactly one place to change it.",
     "",
     "Reserved ids are listed by the constant that owns them, not by value:",
-    "rust/contracts/src/constants.rs is the SSOT for what those strings are."
+    "rust/contracts/src/constants.rs is the SSOT for what those strings are.",
+    "A reserved family is listed the same way, by the constant its ids begin with."
   ],
   "$id": "urn:sudo:nexus-vfs:zone-id:v1",
-  "version": 2,
+  "version": 3,
   "length": {
     "min": 3,
     "max": 63,
@@ -33,12 +34,20 @@
       "ROOT_ZONE_ID",
       "CONTROL_ZONE_ID"
     ],
-    "why": "Tenant-creatable ids must not collide with zones the kernel owns. CONTROL_ZONE_ID is additionally unspellable under the charset rule above, which is deliberate; ROOT_ZONE_ID is not, so it needs this list."
+    "why": "Tenant-creatable ids must not collide with zones the kernel owns. CONTROL_ZONE_ID is additionally unspellable under the charset rule above, which is deliberate; ROOT_ZONE_ID is not, so it needs this list.",
+    "numbered_prefix_constants": [
+      "HOME_ZONE_ID_PREFIX"
+    ],
+    "numbered_why": "Every id that is one of these prefixes followed by decimal digits alone belongs to a family a node derives: the id of its home zone from its node id. A zone is founded once per id, so an id of the family is never chosen. The whole lexical family is reserved, the spellings no node derives included, so nothing that reads like a derived id can be created."
   },
   "purposes": {
     "tenant_create": {
       "rules": "format_and_reserved",
-      "why": "Admission for new tenant/data zones applies every format rule and rejects kernel-owned ids."
+      "why": "Admission where an id is chosen for a new zone applies every format rule and rejects kernel-owned ids and the reserved numbered families."
+    },
+    "data_zone": {
+      "rules": "format_and_not_kernel_owned",
+      "why": "A zone that holds data, whoever chose or derived its id: what a path that serves data zones alone asks. It admits the reserved numbered families and grants no create authority."
     },
     "system": {
       "rules": "format_or_reserved",

@@ -199,7 +199,7 @@ impl PairDescription {
         if wire.version != PAIR_CONTRACT_VERSION {
             return Err(invalid("unsupported pair description version"));
         }
-        contracts::validate_zone_id_for(contracts::ZoneIdUse::TenantCreate, &wire.replicated_zone)
+        contracts::validate_zone_id_for(contracts::ZoneIdUse::DataZone, &wire.replicated_zone)
             .map_err(invalid)?;
         let pair = ConversationAddress::new(
             wire.space.clone(),

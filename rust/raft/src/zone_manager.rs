@@ -2649,6 +2649,67 @@ mod tests {
         (zm, dir)
     }
 
+    /// A node id has one home zone founding, whichever caller asks for it. Its
+    /// record lies outside the zone's store, so a store that is gone is told
+    /// from a zone that never was. The record follows the founding: a process
+    /// that stopped between the two holds the zone without it, and completes
+    /// it when it next opens the store.
+    #[test]
+    fn a_home_zone_is_founded_once_and_its_lost_store_is_not_replaced() {
+        use crate::node_storage::{founded_home_zone, HOME_ZONE_FILE};
+
+        let zone = contracts::home_zone_id(7);
+        for stopped_before_the_record in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let path = dir.path().to_str().expect("utf-8").to_string();
+            let manager = || {
+                ZoneManager::with_node_id("h1", 7, &path, vec![], "127.0.0.1:0", None, None, None)
+                    .expect("zone manager")
+            };
+            let recorded = || founded_home_zone(dir.path()).expect("read the record");
+            let founder = manager();
+            assert_eq!(recorded(), None);
+            founder.found_federation_zone(&zone).expect("the founding");
+            assert_eq!(recorded().as_deref(), Some(&*zone));
+            founder
+                .found_federation_zone(&zone)
+                .expect("a held home zone stays");
+            let other = contracts::home_zone_id(8);
+            let refused = founder
+                .found_federation_zone(&other)
+                .err()
+                .expect("a node founds no home zone but its own")
+                .to_string();
+            assert!(refused.contains("which founds it"), "{refused}");
+            assert!(founder.hosts_zone(&zone) && !founder.hosts_zone(&other));
+            founder.shutdown();
+            drop(founder);
+            if stopped_before_the_record {
+                std::fs::remove_file(dir.path().join(HOME_ZONE_FILE)).expect("lose the record");
+            }
+
+            let restarted = manager();
+            restarted
+                .found_federation_zone(&zone)
+                .expect("a home zone held after a restart stays");
+            assert_eq!(recorded().as_deref(), Some(&*zone));
+            restarted.shutdown();
+            drop(restarted);
+
+            std::fs::remove_dir_all(dir.path().join(&zone)).expect("lose the store");
+            let bereft = manager();
+            let refused = bereft
+                .found_federation_zone(&zone)
+                .err()
+                .expect("a founded home zone is not founded again")
+                .to_string();
+            assert!(refused.contains("is founded once"), "{refused}");
+            assert!(!bereft.hosts_zone(&zone));
+            assert!(!dir.path().join(&zone).exists(), "no store was laid down");
+            bereft.shutdown();
+        }
+    }
+
     #[test]
     fn data_zone_genesis_preserves_the_original_format_across_reopen() {
         fn target(zone: Arc<ZoneHandle>) -> Option<[u8; 16]> {

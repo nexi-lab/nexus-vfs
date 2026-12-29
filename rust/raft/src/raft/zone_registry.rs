@@ -105,6 +105,10 @@ pub(crate) fn deleted_zone_recreate_forced() -> bool {
     std::env::var_os(contracts::env::FORCE_DELETED_ZONE_RECREATE).is_some()
 }
 
+fn home_record_error(zone_id: &str, error: std::io::Error) -> TransportError {
+    TransportError::Connection(format!("founding record of '{zone_id}': {error}"))
+}
+
 /// How long resuming a persisted zone waits for its state machine to apply
 /// what its log already says is committed.
 ///
@@ -739,6 +743,67 @@ impl ZoneRaftRegistry {
             .then(|| format!("zone '{zone_id}' was recently removed on this node"))
     }
 
+    /// Why this node begins no replica of the home zone `zone_id` this way:
+    /// by a founding (`founds`), or by a join.
+    ///
+    /// The node a home zone is named after founds it, once. Raft has one
+    /// founding per zone id, and the other members hold replicas of the
+    /// history this id was founded with, so a node whose record names a zone
+    /// it holds no store of has lost that store and founds nothing under the
+    /// id. That node never joins the zone either: no leader could fill the
+    /// replica, which would stand where the lost store stood. Every other
+    /// node joins the zone, and founds nothing under an id that names another
+    /// node.
+    #[allow(clippy::result_large_err)]
+    fn home_zone_refusal(
+        &self,
+        zone_id: &str,
+        founds: bool,
+    ) -> Result<Option<String>, TransportError> {
+        let Some(owner) = contracts::home_zone_owner(zone_id) else {
+            return Ok(None);
+        };
+        Ok(match (owner == self.node_id, founds) {
+            (false, false) => None,
+            (true, false) => Some(format!(
+                "zone '{zone_id}' is this node's home zone, which it founds and does not join"
+            )),
+            (false, true) => Some(format!(
+                "zone '{zone_id}' is the home zone of node {owner}, which founds it; every \
+                 other node joins it"
+            )),
+            (true, true) => self.home_founding_recorded(zone_id)?.then(|| {
+                format!(
+                    "this node founded '{zone_id}' and holds no store of it; a home zone is \
+                     founded once, so it is not founded again under this id"
+                )
+            }),
+        })
+    }
+
+    /// Whether the record beside this node's id names `zone_id` as the home
+    /// zone this installation founded.
+    #[allow(clippy::result_large_err)]
+    fn home_founding_recorded(&self, zone_id: &str) -> Result<bool, TransportError> {
+        crate::node_storage::founded_home_zone(&self.base_path)
+            .map(|founded| founded.as_deref() == Some(zone_id))
+            .map_err(|error| home_record_error(zone_id, error))
+    }
+
+    /// Record that this installation founded its home zone, whose store is
+    /// open. The record follows the founding, so a process that stopped
+    /// between the two completes it when it next opens the store.
+    #[allow(clippy::result_large_err)]
+    fn record_home_founding(&self, zone_id: &str) -> Result<(), TransportError> {
+        if contracts::home_zone_owner(zone_id) != Some(self.node_id)
+            || self.home_founding_recorded(zone_id)?
+        {
+            return Ok(());
+        }
+        crate::node_storage::record_home_zone(&self.base_path, zone_id)
+            .map_err(|error| home_record_error(zone_id, error))
+    }
+
     /// Sweep catalogued replicas under the same per-zone ownership as setup and removal.
     pub fn purge_deleted_zones(&self, rt: &tokio::runtime::Handle) {
         let hosted: Vec<_> = self
@@ -910,7 +975,10 @@ impl ZoneRaftRegistry {
         // answered here, ahead of the wait for the zone's slot.
         let source = SetupSource::RaftMessage;
         let origin = Setup::Create(NewZone::Plain);
-        if let Some(refusal) = self.setup_refusal(zone_id, source, origin) {
+        let refusal = self
+            .setup_refusal(zone_id, source, origin)
+            .or(self.home_zone_refusal(zone_id, false)?);
+        if let Some(refusal) = refusal {
             return Err(SetupError::Refused(refusal));
         }
         self.join_zone_as(zone_id, learner, runtime_handle, source)
@@ -1323,6 +1391,14 @@ impl ZoneRaftRegistry {
             return Err(SetupError::Refused(refusal));
         }
         let refounds = source.refounds(origin);
+        // A replica begins here when the node holds none of the zone: by a
+        // founding, or by a join, which leaves the history to the zone's leader.
+        let begins = matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id);
+        if begins {
+            if let Some(refusal) = self.home_zone_refusal(zone_id, !config.skip_bootstrap)? {
+                return Err(SetupError::Refused(refusal));
+            }
+        }
 
         let publication = self.shutdown_tasks.read().unwrap();
         if self.closed.load(Ordering::Acquire) {
@@ -1352,7 +1428,7 @@ impl ZoneRaftRegistry {
             }
         }
         let found = |history: &RaftStorage| origin.found(history, &config, zone_id);
-        let mode = if matches!(origin, Setup::Create(_)) && !self.hosted.contains(zone_id) {
+        let mode = if begins {
             ReplicaOpen::CreateIfVacant(&found)
         } else {
             ReplicaOpen::Existing
@@ -1429,9 +1505,27 @@ impl ZoneRaftRegistry {
                 |e| TransportError::Connection(format!("Failed to create ZoneConsensus: {}", e)),
             )?;
 
+        // The founding record of this node's home zone follows the founding,
+        // and no step that rolls a new store back follows the record: every
+        // one of them is above. A store whose record could not be written is
+        // kept and catalogued, as it is when the process stops between the
+        // two, and the record is completed when the store is next opened.
+        // Rolled back, it could leave a record of a zone this node does not
+        // hold, which the node would never found again.
+        if !matches!(origin, Setup::Verify(..)) {
+            if let Err(error) = self.record_home_founding(zone_id) {
+                persistence.commit();
+                self.hosted.insert(zone_id.to_string());
+                return Err(error.into());
+            }
+        }
+
         // Record the DURABLE role intent — the SSOT for "what role do I
         // want" that boot reads to reissue JoinZone after a data-dir wipe.
-        if let Some(id_dir) = self.identity_dir() {
+        // A home zone has none to record: which ones a node holds, and in
+        // which role, follows from its node id and the control zone's members.
+        let remembered = contracts::home_zone_owner(zone_id).is_none();
+        if let Some(id_dir) = self.identity_dir().filter(|_| remembered) {
             match crate::identity::load(&id_dir) {
                 Ok(existing) => {
                     if let Err(e) = crate::identity::persist_zone_intent(
@@ -1556,23 +1650,43 @@ impl ZoneRaftRegistry {
     /// Founding one (`--cluster-init <zone>`) without mounting it
     /// (`--cluster-init-mount <path>=<zone>`) publishes nothing.
     ///
+    /// A home zone is mounted and not published: every member follows it from
+    /// the control zone's membership, so its mount offers a joiner nothing.
+    ///
     /// A node serving no root publishes an empty list. Opening or reading a
     /// served root can fail, in which case its published mounts are unknown.
     pub async fn published_federation_mounts(
         &self,
     ) -> super::Result<Vec<(String, crate::raft::state_machine::MountDecl)>> {
-        let Some(root) = self
-            .try_get_node(contracts::ROOT_ZONE_ID)
-            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))?
-        else {
+        let Some(root) = self.served_root()? else {
             return Ok(Vec::new());
         };
         let mut mounts = root
             .with_state_machine(|sm: &FullStateMachine| sm.iter_dt_mount_entries())
             .await?;
+        mounts.retain(|(_, mount)| contracts::home_zone_owner(&mount.zone).is_none());
         // A joiner applies each parent mount before its descendants.
         mounts.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(mounts)
+    }
+
+    /// The mount this node's root records at `path`, published or not; `None`
+    /// when the path holds no mount or the node serves no root. It reads the
+    /// root's applied state: nothing is proposed and no target is opened.
+    pub async fn root_mount_at(
+        &self,
+        path: &str,
+    ) -> super::Result<Option<crate::raft::state_machine::MountDecl>> {
+        let Some(root) = self.served_root()? else {
+            return Ok(None);
+        };
+        root.with_state_machine(|sm: &FullStateMachine| sm.mount_at(path))
+            .await
+    }
+
+    fn served_root(&self) -> super::Result<Option<ZoneConsensus<FullStateMachine>>> {
+        self.try_get_node(contracts::ROOT_ZONE_ID)
+            .map_err(|error| super::RaftError::zone_open(error, "open federation root"))
     }
 
     /// Slow path of [`Self::get_node`]: open a hosted-but-not-resident zone.
@@ -2409,6 +2523,80 @@ mod tests {
         }
         assert!(!base.join("victim").exists(), "no replica was laid down");
         assert!(reg.resident_zones().is_empty());
+        reg.shutdown().released().await;
+    }
+
+    /// A home zone's owner holds it from the founding. Neither a request on
+    /// the owner nor a member's Raft message begins a replica of it there by
+    /// a join, which is how every other node comes to hold it.
+    #[tokio::test]
+    async fn the_owner_of_a_home_zone_founds_it_and_does_not_join_it() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 7);
+        let handle = tokio::runtime::Handle::current();
+        let own = contracts::home_zone_id(7);
+        let refusal = "which it founds and does not join";
+
+        let asked = reg.join_zone(&own, true, &handle);
+        let error = asked.err().expect("the owner asked to join").to_string();
+        assert!(error.contains(refusal), "{error}");
+        let messaged = reg.join_zone_from_ingress(&own, false, &handle);
+        assert!(
+            matches!(&messaged, Err(SetupError::Refused(why)) if why.contains(refusal)),
+            "{:?}",
+            messaged.err()
+        );
+        assert!(!base.join(&own).exists(), "no replica was laid down");
+        assert!(!reg.hosts(&own));
+
+        let followed = contracts::home_zone_id(8);
+        reg.join_zone_from_ingress(&followed, true, &handle)
+            .expect("another node's home zone is joined");
+        reg.create_zone(&own, &handle)
+            .expect("the owner founds its home zone");
+        assert!(reg.hosts(&own) && reg.hosts(&followed));
+        reg.shutdown().released().await;
+    }
+
+    /// The founding record names a zone the node holds. A founding that fails
+    /// after its stores were laid down rolls them back and records nothing,
+    /// so the node founds the zone when it is asked again.
+    #[tokio::test]
+    async fn a_home_zone_whose_founding_failed_is_not_recorded() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        let reg = ZoneRaftRegistry::new(base.clone(), 7);
+        let handle = tokio::runtime::Handle::current();
+        let own = contracts::home_zone_id(7);
+        let recorded = || crate::node_storage::founded_home_zone(&base).unwrap();
+
+        // The stores are opened first, and a configuration raft-rs refuses
+        // ends the setup after them.
+        let refused_by_raft = RaftConfig {
+            id: 7,
+            max_inflight_msgs: 0,
+            ..Default::default()
+        };
+        let failed = reg.setup_zone(
+            &own,
+            refused_by_raft,
+            &handle,
+            crate::identity::IdentityZoneRole::Voter,
+            Setup::Create(NewZone::Plain),
+            SetupSource::ThisNode,
+        );
+        assert!(
+            matches!(&failed, Err(SetupError::Failed(_))),
+            "{:?}",
+            failed.err()
+        );
+        assert!(!base.join(&own).exists(), "the stores were rolled back");
+        assert_eq!(recorded(), None);
+
+        reg.create_zone(&own, &handle)
+            .expect("the owner founds its home zone");
+        assert_eq!(recorded().as_deref(), Some(own.as_str()));
         reg.shutdown().released().await;
     }
 

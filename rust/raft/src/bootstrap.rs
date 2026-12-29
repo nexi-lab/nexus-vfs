@@ -304,11 +304,12 @@ pub fn plan_boot_action(cfg: &BootConfig) -> BootAction {
     }
 
     // Row 7: identity remembers zones, but nothing to rejoin them through.
-    // Root belongs to this node even after a data-dir loss.
+    // Root belongs to this node even after a data-dir loss, and a remembered
+    // home zone is rejoined by the rule for home zones, never from the record.
     let named: Vec<_> = cfg
         .identity_zones
         .iter()
-        .filter(|z| z.zone_id != contracts::ROOT_ZONE_ID)
+        .filter(|z| crate::identity::selects_membership(&z.zone_id))
         .collect();
     let identity_has_zones = !named.is_empty();
     if identity_has_zones && !identity_has_peers && !cli_has_peers {
@@ -709,6 +710,55 @@ mod tests {
             panic!("a seed without a named zone should start discovery");
         };
         assert!(zones.is_empty() && as_learner_per_zone.is_empty());
+    }
+
+    /// The released daemon remembers the home zones it opens. A node that
+    /// lost its data directory has another id, and nobody leads the zone of
+    /// the lost one: the record asks for no seed and selects no join.
+    #[test]
+    fn a_remembered_home_zone_selects_no_join() {
+        // What the identity file names once the released daemon has opened
+        // the data directory of a node with a home zone.
+        let home = contracts::home_zone_id(7);
+        let mut cfg = cfg_with(vec![], vec![], vec![], BTreeMap::new());
+        cfg.identity_zones = [
+            contracts::ROOT_ZONE_ID,
+            contracts::CONTROL_ZONE_ID,
+            "sharedzone",
+            home.as_str(),
+        ]
+        .into_iter()
+        .map(identity_zone)
+        .collect();
+
+        // Without a seed the node names the zones it cannot rejoin, and its
+        // home zone is none of them.
+        match plan_boot_action(&cfg) {
+            BootAction::FailLoud { reason, hint } => {
+                assert_eq!(reason, REASON_ZONES_WITHOUT_SEEDS);
+                assert!(
+                    hint.contains("sharedzone") && !hint.contains(&home),
+                    "{hint}"
+                );
+            }
+            other => panic!("expected FailLoud, got {other:?}"),
+        }
+
+        // With one it rejoins them, and its home zone is none of them.
+        cfg.identity_persisted_peers.push("127.0.0.1:2126".into());
+        let BootAction::JoinFederationZones {
+            zones,
+            as_learner_per_zone,
+            ..
+        } = plan_boot_action(&cfg)
+        else {
+            panic!("a seed and a remembered zone should rejoin that zone");
+        };
+        assert!(
+            zones.iter().any(|zone| zone == "sharedzone") && !zones.contains(&home),
+            "{zones:?}"
+        );
+        assert_eq!(as_learner_per_zone, vec![false; zones.len()]);
     }
 
     #[test]

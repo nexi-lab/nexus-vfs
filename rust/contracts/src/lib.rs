@@ -11,6 +11,7 @@ pub mod constants;
 pub mod credential_intent;
 pub mod crl_control;
 pub mod file_range;
+pub mod home_zone;
 pub mod local_host;
 pub mod lock_state;
 pub mod metadata_visibility;
@@ -40,6 +41,7 @@ pub use constants::{
 };
 pub use credential_intent::{AgentCertificateIntent, SignedAgentCertificate};
 pub use file_range::FileRange;
+pub use home_zone::{home_path, home_zone_id, home_zone_owner, HOME_BASE};
 pub use lock_state::{HolderInfo, LockAcquireResult, LockEntry, LockInfo, LockState, Locks};
 pub use operation_context::OperationContext;
 pub use operation_id::{validate_operation_id, OperationIdError};

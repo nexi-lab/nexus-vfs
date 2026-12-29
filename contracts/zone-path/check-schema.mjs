@@ -12,6 +12,7 @@ const [
   zoneIdSchema,
   zoneIdSpec,
   zoneIdVectors,
+  zoneIdPurposes,
 ] = await Promise.all([
   readJson('schema.json'),
   readJson('meta-schema.json'),
@@ -20,6 +21,7 @@ const [
   readJson('../zone-id/schema.json'),
   readJson('../zone-id/spec.json'),
   readJson('../zone-id/vectors.json'),
+  readJson('../zone-id/fixtures/purposes.json'),
 ])
 const zonePathKeyword = zonePathSpec.projection.zone_path_keyword
 const requiredVocabulary = zonePathSpec.projection.required_vocabulary
@@ -142,11 +144,50 @@ assert.deepEqual(
   zoneIdSchema['x-sudo-semantics'].reserved_constants,
   zoneIdSpec.reserved.constants,
 )
+assert.deepEqual(
+  zoneIdSchema['x-sudo-semantics'].reserved_numbered_prefix_constants,
+  zoneIdSpec.reserved.numbered_prefix_constants,
+)
 assert.equal(
   zoneIdSchema['x-sudo-semantics'].reserved_values_in_lexical_projection,
   false,
 )
 
+// Each purpose's projection answers the purpose fixture as the Rust validator
+// does: both are checked against the same cases.
+const purposeProjections = {
+  tenant_create: 'tenant-zone-id-create.schema.gen.json',
+  data_zone: 'data-zone-id.schema.gen.json',
+  system: 'system-zone-id.schema.gen.json',
+  existing_ref: 'existing-zone-id-ref.schema.gen.json',
+  remote_learned: 'remote-learned-zone-id.schema.gen.json',
+}
+assert.deepEqual(
+  Object.keys(purposeProjections).sort(),
+  Object.keys(zoneIdSpec.purposes).sort(),
+  'every ZoneId purpose has a projection',
+)
+if (!Array.isArray(zoneIdPurposes.cases) || zoneIdPurposes.cases.length === 0) {
+  throw new Error('ZoneId purpose fixture set is empty')
+}
+const purposeAjv = new Ajv2020({ strict: true })
+purposeAjv.addKeyword({
+  keyword: 'x-nexus-vfs-requires-verified-remote',
+  schemaType: 'boolean',
+  valid: true,
+})
+for (const [purpose, file] of Object.entries(purposeProjections)) {
+  const admits = purposeAjv.compile(await readJson(`../zone-id/${file}`))
+  for (const fixture of zoneIdPurposes.cases) {
+    assert.equal(typeof fixture[purpose], 'boolean', `${fixture.id}: no answer for ${purpose}`)
+    assert.equal(
+      admits(fixture.id),
+      fixture[purpose],
+      `${file} disagrees with the purpose fixture for ${JSON.stringify(fixture.id)}`,
+    )
+  }
+}
+
 console.log(
-  `Owner schemas agree with ${zonePathFixtures.cases.length} ZonePath fixtures and ${zoneIdVectors.cases.length} ZoneId lexical cases`,
+  `Owner schemas agree with ${zonePathFixtures.cases.length} ZonePath fixtures, ${zoneIdVectors.cases.length} ZoneId lexical cases and ${zoneIdPurposes.cases.length} ZoneId purpose cases`,
 )
