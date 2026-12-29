@@ -297,7 +297,7 @@ struct InodeTarget<'a> {
     path: &'a str,
     address: StreamAddress,
     route: Option<crate::vfs_router::RouteResult>,
-    store: Arc<dyn MetaStore>,
+    store: Arc<dyn crate::meta_store::MetaStore>,
 }
 
 impl InodeTarget<'_> {
