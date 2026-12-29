@@ -1,34 +1,20 @@
-//! Regression test for nexi-lab/nexus-vfs#344 — "VFS data plane ready" must not be
-//! announced while a write would still be refused.
+//! "VFS data plane ready" is announced when this node's declared topology is
+//! applied, which is what the node decides by itself. Whether a zone admits an
+//! operation is answered by that operation: a zone's voters can become
+//! unreachable at any time after readiness as well as before it.
 //!
-//! Routing resolved is not write-admitted. A wal DT_STREAM push replicates through
-//! raft, so a zone with no leader refuses it, and the readiness line used to fire on
-//! topology convergence alone. In CI that read:
+//! A node restarted while the voter of a zone it learns is away is therefore
+//! ready, and it names that zone and its voters when it announces readiness, so
+//! that an operator can tell a member that is not up from a zone of the node's
+//! own that did not elect.
 //!
-//! ```text
-//! 18:00:24  VFS data plane ready — … serving client requests
-//! 18:00:36  wal DT_STREAM push failed to replicate (no reachable leader?)
-//! ```
+//! The setup enrolls a real joiner, stops both nodes and starts the joiner
+//! alone. Its topology was applied at its first boot, so convergence needs no
+//! proposal, while the zones it learns cannot elect without the founder.
 //!
-//! Twelve seconds apart, and the client did exactly what the line invited it to do.
-//! That line is the one observable every harness and embedder waits on, so it has to
-//! mean a write will be admitted.
-//!
-//! ## Why this shape, and not a simpler one
-//!
-//! The gap needs convergence WITHOUT leadership, and the two are usually simultaneous.
-//! Declaring an absent peer is refused outright (`--cluster-init` and `--peers` are
-//! mutually exclusive — founding and joining are different jobs, and doing both is the
-//! split-brain). A solo node leads its zones from their opening, so there is no window
-//! to observe; the second test here holds it to that.
-//!
-//! So: enroll a real joiner, which makes the zone two voters, then stop the founder and
-//! restart the joiner. Its topology is ALREADY applied from the first boot, so
-//! convergence needs no proposal and returns immediately — while an election needs a
-//! majority of two and can never reach one. That is #344's window, held open.
-//!
-//! The happy path is asserted here too, before the restart: with both nodes up the same
-//! node does become ready, so this test would also catch a gate that over-blocks.
+//! What such a node serves while it is cut off, and that it serves the zone
+//! again when the voter returns, is pinned with a client in
+//! `federation_survives_joiner_restart`.
 
 mod common;
 
@@ -39,9 +25,12 @@ use common::{cli, free_port, free_port_pair, Daemon, LOG_FILTER};
 const ZONE: &str = "sharedzone";
 const MOUNT: &str = "/shared";
 const BUDGET: Duration = Duration::from_secs(90);
+/// What a node logs, when it announces readiness, for each zone that has no
+/// leader.
+const NO_LEADER: &str = "serving without a leader for this zone";
 
 #[tokio::test]
-async fn a_zone_that_cannot_elect_keeps_the_data_plane_shut() {
+async fn a_node_restarted_without_its_zones_voter_is_ready_and_names_the_zone() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fdata = tmp.path().join("f-data").to_string_lossy().into_owned();
     let fid = tmp.path().join("f-id").to_string_lossy().into_owned();
@@ -97,13 +86,10 @@ async fn a_zone_that_cannot_elect_keeps_the_data_plane_shut() {
     ];
     let mut joiner = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
 
-    // The happy path, asserted before the interesting part: with a reachable leader
-    // this node DOES announce readiness. A gate that simply never opens would pass the
-    // assertions below while breaking every deployment.
     joiner
         .wait_for_log("VFS data plane ready", BUDGET)
         .await
-        .expect("a joiner with a reachable leader must become ready");
+        .expect("a joiner with a reachable leader becomes ready");
 
     // ── the founder goes away, and the joiner restarts alone ──────────────────
     drop(founder);
@@ -111,47 +97,38 @@ async fn a_zone_that_cannot_elect_keeps_the_data_plane_shut() {
 
     let mut alone = Daemon::spawn(&["--bind-addr", &jadv], &joiner_env);
 
-    // Gate on the WAITING line rather than a sleep: this is what makes the absence
-    // below mean something. It proves the daemon reached the leadership check and
-    // decided to hold the gate — a fixed wait would also "pass" on a build where the
-    // readiness line simply had not been printed yet.
     alone
-        .wait_for_log("holding the data plane closed", BUDGET)
+        .wait_for_log("VFS data plane ready", BUDGET)
         .await
-        .expect("a node whose zone cannot elect must say it is waiting for a leader");
-
+        .expect("a node cut off from its zones' voter announces readiness");
+    // The report precedes the readiness line. Which zones it names is not this
+    // contract; here every zone the joiner learns has the founder as a voter,
+    // and `root` has the joiner as its only one.
+    let log = alone.drain();
+    let reports: Vec<&str> = log.lines().filter(|l| l.contains(NO_LEADER)).collect();
     assert!(
-        !alone.log_contains("VFS data plane ready"),
-        "readiness was announced with no leader — a write would be refused after it, \
-         which is #344"
+        !reports.is_empty(),
+        "a node cut off from its zones' voter named no zone without a leader:\n{log}"
     );
-
-    // "my peer is not up" and "my own zone is broken" call for opposite actions, and
-    // this line is the only place an operator learns which one it is — so it has to
-    // carry the zone and its voter count.
-    //
-    // The assertion is on the message's SHAPE, not on a zone name, and that is
-    // deliberate: which zone loses its leader first is not this contract. Here it is
-    // `__control__`, where this node enrolled as a learner and the founder was the sole
-    // voter, while `root` elects itself as its own only voter. Pinning `sharedzone`
-    // would have been pinning my assumption — it is what I wrote first, and it failed.
-    let waiting = alone
-        .drain()
-        .lines()
-        .find(|l| l.contains("holding the data plane closed"))
-        .map(str::to_string)
-        .expect("the waiting line was matched above");
-    assert!(
-        waiting.contains("zone=") && waiting.contains("voters="),
-        "the wait message must name the zone and how many voters it needs; got: {waiting}"
-    );
+    for report in &reports {
+        assert!(
+            report.contains("zone=")
+                && report.contains("voters=")
+                && report.contains("votes_here="),
+            "the report names the zone, its voters and whether this node is one; got: {report}"
+        );
+        assert!(
+            !report.contains("zone=root "),
+            "the node's own root zone was reported without a leader: {report}"
+        );
+    }
 }
 
 /// A node that is the only voter of every zone it hosts leads each of them from its
-/// opening. Its restart reaches the leadership check with a leader in every zone and
-/// announces readiness without a wait for an election.
+/// opening. Its restart announces readiness with a leader in every zone, and reports
+/// none.
 #[tokio::test]
-async fn a_restarted_solo_node_is_ready_without_waiting_for_an_election() {
+async fn a_restarted_solo_node_is_ready_and_reports_no_zone() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data = tmp.path().join("data").to_string_lossy().into_owned();
     let id = tmp.path().join("id").to_string_lossy().into_owned();
@@ -181,8 +158,8 @@ async fn a_restarted_solo_node_is_ready_without_waiting_for_an_election() {
         .expect("a restarted solo node becomes ready");
     let log = restarted.drain();
     assert!(
-        !log.contains("holding the data plane closed"),
-        "a node that is every zone's only voter waited for a leader:\n{log}"
+        !log.contains(NO_LEADER),
+        "a node that is every zone's only voter reported a zone without a leader:\n{log}"
     );
     assert!(
         log.contains("raft leadership changed") && log.contains("role=Leader"),
