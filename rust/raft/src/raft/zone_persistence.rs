@@ -1,30 +1,38 @@
 //! Per-zone on-disk lifecycle with RAII-backed crash safety.
 //!
-//! Disk-dir existence is the authoritative answer to "does this node host
-//! zone X?". The `ZoneRaftRegistry.zones` DashMap is a pure live-handle
-//! index derived from disk + runtime state — it never claims independent
-//! membership authority.
+//! A zone dir's replica record ([`ZonePersistence::has_replica_record`]) is
+//! the authoritative answer to "does this node host zone X?". The
+//! `ZoneRaftRegistry.zones` DashMap is a pure live-handle index derived from
+//! disk + runtime state — it never claims independent membership authority.
 //!
-//! Two failure modes this module makes unrepresentable:
+//! Three states this module keeps a zone dir out of:
 //!
-//! 1. **Partial create** — `setup_zone` opens redb, creates `ZoneConsensus`,
-//!    spawns the transport loop, inserts into the DashMap. Any `?` return
-//!    between "dir created" and "DashMap insert" used to leave the zone
-//!    dir behind. `ZonePersistence` is armed on `create()` and disarmed on
-//!    `commit()`; Drop rolls back the dir while armed.
+//! 1. **Failed create** — `ZonePersistence` is armed on `create()` and
+//!    disarmed on `commit()`; Drop rolls back the dir while armed, so a setup
+//!    that returns an error between the two leaves no zone dir.
 //!
-//! 2. **Incomplete remove** — the previous `remove_zone` only cleared the
-//!    in-memory DashMap. The dir stayed on disk and `open_existing_zones_
-//!    from_disk` resurrected it as a zombie zone on every restart. The
-//!    tombstone (`.removed` marker) is the durable commit point: once it
-//!    exists, startup MUST complete the teardown instead of opening.
+//! 2. **Stopped create** — a stopped process runs no Drop. A new consensus
+//!    history is completed under a staging name and takes its own name in
+//!    one rename, so a creation stopped before the rename leaves a dir
+//!    without a replica record, which the next creation founds.
+//!
+//! 3. **Incomplete remove** — the tombstone (`.removed` marker) is the
+//!    durable commit point: once it exists, startup MUST complete the
+//!    teardown instead of opening.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lib::file_durability::install_directory_at_owned_name;
+#[cfg(unix)]
+use lib::file_durability::{sync_directory, PublishedButNotDurable};
 use serde::{Deserialize, Serialize};
 
 const TOMBSTONE_NAME: &str = ".removed";
+/// The directory of a replica's consensus history.
+const HISTORY_NAME: &str = "raft";
+/// Where a new consensus history is completed before it takes its name.
+const HISTORY_STAGING: &str = ".raft-staged";
 /// In-dir marker of when this zone's LOCAL replica was created — the
 /// wall-clock the boot resurrection check compares the replicated
 /// deletion epoch against ("deleted after this copy was made ⇒ stale
@@ -196,22 +204,42 @@ impl ZonePersistence {
     /// Shape, not contents: a directory that merely looks like this is refused rather
     /// than opened, which is the safe direction for a caller deciding what NOT to do.
     pub fn looks_like_zone_dir(dir: &Path) -> bool {
-        dir.join("raft").is_dir() && dir.join("sm").exists()
+        dir.join(HISTORY_NAME).is_dir() && dir.join("sm").exists()
     }
 
-    /// A retained Raft directory or creation record identifies an allocated replica
-    /// even when both databases are missing.
-    pub fn has_replica_record(zone_dir: &Path) -> io::Result<bool> {
-        match std::fs::metadata(zone_dir.join("raft")) {
-            Ok(metadata) if metadata.is_dir() => return Ok(true),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+    /// Whether a consensus history is installed in `zone_dir`. A history takes
+    /// its name complete, so the name says the replica has one.
+    pub fn has_history(zone_dir: &Path) -> io::Result<bool> {
+        match std::fs::metadata(Self::history_dir(zone_dir)) {
+            Ok(metadata) => Ok(metadata.is_dir()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
-        zone_dir.join(CREATION_EPOCH_NAME).try_exists()
+    }
+
+    /// A history or a creation record identifies an allocated replica even when
+    /// both databases are missing. A creation record dates an installed history,
+    /// so a dir with neither never held a replica.
+    pub fn has_replica_record(zone_dir: &Path) -> io::Result<bool> {
+        Ok(Self::has_history(zone_dir)? || zone_dir.join(CREATION_EPOCH_NAME).try_exists()?)
+    }
+
+    /// Remove the staged history a stopped creation left in `zone_dir`. It was
+    /// never a replica: nothing reads a history before it has its name.
+    pub(crate) fn discard_staged_history(zone_dir: &Path) -> io::Result<()> {
+        match std::fs::remove_dir_all(zone_dir.join(HISTORY_STAGING)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Where `zone_dir` keeps its consensus history.
+    pub(crate) fn history_dir(zone_dir: &Path) -> PathBuf {
+        zone_dir.join(HISTORY_NAME)
     }
 
     pub fn raft_path(&self) -> PathBuf {
-        self.zone_path.join("raft")
+        Self::history_dir(&self.zone_path)
     }
 
     pub fn sm_path(&self) -> PathBuf {
@@ -265,6 +293,8 @@ impl ZonePersistence {
     /// after every deletion recorded until then, and 0 for a replica that was
     /// founded or joined in the ordinary way, which every recorded deletion
     /// of its zone outranks. An unreadable or missing epoch reads as 0.
+    /// The record marks its dir as a replica's, so it is written for an
+    /// installed history only.
     /// Written via temp-file + rename, same as the tombstone above.
     pub fn write_creation_epoch(&self, epoch_ms: u64) -> io::Result<()> {
         write_atomic(
@@ -302,6 +332,127 @@ impl ZonePersistence {
             std::fs::remove_dir_all(&zone_path)?;
         }
         Ok(())
+    }
+}
+
+/// A new consensus history on its way to its name.
+///
+/// The history is written in a staging directory of the zone and takes its
+/// name in one rename, once everything a replica starts with is in it and its
+/// database is closed. A creation stopped before the rename leaves no history,
+/// and the staging directory is removed by whichever creation or index finds
+/// it. Dropped without an installation, the staging is removed at once.
+///
+/// One process works in a data directory, and it creates a zone's replica
+/// once at a time: nothing else writes either name.
+pub(crate) struct StagedHistory<'a> {
+    zone_dir: &'a Path,
+    staging: PathBuf,
+}
+
+impl<'a> StagedHistory<'a> {
+    /// Start a history in `zone_dir`, in place of any a stopped creation left.
+    pub(crate) fn begin(zone_dir: &'a Path) -> io::Result<Self> {
+        ZonePersistence::discard_staged_history(zone_dir)?;
+        std::fs::create_dir_all(zone_dir)?;
+        let staging = zone_dir.join(HISTORY_STAGING);
+        std::fs::create_dir(&staging)?;
+        Ok(Self { zone_dir, staging })
+    }
+
+    /// The directory the history is written in.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.staging
+    }
+
+    /// Give the history its name. The replica is durable when this returns:
+    /// the history's files, its name, and the zone dir's own name. An error of
+    /// [`lib::file_durability::PublishedButNotDurable`] says the history has
+    /// its name, and a later open resumes it.
+    pub(crate) fn install(self) -> io::Result<()> {
+        #[cfg(unix)]
+        sync_directory(&self.staging)?;
+        install_directory_at_owned_name(
+            &self.staging,
+            &ZonePersistence::history_dir(self.zone_dir),
+        )?;
+        #[cfg(unix)]
+        sync_directory(self.zone_dir)
+            .and_then(|()| naming_directory(self.zone_dir).map_or(Ok(()), sync_directory))
+            .map_err(PublishedButNotDurable::into_io_error)?;
+        Ok(())
+    }
+}
+
+/// The directory that holds `dir`'s name. A relative one-name path leaves it
+/// unspelled, and a filesystem root has none.
+#[cfg(unix)]
+fn naming_directory(dir: &Path) -> Option<&Path> {
+    dir.parent().map(|parent| match parent {
+        unspelled if unspelled.as_os_str().is_empty() => Path::new("."),
+        parent => parent,
+    })
+}
+
+impl Drop for StagedHistory<'_> {
+    fn drop(&mut self) {
+        // An installed history has left this name, and nothing is removed.
+        if let Err(error) = ZonePersistence::discard_staged_history(self.zone_dir) {
+            tracing::warn!(
+                zone_path = %self.zone_dir.display(),
+                %error,
+                "a staged history stays until the next creation or start removes it",
+            );
+        }
+    }
+}
+
+/// What a creation leaves when its process is stopped after one of the steps
+/// that precede the installation of its history. Each is made by running the
+/// creation's steps up to there and rolling nothing back.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StoppedCreation {
+    /// The zone dir is made.
+    Directory,
+    /// The staging directory is made.
+    Staging,
+    /// The staged history's database is created.
+    Database,
+    /// The staged history is founded and closed.
+    Founded,
+}
+
+#[cfg(test)]
+impl StoppedCreation {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Directory,
+        Self::Staging,
+        Self::Database,
+        Self::Founded,
+    ];
+    /// The voter of a staged founding, which no later creation may take over.
+    pub(crate) const STAGED_FOUNDER: u64 = 9_999;
+
+    /// Leave `zone_id`'s dir in `base` as this stop does. Returns the dir.
+    pub(crate) fn leave(self, base: &Path, zone_id: &str) -> PathBuf {
+        let dir = ZonePersistence::create(base, zone_id).unwrap();
+        let zone_dir = dir.zone_path().to_path_buf();
+        std::mem::forget(dir);
+        if matches!(self, Self::Directory) {
+            return zone_dir;
+        }
+        let staged = StagedHistory::begin(&zone_dir).unwrap();
+        if !matches!(self, Self::Staging) {
+            let history = super::RaftStorage::open(staged.directory()).unwrap();
+            if matches!(self, Self::Founded) {
+                history
+                    .bootstrap_empty_store(Self::STAGED_FOUNDER, None, None)
+                    .unwrap();
+            }
+        }
+        std::mem::forget(staged);
+        zone_dir
     }
 }
 
@@ -365,6 +516,59 @@ mod tests {
         }
         drop(owner);
         ColdRead::Inspect.read(&path, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_creation_leaves_no_replica_record() {
+        for stop in StoppedCreation::ALL {
+            let tmp = TempDir::new().unwrap();
+            let zone = stop.leave(tmp.path(), "z1");
+            assert!(!ZonePersistence::has_history(&zone).unwrap(), "{stop:?}");
+            assert!(
+                !ZonePersistence::has_replica_record(&zone).unwrap(),
+                "{stop:?}"
+            );
+            ZonePersistence::discard_staged_history(&zone).unwrap();
+            assert!(zone.read_dir().unwrap().next().is_none(), "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn a_staged_history_takes_its_name_complete_and_once() {
+        let tmp = TempDir::new().unwrap();
+        let zone = tmp.path().join("z1");
+        let history = ZonePersistence::history_dir(&zone);
+
+        // Given up before its installation, a staged history leaves nothing.
+        let staged = StagedHistory::begin(&zone).unwrap();
+        std::fs::write(staged.directory().join("log"), b"given up").unwrap();
+        drop(staged);
+        assert!(zone.read_dir().unwrap().next().is_none());
+
+        let staged = StagedHistory::begin(&zone).unwrap();
+        std::fs::write(staged.directory().join("log"), b"complete").unwrap();
+        assert!(!ZonePersistence::has_history(&zone).unwrap());
+        staged.install().unwrap();
+        assert!(ZonePersistence::has_history(&zone).unwrap());
+        assert_eq!(std::fs::read(history.join("log")).unwrap(), b"complete");
+        assert_eq!(zone.read_dir().unwrap().count(), 1);
+
+        // An installed history keeps its name.
+        let staged = StagedHistory::begin(&zone).unwrap();
+        std::fs::write(staged.directory().join("log"), b"second").unwrap();
+        assert!(staged.install().is_err());
+        assert_eq!(std::fs::read(history.join("log")).unwrap(), b"complete");
+        assert_eq!(zone.read_dir().unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zone_dir_is_named_in_the_directory_above_it() {
+        let named_in = |dir: &'static str| naming_directory(Path::new(dir));
+        assert_eq!(named_in("/data/z1"), Some(Path::new("/data")));
+        assert_eq!(named_in("data/z1"), Some(Path::new("data")));
+        assert_eq!(named_in("z1"), Some(Path::new(".")));
+        assert_eq!(named_in("/"), None);
     }
 
     #[test]
