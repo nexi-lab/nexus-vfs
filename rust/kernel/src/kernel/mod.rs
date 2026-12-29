@@ -1298,6 +1298,9 @@ impl Kernel {
     // R7: keys are now zone-relative (backend_path from route, prefixed
     // with `/`). Callers pass global paths; these methods translate.
 
+    // Tests inspect the current root after a completed operation. Production
+    // link walks use the selection already made for their ancestor.
+    #[cfg(test)]
     pub(crate) fn metastore_get(
         &self,
         path: &str,
