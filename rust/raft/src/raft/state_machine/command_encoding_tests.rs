@@ -230,6 +230,15 @@ fn samples(bytes: impl Fn(u8) -> Vec<u8>) -> Vec<(&'static str, Sample)> {
                 now_secs: 7,
             }),
         ),
+        (
+            "AppendStreamTicket",
+            Sample::Command(Command::AppendStreamTicket {
+                stream_prefix: KEY.into(),
+                request: [0xa5; 32],
+                observed_tail: 7,
+                data: bytes(1),
+            }),
+        ),
         ("FileVersion, Start", file(Operation::Start(bytes(1)))),
         (
             "FileVersion, Extend",
@@ -405,6 +414,7 @@ const FIXTURES: &[(&str, &str)] = &[
     ("CommitStreamFrame", "2100000002000000000000002f6b626262626262626262626262626262626262626262626262626262626262626202000000000000002f7801000000000000006104000000000000000700000000000000"),
     ("AcquireExclusiveLease", "2200000002000000000000002f6b0100000000000000610500000001000000000000006e0700000000000000"),
     ("RenewExclusiveLease", "2300000002000000000000002f6b0100000000000000610500000001000000000000006e0700000000000000"),
+    ("AppendStreamTicket", "2400000002000000000000002f6ba5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a507000000000000000300000000000000b10b01"),
     ("FileVersion, Start", "1a000000000000000300000000000000b10b01"),
     (
         "FileVersion, Extend",

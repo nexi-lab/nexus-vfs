@@ -94,7 +94,7 @@ impl WriteMode<'_> {
     pub(super) fn scoped_request(
         self,
         ctx: &OperationContext,
-    ) -> Result<Option<[u8; 32]>, KernelError> {
+    ) -> Result<Option<crate::meta_store::StreamRequest>, KernelError> {
         let Self::StreamOnce(id) = self else {
             return Ok(None);
         };
@@ -105,7 +105,10 @@ impl WriteMode<'_> {
         }
         let mut hash = stream_identity(ctx, "nexus-vfs stream writer request v1");
         hash.update(id);
-        Ok(Some(*hash.finalize().as_bytes()))
+        Ok(Some(crate::meta_store::StreamRequest {
+            digest: *hash.finalize().as_bytes(),
+            observed_tail: super::stream_delivery::ticket_tail(id)?,
+        }))
     }
 }
 

@@ -258,7 +258,7 @@ impl Kernel {
         &self,
         address: &super::StreamAddress,
         data: &[u8],
-        request: Option<[u8; 32]>,
+        request: Option<crate::meta_store::StreamRequest>,
     ) -> Result<crate::meta_store::StreamAppend, crate::stream_manager::StreamManagerError> {
         let key = address.key();
         let receipt = self.stream_manager.write_frame(&key, data, request)?;

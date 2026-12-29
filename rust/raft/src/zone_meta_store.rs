@@ -99,7 +99,8 @@ fn require_metadata_success(
 }
 
 use kernel::meta_store::{
-    FileMetadata as KernelFileMetadata, MetaStore, MetaStoreError, StreamAppend, StreamSegment,
+    FileMetadata as KernelFileMetadata, MetaStore, MetaStoreError, StreamAppend, StreamRequest,
+    StreamSegment,
 };
 
 /// ``kernel::MetaStore`` impl backed by a single ``ZoneConsensus``.
@@ -248,7 +249,7 @@ impl ZoneMetaStore {
         &self,
         stream_prefix: &str,
         data: &[u8],
-        request: Option<[u8; 32]>,
+        request: Option<StreamRequest>,
     ) -> Result<StreamAppend, MetaStoreError> {
         // Stream entries skip the zone-key translation `put` does for
         // FileMetadata — `stream_prefix` is the full WAL identity prefix
@@ -268,9 +269,18 @@ impl ZoneMetaStore {
                 stream_prefix: prefix,
                 data,
             },
-            Some(request) => Command::AppendStreamOnce {
+            Some(StreamRequest {
+                digest,
+                observed_tail: Some(observed_tail),
+            }) => Command::AppendStreamTicket {
                 stream_prefix: prefix,
-                request,
+                request: digest,
+                observed_tail,
+                data,
+            },
+            Some(StreamRequest { digest, .. }) => Command::AppendStreamOnce {
+                stream_prefix: prefix,
+                request: digest,
                 data,
             },
         };
@@ -289,6 +299,7 @@ impl ZoneMetaStore {
             }
         };
         match result {
+            CommandResult::StreamReceiptExpired => Err(MetaStoreError::StreamReceiptExpired),
             CommandResult::StreamReplay(offset) if request.is_some() => Ok(StreamAppend {
                 offset,
                 replayed: true,
@@ -1006,7 +1017,7 @@ impl MetaStore for ZoneMetaStore {
     fn append_stream_once(
         &self,
         stream_prefix: &str,
-        request: [u8; 32],
+        request: StreamRequest,
         data: &[u8],
     ) -> Result<StreamAppend, MetaStoreError> {
         self.append_frame(stream_prefix, data, Some(request))

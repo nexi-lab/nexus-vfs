@@ -201,6 +201,8 @@ pub enum KernelError {
     /// committed, so a blind retry may apply it twice. Carries the whole
     /// sentence, like `IOError`.
     OutcomeUnknown(String),
+    /// Earlier delivery cannot be determined. Do not synthesize a fresh ticket.
+    StreamReceiptExpired,
 }
 
 impl KernelError {
@@ -219,6 +221,7 @@ impl KernelError {
             crate::meta_store::MetaStoreError::Unavailable(_) => Self::WouldBlock(message),
             crate::meta_store::MetaStoreError::NotCommitted(_) => Self::NotCommitted(message),
             crate::meta_store::MetaStoreError::OutcomeUnknown(_) => Self::OutcomeUnknown(message),
+            crate::meta_store::MetaStoreError::StreamReceiptExpired => Self::StreamReceiptExpired,
             _ => Self::IOError(message),
         }
     }
@@ -270,6 +273,9 @@ impl std::fmt::Display for KernelError {
             Self::BackendError(m) => write!(f, "backend error: {m}"),
             Self::Federation(m) => write!(f, "federation: {m}"),
             Self::NotCommitted(m) | Self::OutcomeUnknown(m) => write!(f, "{m}"),
+            Self::StreamReceiptExpired => f.write_str(
+                "stream receipt expired, delivery outcome unknown, do not resend automatically",
+            ),
         }
     }
 }
@@ -2802,6 +2808,7 @@ fn stream_mgr_err(e: crate::stream_manager::StreamManagerError) -> KernelError {
                 // closed stream: the reason travels verbatim so the client sees
                 // what happened instead of a Debug dump of the variant.
                 StreamError::MetadataVisibility(error) => KernelError::MetadataVisibility(error),
+                StreamError::ReceiptExpired => KernelError::StreamReceiptExpired,
                 StreamError::NotReplicated(why) => {
                     KernelError::NotCommitted(format!("stream append did not commit: {why}"))
                 }

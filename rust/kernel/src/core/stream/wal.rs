@@ -376,7 +376,7 @@ impl WalStreamCore {
     fn append_frame(
         &self,
         data: &[u8],
-        request: Option<[u8; 32]>,
+        request: Option<crate::meta_store::StreamRequest>,
     ) -> Result<StreamAppend, MetaStoreError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(MetaStoreError::IOError(format!(
@@ -417,6 +417,7 @@ impl WalStreamCore {
             MetaStoreError::Unavailable(why) => MetaStoreError::Unavailable(at(why)),
             MetaStoreError::NotCommitted(why) => MetaStoreError::NotCommitted(at(why)),
             MetaStoreError::OutcomeUnknown(why) => MetaStoreError::OutcomeUnknown(at(why)),
+            MetaStoreError::StreamReceiptExpired => MetaStoreError::StreamReceiptExpired,
             MetaStoreError::IOError(why) => MetaStoreError::IOError(at(why)),
             other @ MetaStoreError::NotFound(_) => MetaStoreError::IOError(at(other.to_string())),
         })
@@ -801,7 +802,7 @@ impl StreamBackend for WalStreamCore {
     fn push_frame(
         &self,
         data: &[u8],
-        request: Option<[u8; 32]>,
+        request: Option<crate::meta_store::StreamRequest>,
     ) -> Result<StreamAppend, StreamError> {
         // Universal empty-push no-op — mirrors the `MemoryStreamBackend` /
         // `SharedMemoryStreamBackend` short-circuit and matches the
@@ -866,6 +867,7 @@ impl StreamBackend for WalStreamCore {
                 Err(match e {
                     MetaStoreError::Visibility(error) => StreamError::MetadataVisibility(error),
                     MetaStoreError::OutcomeUnknown(why) => StreamError::OutcomeUnknown(why),
+                    MetaStoreError::StreamReceiptExpired => StreamError::ReceiptExpired,
                     MetaStoreError::NotCommitted(why)
                     | MetaStoreError::IOError(why)
                     | MetaStoreError::Unavailable(why) => StreamError::NotReplicated(why),

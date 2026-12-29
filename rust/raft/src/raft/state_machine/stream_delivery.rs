@@ -5,6 +5,8 @@ use super::{CommandResult, ReadableTable, Result};
 use crate::raft::RaftError;
 use kernel::core::stream::wal::watch_path_from_wal_stream_key;
 
+mod window;
+
 fn receipt_key(prefix: &str, request: &[u8; 32]) -> String {
     // Fixed-width request followed by the exact stream identity.
     format!(
@@ -30,6 +32,7 @@ pub(super) fn reserve_append(
     table: &mut redb::Table<'_, &[u8], &[u8]>,
     prefix: &str,
     request: &[u8; 32],
+    observed_tail: Option<u64>,
     data: &[u8],
     tail: u64,
 ) -> Result<Option<CommandResult>> {
@@ -53,6 +56,9 @@ pub(super) fn reserve_append(
     }
     if tail == u64::MAX {
         return Ok(Some(CommandResult::Error("stream offset exhausted".into())));
+    }
+    if let Some(refusal) = window::admit(table, prefix, request, observed_tail, tail)? {
+        return Ok(Some(refusal));
     }
     let mut receipt = [0; 40];
     receipt[..8].copy_from_slice(&tail.to_be_bytes());

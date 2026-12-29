@@ -247,7 +247,7 @@ impl StreamManager {
         &self,
         path: &str,
         data: &[u8],
-        request: Option<[u8; 32]>,
+        request: Option<crate::meta_store::StreamRequest>,
     ) -> Result<crate::meta_store::StreamAppend, StreamManagerError> {
         let buf = self
             .resolve(path)?

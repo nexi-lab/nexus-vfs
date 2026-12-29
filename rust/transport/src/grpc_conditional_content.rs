@@ -36,6 +36,7 @@ impl VfsServiceImpl {
         .await?;
         let outcome = match result {
             Ok(written) if written.hit => Outcome::Offset(written.size),
+            Err(KernelError::StreamReceiptExpired) => Outcome::ReceiptExpired(true),
             Ok(_) => Outcome::Failure(failure(ConditionalContentError::Unknown(
                 "missing stream write receipt".into(),
             ))),

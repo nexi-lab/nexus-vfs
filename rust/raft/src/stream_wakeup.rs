@@ -46,6 +46,7 @@ pub fn install_stream_wakeup_observer(
             }
             if let Command::AppendStreamEntry { stream_prefix, .. }
             | Command::AppendStreamOnce { stream_prefix, .. }
+            | Command::AppendStreamTicket { stream_prefix, .. }
             | Command::GuardedRecord {
                 mutation: GuardedRecordMutation::Append { stream_prefix, .. },
                 ..

@@ -3350,6 +3350,27 @@ pub(crate) mod tests {
             Err(ConditionalContentError::Failed(_))
         ));
         assert_eq!(kernel.stream_tail(path).unwrap(), 2);
+        let ticket = kernel::kernel::stream_delivery::stream_ticket(2, 37);
+        let future = kernel::kernel::stream_delivery::stream_ticket(100, 37);
+        for refused in [future.as_bytes(), b"nxw1-short"] {
+            assert!(matches!(
+                new_client.write_stream_once(path, b"ticket", refused),
+                Err(ConditionalContentError::Failed(_))
+            ));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                new_client
+                    .write_stream_once(path, b"ticket", ticket.as_bytes())
+                    .unwrap(),
+                2
+            );
+        }
+        assert_eq!(
+            new_client.write_stream_once(path, b"frame", b"k").unwrap(),
+            0
+        );
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
         let hub = HubStub::default();
         let legacy = connect(hub.clone());
         assert!(matches!(
