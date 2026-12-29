@@ -297,7 +297,8 @@ impl Kernel {
                     // mount point the owner is the mounted zone's to name, and
                     // every other operation needs the route this node does not
                     // hold: the selection's outcome is the answer.
-                    if let (PathLocation::Remote(mount), Permission::Read) = (&location, permission) {
+                    if let (PathLocation::Remote(mount), Permission::Read) = (&location, permission)
+                    {
                         if let Some(owner) = mount.owner_at_mount_point() {
                             return provider.check_published_read(path, owner, ctx);
                         }
