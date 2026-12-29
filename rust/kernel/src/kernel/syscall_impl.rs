@@ -1093,25 +1093,26 @@ impl Kernel {
                     Ok(receipt) => {
                         let offset = receipt.offset;
                         if !receipt.replayed {
-                        // POST hooks fire on the IPC short-circuit
-                        // path the same as for DT_REG. Hook
-                        // self-exclusion (e.g. AuditHook on
-                        // /__sys__/) prevents recursion when an
-                        // observer's own sys_write would re-enter.
-                        self.dispatch_native_post(&HookContext::Write(WriteHookCtx {
-                            path: path.to_string(),
-                            identity: HookIdentity::from(ctx),
-                            content: effective_content.to_vec(),
-                            is_new_file: false,
-                            content_id: None,
-                            new_version: 0,
-                            size_bytes: Some(offset),
-                        }));
+                            // POST hooks fire on the IPC short-circuit
+                            // path the same as for DT_REG. Hook
+                            // self-exclusion (e.g. AuditHook on
+                            // /__sys__/) prevents recursion when an
+                            // observer's own sys_write would re-enter.
+                            self.dispatch_native_post(&HookContext::Write(WriteHookCtx {
+                                path: path.to_string(),
+                                identity: HookIdentity::from(ctx),
+                                content: effective_content.to_vec(),
+                                is_new_file: false,
+                                content_id: None,
+                                new_version: 0,
+                                size_bytes: Some(offset),
+                            }));
                         }
                         return Ok(SysWriteResult {
                             hit: true,
                             content_id: None,
-                            post_hook_needed: !receipt.replayed && self.write_hook_count.load(Ordering::Relaxed) > 0,
+                            post_hook_needed: !receipt.replayed
+                                && self.write_hook_count.load(Ordering::Relaxed) > 0,
                             version: 0,
                             gen: 0,
                             size: offset,
