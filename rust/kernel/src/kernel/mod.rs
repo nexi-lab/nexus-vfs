@@ -1900,8 +1900,10 @@ impl Kernel {
                     KernelError::IOError("stream capacity exceeds platform limit".into())
                 })?;
                 if io_profile.trim() == "wal" && capacity == 0 && stored != 0 {
-                    return Err(KernelError::NotCommitted(
-                        "unbounded WAL requested on a finite stream".into(),
+                    // As with an immutable entry type below, a retry cannot
+                    // fix this conflict. Do not advertise a transient failure.
+                    return Err(KernelError::PermissionDenied(
+                        "stream retention immutable (finite to keep-forever)".into(),
                     ));
                 }
                 if !self.stream_manager.has(&address.key()) {
