@@ -88,7 +88,25 @@ pub fn ensure_agent_state_stream<K: KernelSyscall>(
     ensure_mailbox_stream(kernel, ctx, &agent_state_path(agent_name))
 }
 
-/// Provision the 1:1 conversation between `agent_name` and `peer_name`,
+/// The WAL interprets zero as keep-forever. A byte budget cannot account
+/// for a peer who has never been online. Do not reuse the legacy RAM size.
+pub const DURABLE_TRANSCRIPT_RETENTION: usize = 0;
+
+const LEGACY_MAILBOX: (&str, usize) = (MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY);
+
+/// Provision for fenced delivery or offline import. Require a non-trimming
+/// WAL even on reopen. Never fall back to a process-local ring.
+pub fn ensure_durable_conversation<K: KernelSyscall>(
+    kernel: &K,
+    ctx: &OperationContext,
+    agent: &str,
+    peer: &str,
+) -> Result<(), String> {
+    let stream = ("wal", DURABLE_TRANSCRIPT_RETENTION);
+    provision_conversation(kernel, ctx, agent, peer, stream)
+}
+
+/// Provision the legacy 1:1 conversation between `agent_name` and `peer_name`,
 /// idempotently, and index it from BOTH participants' presences.
 ///
 /// Creates the conversation's directory layer, its append-only transcript
@@ -126,6 +144,16 @@ pub fn ensure_conversation<K: KernelSyscall>(
     agent_name: &str,
     peer_name: &str,
 ) -> Result<(), String> {
+    provision_conversation(kernel, ctx, agent_name, peer_name, LEGACY_MAILBOX)
+}
+
+fn provision_conversation<K: KernelSyscall>(
+    kernel: &K,
+    ctx: &OperationContext,
+    agent_name: &str,
+    peer_name: &str,
+    stream: (&str, usize),
+) -> Result<(), String> {
     if !addresses::valid_agent_segment(agent_name) || !addresses::valid_agent_segment(peer_name) {
         return Err("conversation participants must each be one valid agent name".into());
     }
@@ -151,6 +179,11 @@ pub fn ensure_conversation<K: KernelSyscall>(
     {
         if existing.entry_type != DT_STREAM {
             return Err(format!("{transcript} exists but is not a DT_STREAM"));
+        }
+        // Stat reports the live tail. Only a typed reopen checks the
+        // original retention budget, including on an empty legacy stream.
+        if stream != LEGACY_MAILBOX {
+            return ensure_entry(kernel, ctx, &transcript, Entry::Stream(stream));
         }
         return Ok(());
     }
@@ -185,7 +218,7 @@ pub fn ensure_conversation<K: KernelSyscall>(
     }
 
     // Last — see the completion-sentinel note above.
-    ensure_mailbox_stream(kernel, ctx, &transcript)
+    ensure_entry(kernel, ctx, &transcript, Entry::Stream(stream))
 }
 
 /// Create `path` as a DT_DIR, idempotently.
@@ -198,7 +231,7 @@ fn ensure_dir<K: KernelSyscall>(
     ctx: &OperationContext,
     path: &str,
 ) -> Result<(), String> {
-    ensure_entry(kernel, ctx, path, DT_DIR, None).map_err(|e| format!("ensure dir {path}: {e}"))
+    ensure_entry(kernel, ctx, path, Entry::Dir).map_err(|e| format!("ensure dir {path}: {e}"))
 }
 
 /// The conversation root a chat-list entry stands for, whichever shape it is.
@@ -284,7 +317,13 @@ fn index_conversation<K: KernelSyscall>(
             _ => Err(format!("{alias} is not a conversation index entry")),
         };
     }
-    ensure_entry(kernel, ctx, alias, DT_LINK, Some(target))
+    ensure_entry(kernel, ctx, alias, Entry::Link(target))
+}
+
+enum Entry<'a> {
+    Dir,
+    Link(&'a str),
+    Stream((&'a str, usize)),
 }
 
 /// The shared `sys_setattr` shape for directories, indexes and streams. The 22
@@ -294,13 +333,12 @@ fn ensure_entry<K: KernelSyscall>(
     kernel: &K,
     ctx: &OperationContext,
     path: &str,
-    entry_type: u8,
-    link_target: Option<&str>,
+    entry: Entry<'_>,
 ) -> Result<(), String> {
-    let (profile, capacity) = if entry_type == DT_STREAM {
-        (MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY)
-    } else {
-        ("", 0)
+    let (entry_type, link_target, profile, capacity) = match entry {
+        Entry::Dir => (DT_DIR, None, "", 0),
+        Entry::Link(target) => (DT_LINK, Some(target), "", 0),
+        Entry::Stream((profile, capacity)) => (DT_STREAM, None, profile, capacity),
     };
     kernel
         .sys_setattr(
@@ -356,7 +394,7 @@ pub fn ensure_mailbox_stream<K: KernelSyscall>(
     ctx: &OperationContext,
     path: &str,
 ) -> Result<(), String> {
-    ensure_entry(kernel, ctx, path, DT_STREAM, None).map_err(|error| {
+    ensure_entry(kernel, ctx, path, Entry::Stream(LEGACY_MAILBOX)).map_err(|error| {
         format!("ensure_mailbox_stream({path}) io_profile={MAILBOX_IO_PROFILE:?}: {error}")
     })
 }

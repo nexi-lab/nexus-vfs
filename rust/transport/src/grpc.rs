@@ -2949,7 +2949,7 @@ pub(crate) mod tests {
             .bring_up_services(vec![a2a::service_decl(true)])
             .unwrap();
         let ctx = OperationContext::new("owner", "root", true, None, true);
-        a2a::ensure_conversation(kernel.as_ref(), &ctx, "alice", "bob").unwrap();
+        a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "alice", "bob").unwrap();
         let path = a2a::conversation_transcript_path(&a2a::conversation_id("alice", "bob"));
         let mut svc = VfsServiceImpl::for_test(kernel.clone());
         svc.auth = Arc::new(TestAuth);
@@ -3043,7 +3043,7 @@ pub(crate) mod tests {
         assert_eq!(original.commit(), Err(ReceiveError::Lost));
         assert_eq!(calls.load(Ordering::SeqCst), 6);
 
-        a2a::ensure_conversation(kernel.as_ref(), &ctx, "bob", "carol").unwrap();
+        a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "bob", "carol").unwrap();
         let other_path = a2a::conversation_transcript_path(&a2a::conversation_id("bob", "carol"));
         let c = connect("c");
         assert_eq!(
@@ -3176,7 +3176,7 @@ pub(crate) mod tests {
             replacement.head("dave", 0),
             Err(ReceiveError::MissingTranscript)
         );
-        a2a::ensure_conversation(kernel.as_ref(), &ctx, "bob", "dave").unwrap();
+        a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "bob", "dave").unwrap();
         let third_path = a2a::conversation_transcript_path(&a2a::conversation_id("bob", "dave"));
         assert_eq!(
             connect("d")

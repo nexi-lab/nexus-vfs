@@ -126,6 +126,9 @@ jobs:
           .github/scripts/named-tests.sh inspection_keeps_the_unmounted_store_selected_before_authorization -- cargo --config .github/ci/functional-tests.toml test --locked -p kernel --test boot_metastore -- --exact
           .github/scripts/named-tests.sh a_forwarded_grant_and_renewal_start_at_the_accepting_leader forwarded_renewal_preserves_exclusive_ownership_against_a_leader_side_contender -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_forwarded_lease_time -- --exact
           cargo --config .github/ci/functional-tests.toml test --locked -p transport --test receiver_migration -- --test-threads=1
+          .github/scripts/named-tests.sh receiver_service_over_rpc_fences_replaced_proofs_and_redelivers_uncommitted_input stream_delivery_rpc_replays_zero_and_never_falls_back_to_an_unkeyed_write -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --lib -- --test-threads=1
+          .github/scripts/named-tests.sh stream_delivery_kernel_to_raft_retries_are_scoped_to_the_writer lost_reply_replays_offset_across_reopen_trim_and_snapshot -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --lib -- --test-threads=1
+          cargo --config .github/ci/functional-tests.toml test --locked -p a2a --test conversation_provisioning -- --test-threads=1
       - name: Exercise the original released founder upgrade and rollback against the candidate
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' && steps.baseline.outcome == 'success' }}
         env:

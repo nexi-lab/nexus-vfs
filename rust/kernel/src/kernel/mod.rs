@@ -1893,6 +1893,17 @@ impl Kernel {
         let route = inode.route.as_ref();
         if let Some(meta) = inode.get()? {
             if meta.entry_type == DT_STREAM {
+                // A WAL's byte budget belongs to the inode, even before the
+                // first cold segment exists. A reopen cannot turn a rolling
+                // log into a keep-forever one (or silently enable trimming).
+                let stored = usize::try_from(meta.size).map_err(|_| {
+                    KernelError::IOError("stream capacity exceeds platform limit".into())
+                })?;
+                if io_profile.trim() == "wal" && capacity == 0 && stored != 0 {
+                    return Err(KernelError::NotCommitted(
+                        "unbounded WAL requested on a finite stream".into(),
+                    ));
+                }
                 if !self.stream_manager.has(&address.key()) {
                     // Reconstruct the SAME backend the creator installed — run
                     // the io_profile waterfall, NOT a memory-only create_stream.
@@ -1903,14 +1914,14 @@ impl Kernel {
                     // Without this a peer sending to someone else's message stream,
                     // or reading a mailbox created on the other machine, hits
                     // StreamNotFound. The inode already exists, so no re-write.
-                    self.install_stream_backend(address, capacity, io_profile, path, route)?;
+                    self.install_stream_backend(address, stored, io_profile, path, route)?;
                 }
                 return Ok(SysSetAttrResult {
                     path: path.to_string(),
                     created: false,
                     entry_type: DT_STREAM as i32,
                     backend_name: None,
-                    capacity: Some(capacity),
+                    capacity: Some(stored),
                     updated: Vec::new(),
                     shm_path: None,
                     data_rd_fd: None,
@@ -2049,7 +2060,11 @@ impl Kernel {
                 self.seal_policy(),
                 retention,
             ),
-            None => crate::core::stream::wal::WalStreamCore::new(store, address.path.clone()),
+            None => crate::core::stream::wal::WalStreamCore::hot_only(
+                store,
+                address.path.clone(),
+                retention,
+            ),
         };
         Ok(Some(Arc::new(core)))
     }

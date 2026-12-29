@@ -270,6 +270,12 @@ impl WalStreamCore {
     /// unbounded-in-raft behaviour). Used by non-federated callers and by every
     /// existing unit test.
     pub fn new(store: Arc<dyn MetaStore>, stream_id: String) -> Self {
+        Self::hot_only(store, stream_id, 0)
+    }
+
+    // Even without a local cold backend another replica can seal and
+    // trim. Admission must use the same budget on every member.
+    pub(crate) fn hot_only(store: Arc<dyn MetaStore>, stream_id: String, retention: u64) -> Self {
         let prefix = wal_stream_prefix(&stream_id);
         Self {
             store,
@@ -281,7 +287,7 @@ impl WalStreamCore {
             seal_in_flight: Arc::new(AtomicBool::new(false)),
             known_floor: Arc::new(AtomicU64::new(0)),
             seg_cache: Arc::new(Mutex::new(None)),
-            retention: 0,
+            retention,
             record_owner: None,
             last_append_ms: AtomicI64::new(0),
         }
@@ -298,20 +304,10 @@ impl WalStreamCore {
         policy: SealPolicy,
         retention: u64,
     ) -> Self {
-        let prefix = wal_stream_prefix(&stream_id);
         Self {
-            store,
-            stream_id,
-            prefix,
-            closed: AtomicBool::new(false),
             cold: Some(cold),
             policy,
-            seal_in_flight: Arc::new(AtomicBool::new(false)),
-            known_floor: Arc::new(AtomicU64::new(0)),
-            seg_cache: Arc::new(Mutex::new(None)),
-            retention,
-            record_owner: None,
-            last_append_ms: AtomicI64::new(0),
+            ..Self::hot_only(store, stream_id, retention)
         }
     }
 
@@ -787,6 +783,14 @@ impl StreamBackend for WalStreamCore {
         expected: Option<u64>,
     ) -> Result<u64, MetaStoreError> {
         self.check_delivery_support()?;
+        // Byte retention is independent of consumer progress. In particular
+        // an offline consumer need not have committed its first offset yet.
+        // Keep bounded logs usable for ordinary I/O and request lookup.
+        if self.retention != 0 {
+            return Err(MetaStoreError::NotCommitted(
+                "durable consumer requires an unbounded WAL".into(),
+            ));
+        }
         self.store.stream_progress(&self.prefix, lease, expected)
     }
 

@@ -46,7 +46,7 @@ fn actor(name: &str) -> OperationContext {
     ctx
 }
 
-fn with_wal(test: impl FnOnce(&Kernel, &str)) {
+fn with_zone(test: impl FnOnce(&Arc<Kernel>)) {
     let directory = tempfile::tempdir().unwrap();
     let manager = nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
     let zone = manager.create_zone("root").unwrap();
@@ -69,20 +69,134 @@ fn with_wal(test: impl FnOnce(&Kernel, &str)) {
     kernel
         .bring_up_services(vec![a2a::service_decl(true)])
         .unwrap();
+    test(&kernel);
+}
+
+fn with_wal(test: impl FnOnce(&Kernel, &str)) {
+    with_zone(|kernel| {
+        let ctx = OperationContext::new("owner", "root", true, None, true);
+        a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "a", "b").unwrap();
+        let cid = conversation_id("a", "b");
+        test(kernel, &conversation_transcript_path(&cid));
+        for name in ["a", "b"] {
+            let register = conversation_reader_path(&cid, name);
+            for file in [
+                format!("{register}.seen"),
+                register,
+                format!("/agents/{name}/receiver.lock"),
+            ] {
+                assert!(kernel.try_stat(&file, "root").unwrap().is_none(), "{file}");
+            }
+        }
+    });
+}
+
+#[test]
+fn offline_consumers_keep_the_first_cold_frame_across_reopen() {
+    const NAME: &str = "offline_consumers_keep_the_first_cold_frame_across_reopen";
+    const CHILD: &str = "NEXUS_OFFLINE_DELIVERY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Only this child shrinks the production seal thresholds.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, NAME)
+            .env("NEXUS_STREAM_HOT_WINDOW", "1")
+            .env("NEXUS_STREAM_SEAL_BATCH", "2")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("offline cold replay passed"),
+            "{log}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(std::env::var(CHILD).unwrap(), NAME);
+    with_zone(cold_replay);
+    println!("offline cold replay passed");
+}
+
+fn cold_replay(kernel: &Arc<Kernel>) {
+    use backends::storage::path_local::PathLocalBackend;
+    use kernel::core::stream::wal::wal_stream_prefix;
+
+    let storage = tempfile::tempdir().unwrap();
+    let cache = Arc::new(PathLocalBackend::new(storage.path(), false).unwrap());
+    let coordinator = kernel.distributed_coordinator();
+    let store = coordinator.metastore_for_zone(kernel, "root").unwrap();
+    let mount = |k: &Kernel| {
+        k.install_mount_metastore(Kernel::canonical_mount_key("/", "root"), store.clone());
+        k.set_federation_cache(cache.clone());
+    };
+    mount(kernel);
     let ctx = OperationContext::new("owner", "root", true, None, true);
-    a2a::ensure_conversation(kernel.as_ref(), &ctx, "a", "b").unwrap();
-    let cid = conversation_id("a", "b");
-    test(&kernel, &conversation_transcript_path(&cid));
-    for name in ["a", "b"] {
-        let register = conversation_reader_path(&cid, name);
-        for file in [
-            format!("{register}.seen"),
-            register,
-            format!("/agents/{name}/receiver.lock"),
-        ] {
-            assert!(kernel.try_stat(&file, "root").unwrap().is_none(), "{file}");
+    a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "a", "b").unwrap();
+    a2a::ensure_conversation(kernel.as_ref(), &ctx, "a", "c").unwrap();
+    let path = conversation_transcript_path(&conversation_id("a", "b"));
+    let finite = conversation_transcript_path(&conversation_id("a", "c"));
+    let (a, b) = (actor("a"), actor("b"));
+    // The legacy stream is empty. A stat of its tail cannot prove retention.
+    assert!(a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "a", "c").is_err());
+    let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+    assert!(matches!(
+        alice.next("c", 0),
+        Err(kernel::kernel::KernelError::NotCommitted(_))
+    ));
+    let body = "x".repeat(40_000);
+    for (target, peer) in [(&path, "b"), (&finite, "c")] {
+        for i in 0..3 {
+            let id = format!("id-{i}");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "from": "a", "to": peer, "body": body, "send_id": id
+            }))
+            .unwrap();
+            let mode = WriteMode::StreamOnce(id.as_bytes());
+            let result = kernel.write(target, &a, &bytes, mode).unwrap();
+            assert_eq!(result.size, i);
+            if target == &path && i == 0 {
+                alice.next("b", 0).unwrap().unwrap().commit().unwrap();
+            }
         }
     }
+    let prefix = wal_stream_prefix(&path);
+    let control = wal_stream_prefix(&finite);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let sealed = || store.stream_floor(&prefix).unwrap() >= 2;
+    let trimmed = || store.stream_earliest(&control).unwrap() >= 2;
+    while !sealed() || !trimmed() {
+        assert!(std::time::Instant::now() < until, "expected seal and trim");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(store.stream_earliest(&prefix).unwrap(), 0);
+    alice.release().unwrap();
+
+    // Rebuild the handles from replicated inodes. A legacy opener's
+    // different byte budget must not change the durable WAL's policy.
+    let fresh = Arc::new(Kernel::new());
+    fresh.set_distributed_coordinator(coordinator);
+    fresh.arm_stream_materializer();
+    fresh.vfs_router_arc().add_mount("/", "root", None, false);
+    mount(&fresh);
+    assert!(!fresh.has_stream(&path));
+    a2a::ensure_mailbox_stream(fresh.as_ref(), &ctx, &path).unwrap();
+    a2a::ensure_durable_conversation(fresh.as_ref(), &ctx, "b", "a").unwrap();
+    assert!(a2a::ensure_durable_conversation(fresh.as_ref(), &ctx, "a", "c").is_err());
+    let alice = Receiver::claim(&fresh, &a, 60).unwrap().unwrap();
+    let bob = Receiver::claim(&fresh, &b, 60).unwrap().unwrap();
+    for (seat, peer, start) in [(&alice, "b", 1), (&bob, "a", 0)] {
+        for i in start..3 {
+            let frame = seat.next(peer, 0).unwrap().unwrap();
+            assert_eq!(frame.offset(), i);
+            let data: serde_json::Value = serde_json::from_slice(frame.data()).unwrap();
+            assert_eq!(data["body"], body);
+            assert_eq!(data["send_id"], format!("id-{i}"));
+            frame.commit().unwrap();
+        }
+        assert!(seat.next(peer, 0).unwrap().is_none());
+    }
+    alice.release().unwrap();
+    bob.release().unwrap();
 }
 
 #[test]
@@ -91,7 +205,7 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
     with_wal(|kernel, path| {
         let ctx = OperationContext::new("owner", "root", true, None, true);
         for i in 0..128 {
-            a2a::ensure_conversation(kernel, &ctx, "a", &format!("idle-{i}")).unwrap();
+            a2a::ensure_durable_conversation(kernel, &ctx, "a", &format!("idle-{i}")).unwrap();
         }
         let a = actor("a");
         let mut inbox = RemoteReceiver::claim_with(|method, data| {
@@ -192,7 +306,7 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
             assert!(inbox.commit("b", start).unwrap());
             assert!(!parked.is_finished());
             let ctx = OperationContext::new("owner", "root", true, None, true);
-            a2a::ensure_conversation(kernel, &ctx, "a", "c").unwrap();
+            a2a::ensure_durable_conversation(kernel, &ctx, "a", "c").unwrap();
             assert_eq!(parked.join().unwrap(), Ok(true));
         });
         let peers = inbox.peers(&[], 0).unwrap();

@@ -3617,7 +3617,7 @@ mod tests {
                 "wal",
                 "root",
                 false,
-                65_536,
+                0,
                 None,
                 None,
                 None,

@@ -224,6 +224,20 @@ A discovery hint cannot advance progress or prove host consumption.
 
 ### Opt-in consumption
 
+Provision with `ensure_durable_conversation` or its remote equivalent,
+`sys_setattr(DT_STREAM, io_profile="wal", capacity=0)`. Zero keeps sealed
+segments. Cold storage still bounds the hot working set. Its disk use and
+the request index grow with history, so budget for both before enabling
+delivery. Offline participants may have no recorded position yet. Trimming
+based on byte count or only on known positions could lose their first frame.
+
+The former 65,536-byte mailbox ring is for legacy fallback. Its capacity
+would set a finite WAL retention budget. A typed keep-forever reopen and
+durable consumer progress both reject that configuration, even on an empty
+log. Neither operation rewrites the budget. A generic keyed append alone
+does not opt a rolling log into durable consumption. Stat exposes the live
+tail and cannot establish retention.
+
 The embedded service calls `Receiver::claim(kernel, ctx, ttl_secs)` once per
 actor and `receiver.next(peer, timeout_ms)` for each known peer. The caller
 must provide the authenticated operation context. The service derives the
@@ -535,7 +549,8 @@ reads a production directory, issues credentials or changes source files.
    same ID from different writers remain independent. The old best-effort
    seen set must agree with the consumed prefix if supplied. It cannot fill
    a gap or limit replay detection to its last 512 IDs.
-3. Provision the same pair in an isolated destination WAL. Acquire the
+3. Provision the same pair with `ensure_durable_conversation` in an
+   isolated destination WAL with keep-forever retention. Acquire the
    existing receiver seats under both original authenticated identities.
    Pass the seats to `restore` in reader order and maintain their leases.
    The destination must be empty or a prefix of this exact keyed import.
