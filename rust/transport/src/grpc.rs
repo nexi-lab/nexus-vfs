@@ -3300,33 +3300,50 @@ pub(crate) mod tests {
             .add_mount("/logs", "root", None, false);
         let path = "/logs/events";
         let ctx = kernel::kernel::OperationContext::new("owner", "root", true, None, true);
-        kernel
-            .sys_setattr(
-                path,
-                &ctx,
-                kernel::meta_store::DT_STREAM as i32,
-                "",
-                None,
-                None,
-                None,
-                "wal",
-                "root",
-                false,
-                65_536,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
+        let old = "/logs/pre-selection";
+        for path in [path, old] {
+            kernel
+                .sys_setattr(
+                    path,
+                    &ctx,
+                    kernel::meta_store::DT_STREAM as i32,
+                    "",
+                    None,
+                    None,
+                    None,
+                    "wal",
+                    "root",
+                    false,
+                    65_536,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        // Make the old WAL nonempty before any stream reader selection.
+        // Its missing receipt index must travel as terminal unknown through
+        // the real Raft store, kernel, server and synchronous RPC decoder.
+        kernel.stream_write_nowait(old, b"old", &ctx).unwrap();
         let client = connect(VfsServiceImpl::for_test(kernel.clone()));
+        let stale = kernel::kernel::stream_delivery::stream_ticket(0, 83);
+        for _ in 0..2 {
+            assert!(matches!(
+                client.write_stream_once(old, b"retry", stale.as_bytes()),
+                Err(ConditionalContentError::Failed(
+                    kernel::kernel::KernelError::StreamReceiptExpired
+                ))
+            ));
+        }
+        assert_eq!(kernel.stream_tail(old).unwrap(), 1);
         assert!(client.write_stream_once(path, b"frame", b"").is_err());
         assert!(client
             .write_stream_once("/logs/missing", b"frame", b"k")
@@ -3350,6 +3367,27 @@ pub(crate) mod tests {
             Err(ConditionalContentError::Failed(_))
         ));
         assert_eq!(kernel.stream_tail(path).unwrap(), 2);
+        let ticket = kernel::kernel::stream_delivery::stream_ticket(2, 37);
+        let future = kernel::kernel::stream_delivery::stream_ticket(100, 37);
+        for refused in [future.as_bytes(), b"nxw1-short"] {
+            assert!(matches!(
+                new_client.write_stream_once(path, b"ticket", refused),
+                Err(ConditionalContentError::Failed(_))
+            ));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                new_client
+                    .write_stream_once(path, b"ticket", ticket.as_bytes())
+                    .unwrap(),
+                2
+            );
+        }
+        assert_eq!(
+            new_client.write_stream_once(path, b"frame", b"k").unwrap(),
+            0
+        );
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
         let hub = HubStub::default();
         let legacy = connect(hub.clone());
         assert!(matches!(

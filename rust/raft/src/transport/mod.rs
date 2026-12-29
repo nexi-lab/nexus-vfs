@@ -394,6 +394,7 @@ fn proto_result_to_command_result(
         }
         Some(ProtoVariant::ValueResult(bytes)) => CommandResult::Value(bytes),
         Some(ProtoVariant::StreamReplay(offset)) => CommandResult::StreamReplay(offset),
+        Some(ProtoVariant::StreamReceiptExpired(_)) => CommandResult::StreamReceiptExpired,
         Some(ProtoVariant::MetadataResult(_)) | None => CommandResult::Success,
     }
 }

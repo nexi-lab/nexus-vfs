@@ -29,8 +29,8 @@ pub use crate::extensions::record_protection::{RecordProtection, RecordProtectio
 pub use crate::abc::meta_store::{
     pas_update_content_id, FileMetadata, MetaStore, MetaStoreError, MetadataVisibility,
     PaginatedList, PathEtag, PathValueStr, PutIfVersionResult, StatLookup, StreamAppend,
-    StreamSegment, VisibilityError, DT_DIR, DT_EXTERNAL_STORAGE, DT_LINK, DT_MOUNT, DT_PIPE,
-    DT_REG, DT_STREAM,
+    StreamRequest, StreamSegment, VisibilityError, DT_DIR, DT_EXTERNAL_STORAGE, DT_LINK, DT_MOUNT,
+    DT_PIPE, DT_REG, DT_STREAM,
 };
 
 use dashmap::DashMap;

@@ -419,6 +419,8 @@ fn stream_delivery_reader_survives_compaction_without_reinterpreting_old_formats
     let mut old = record.clone();
     old[..8].copy_from_slice(WIDE_MEMBER_FORMAT);
     assert!(LogBoundary::decode(Some(&old)).is_err());
+    old[..8].copy_from_slice(b"NXRMEM03");
+    assert!(LogBoundary::decode(Some(&old)).is_err());
     let mut bad = record;
     bad[9] &= !(MemberReader::StreamDelivery as u8);
     assert!(LogBoundary::decode(Some(&bad)).is_err());

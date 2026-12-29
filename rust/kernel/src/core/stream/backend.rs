@@ -6,6 +6,7 @@
 
 #[derive(Debug)]
 pub enum StreamError {
+    ReceiptExpired,
     MetadataVisibility(crate::meta_store::VisibilityError),
     Closed(&'static str),
     Full(usize, usize),
@@ -75,7 +76,7 @@ pub trait StreamBackend: Send + Sync {
     fn push_frame(
         &self,
         data: &[u8],
-        request: Option<[u8; 32]>,
+        request: Option<crate::meta_store::StreamRequest>,
     ) -> Result<crate::meta_store::StreamAppend, StreamError> {
         if request.is_some() {
             return Err(StreamError::NotReplicated(

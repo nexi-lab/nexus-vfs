@@ -35,7 +35,7 @@ pub enum MemberReader {
     MountUnlink = 8192,
     MountReplacement = 16384,
     MetadataPresence = 32768,
-    /// Appended to the serialized enum. The bit is valid only in v3 reader records.
+    /// Appended to the serialized enum. The bit is valid only in v4 reader records.
     StreamDelivery = 128,
 }
 
@@ -117,6 +117,7 @@ impl Command {
                 Some(StorageProtocol::LogCodec(MemberReader::MetadataPresence))
             }
             Self::AppendStreamOnce { .. }
+            | Self::AppendStreamTicket { .. }
             | Self::CommitStreamFrame { .. }
             | Self::AcquireExclusiveLease { .. }
             | Self::RenewExclusiveLease { .. } => {

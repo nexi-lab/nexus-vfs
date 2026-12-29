@@ -36,6 +36,9 @@ fn decode_append(
     use vfs_proto::write_stream_once_response::Outcome;
     match response.outcome {
         Some(Outcome::Offset(offset)) if offset < u64::MAX => Ok(offset),
+        Some(Outcome::ReceiptExpired(true)) => Err(ConditionalContentError::Failed(
+            crate::kernel::KernelError::StreamReceiptExpired,
+        )),
         Some(Outcome::Failure(error)) => Err(decode_failure(error)),
         _ => Err(ConditionalContentError::Unknown(
             "missing or invalid stream offset".into(),
@@ -173,8 +176,15 @@ fn stream_delivery_requires_explicit_offset_even_when_zero() {
     use vfs_proto::{write_stream_once_response::Outcome, WriteStreamOnceResponse};
     let decode = |outcome| decode_append(WriteStreamOnceResponse { outcome });
     assert_eq!(decode(Some(Outcome::Offset(0))).unwrap(), 0);
+    assert!(matches!(
+        decode(Some(Outcome::ReceiptExpired(true))),
+        Err(ConditionalContentError::Failed(
+            crate::kernel::KernelError::StreamReceiptExpired
+        ))
+    ));
     for incomplete in [
         None,
+        Some(Outcome::ReceiptExpired(false)),
         Some(Outcome::Offset(u64::MAX)),
         Some(Outcome::Failure(
             vfs_proto::ConditionalContentFailure::default(),

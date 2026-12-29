@@ -438,6 +438,15 @@ pub enum Command {
         holder_info: String,
         now_secs: u64,
     },
+    /// The kernel binds the observed lower bound into the request digest.
+    /// Keep the original opaque-id command's wire layout intact.
+    AppendStreamTicket {
+        stream_prefix: String,
+        request: [u8; 32],
+        observed_tail: u64,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
 }
 
 enum MetadataCondition {
@@ -502,7 +511,9 @@ impl Command {
         }
         if matches!(
             self,
-            Self::AppendStreamOnce { .. } | Self::CommitStreamFrame { .. }
+            Self::AppendStreamOnce { .. }
+                | Self::AppendStreamTicket { .. }
+                | Self::CommitStreamFrame { .. }
         ) {
             return Err(super::RaftError::UnsupportedOperation(
                 "durable stream delivery requires strong submission",
@@ -606,6 +617,8 @@ pub enum CommandResult {
     ParentMount(mount_parent::Outcome),
     /// Original offset returned without publishing an entry or waking readers.
     StreamReplay(u64),
+    /// No write on this attempt. A prior attempt may have committed.
+    StreamReceiptExpired,
 }
 
 // Advisory lock types — `HolderInfo`, `LockInfo`, `LockAcquireResult`,
@@ -2368,7 +2381,7 @@ impl FullStateMachine {
             Command::CommitStreamFrame { .. } => Err(super::RaftError::InvalidState(
                 "stream progress requires the metadata transaction".into(),
             )),
-            Command::AppendStreamEntry { .. } | Command::AppendStreamOnce { .. } => Err(super::RaftError::InvalidState(
+            Command::AppendStreamEntry { .. } | Command::AppendStreamOnce { .. } | Command::AppendStreamTicket { .. } => Err(super::RaftError::InvalidState(
                 "AppendStreamEntry must apply via execute_metadata_in_txn (the offset is \
                  assigned atomically at raft apply); the non-txn path must never receive it"
                     .into(),
@@ -2599,6 +2612,11 @@ impl FullStateMachine {
                 data,
                 ..
             }
+            | Command::AppendStreamTicket {
+                stream_prefix,
+                data,
+                ..
+            }
             | Command::GuardedRecord {
                 mutation:
                     GuardedRecordMutation::Append {
@@ -2627,19 +2645,30 @@ impl FullStateMachine {
                     .as_ref()
                     .and_then(|v| <[u8; 8]>::try_from(v.value()).ok())
                     .map(u64::from_be_bytes);
-                if tail.is_some()
-                    && seq.is_none()
-                    && matches!(command, Command::AppendStreamOnce { .. })
-                {
+                let keyed = match command {
+                    Command::AppendStreamOnce { request, .. } => Some((request, None)),
+                    Command::AppendStreamTicket {
+                        request,
+                        observed_tail,
+                        ..
+                    } => Some((request, Some(*observed_tail))),
+                    _ => None,
+                };
+                if tail.is_some() && seq.is_none() && keyed.is_some() {
                     return Err(super::RaftError::Storage("invalid stream tail".into()));
                 }
+                let fresh = tail.is_none();
                 drop(tail);
+                if fresh && matches!(command, Command::AppendStreamEntry { .. }) {
+                    self.mark_fresh_stream(txn, &mut table, stream_prefix)?;
+                }
                 let seq = seq.unwrap_or(0);
-                if let Command::AppendStreamOnce { request, .. } = command {
+                if let Some((request, observed_tail)) = keyed {
                     if let Some(result) = stream_delivery::reserve_append(
                         &mut table,
                         stream_prefix,
                         request,
+                        observed_tail,
                         data,
                         seq,
                     )? {

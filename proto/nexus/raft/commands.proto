@@ -77,6 +77,8 @@ message RaftResponse {
     uint32 cas_version = 6;
     // Earlier committed offset. No new entry was appended on this request.
     uint64 stream_replay = 7;
+    // The receipt aged out. This attempt wrote nothing. The prior outcome is unknown.
+    bool stream_receipt_expired = 8;
   }
 }
 

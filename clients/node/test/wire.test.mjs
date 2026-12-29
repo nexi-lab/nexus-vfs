@@ -97,6 +97,9 @@ test('a keyed stream append preserves its opaque id and distinguishes offset zer
   const unknown = response({ failure: { kind: 'UNKNOWN' } })
   assert.equal(unknown.outcome, 'failure')
   assert.equal(unknown.failure.kind, 'UNKNOWN')
+  const expired = response({ receipt_expired: true })
+  assert.equal(expired.outcome, 'receipt_expired')
+  assert.equal(expired.receipt_expired, true)
   assert.equal(response({}).outcome, undefined)
 })
 

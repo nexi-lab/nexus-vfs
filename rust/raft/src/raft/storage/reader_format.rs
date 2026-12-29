@@ -27,7 +27,7 @@ const ALL_READERS: u16 = WIDE_READERS | MemberReader::StreamDelivery as u16;
 const BOTH: u16 = REPLICA_CONTROL | FILE_BODIES;
 const MEMBER_FORMAT: &[u8; 8] = b"NXRMEM01";
 const WIDE_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM02";
-const STREAM_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM03";
+const STREAM_MEMBER_FORMAT: &[u8; 8] = b"NXRMEM04";
 const VERSIONED_INDEX: &[u8; 8] = b"NXRIDX01";
 
 #[derive(Clone, Copy)]

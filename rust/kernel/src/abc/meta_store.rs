@@ -132,6 +132,14 @@ impl From<StatLookup> for SharedStatLookup {
 
 pub use contracts::metadata_visibility::MetadataVisibility;
 
+/// One authenticated retry identity. Only new, explicitly versioned tickets
+/// carry a lower bound. An existing opaque id has no trustworthy age.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRequest {
+    pub digest: [u8; 32],
+    pub observed_tail: Option<u64>,
+}
+
 /// Outcome at the stream's serialization point. A replay must not trigger
 /// another notification, post-write hook, mtime update or seal.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -172,6 +180,8 @@ pub enum MetaStoreError {
     /// committed, so a retry may apply it twice. A caller that must not
     /// duplicate the write reads the state back before retrying.
     OutcomeUnknown(String),
+    /// The original outcome is unknown and the same request cannot be retried.
+    StreamReceiptExpired,
 }
 
 impl MetaStoreError {
@@ -190,7 +200,7 @@ impl MetaStoreError {
             Self::IOError(_) | Self::Unavailable(_) | Self::NotFound(_) | Self::NotCommitted(_) => {
                 true
             }
-            Self::OutcomeUnknown(_) | Self::Visibility(_) => false,
+            Self::OutcomeUnknown(_) | Self::Visibility(_) | Self::StreamReceiptExpired => false,
         }
     }
 }
@@ -210,6 +220,7 @@ impl std::fmt::Display for MetaStoreError {
             Self::NotFound(key) => write!(f, "metastore key not found: {key}"),
             Self::IOError(msg) => write!(f, "metastore I/O error: {msg}"),
             Self::NotCommitted(message) => f.write_str(message),
+            Self::StreamReceiptExpired => f.write_str("stream receipt expired, outcome unknown"),
             Self::OutcomeUnknown(msg) => {
                 write!(
                     f,
@@ -654,7 +665,7 @@ pub trait MetaStore: Send + Sync {
     fn append_stream_once(
         &self,
         _stream_prefix: &str,
-        _request: [u8; 32],
+        _request: StreamRequest,
         _data: &[u8],
     ) -> Result<StreamAppend, MetaStoreError> {
         Err(MetaStoreError::NotCommitted(

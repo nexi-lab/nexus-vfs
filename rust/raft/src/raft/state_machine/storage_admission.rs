@@ -23,7 +23,7 @@ pub(super) enum StorageFormat {
 // Mount-reference decoding and the protected-record dialect are independent.
 const MEMBER_READERS: &[u8] = b"member-readers-v1\0";
 const MEMBER_READERS_WIDE: &[u8] = b"member-readers-v2\0";
-const MEMBER_READERS_STREAM: &[u8] = b"member-readers-v3\0";
+const MEMBER_READERS_STREAM: &[u8] = b"member-readers-v4\0";
 const MOUNT_READER: &[u8] = b"mount-references-v1\0";
 
 const ORIGINAL_PARENT_READER: &[u8] = b"original-mount-parent-v1\0";
@@ -53,6 +53,9 @@ impl<'a> ReaderDomains<'a> {
         let Some(bytes) = bytes else {
             return Ok(Self::default());
         };
+        if bytes.starts_with(b"member-readers-v3\0") {
+            return Err(storage_error("unsupported draft stream reader selection"));
+        }
         let stream_format = bytes.starts_with(MEMBER_READERS_STREAM);
         let (selected_members, bytes) = if let Some(tagged) = bytes
             .strip_prefix(MEMBER_READERS_STREAM)

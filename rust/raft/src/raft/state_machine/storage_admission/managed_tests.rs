@@ -250,6 +250,8 @@ fn stream_delivery_reader_requires_an_explicit_version_and_capability() {
         );
         let invalid = [MEMBER_READERS_WIDE, &bits.to_be_bytes()].concat();
         assert!(ReaderDomains::decode(Some(&invalid)).is_err());
+        let draft = [b"member-readers-v3\0".as_slice(), &bits.to_be_bytes()].concat();
+        assert!(ReaderDomains::decode(Some(&draft)).is_err());
     }
     let invalid = [MEMBER_READERS_STREAM, &older.to_be_bytes()].concat();
     assert!(ReaderDomains::decode(Some(&invalid)).is_err());

@@ -209,6 +209,8 @@ message WriteStreamOnceResponse {
   oneof outcome {
     uint64 offset = 1; // The original frame position. Zero is valid.
     ConditionalContentFailure failure = 2;
+    // Terminal, unknown prior outcome. Never switch to a new request id.
+    bool receipt_expired = 3;
   }
 }
 

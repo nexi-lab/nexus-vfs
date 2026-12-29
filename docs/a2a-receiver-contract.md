@@ -467,17 +467,37 @@ commits the frame, next offset and receipt together. A replay returns the
 original offset in the existing stream write result (`size`) and emits no new
 append notification. Changing the payload under the same id is refused.
 
-The current implementation retains one receipt per request in the stream
-table for the WAL lifetime, including after segment trim and snapshot restore.
-Each value contains an eight-byte offset and a 32-byte payload digest.
-The index grows with distinct requests. There is no time-based eviction or
-guarantee of a fresh identity when reusing a deleted pathname. Guarded records
+For a fresh request, call `stream_ticket(observed_tail, nonce)` once with the
+stream's next record offset and a fresh 128-bit nonce. Persist the whole ID
+and frame before handoff. An observed tail is a lower bound. Raft alone
+assigns the actual offset. Never take a new observation for a submitted ID.
+
+The replicated state machine looks up the exact receipt first. The current
+candidate keeps 4,096 recent keyed results per WAL after ticket activation.
+Retiring offset `e` raises the persistent lower bound to `e + 1` in the same
+transaction as the replacement frame, receipt and tail. A missing ticket
+issued below this bound cannot append again. Its outcome is
+`StreamReceiptExpired`, which means **unknown, stop automatic retry**.
+That outcome also covers a delayed first submission. A later explicit
+business decision is required for any new send. Neither age nor the clock
+determines receipt retirement. The WAL and unread positions are independent.
+
+The limit is part of the ring layout. Qualify capacity against peak writes
+over the supported offline interval before activation. Unticketed IDs used
+for offline legacy import have no trustworthy issue position. Their exact
+receipts are retained as a separate prefix that stops growing at the first
+ticket. An opaque-only stream still grows with distinct requests. Never
+invent an issue offset for a legacy retry. An unmarked nonempty WAL cannot
+begin keyed delivery. A first ordinary append on a new WAL after replicated
+reader selection records its origin in the append transaction.
+
+Reusing a deleted pathname does not establish a new identity. Guarded records
 refuse keyed writes until the owner incarnation can be qualified in the same
-operation. Do not migrate applications that need either guarantee yet.
+operation. Keep migrations that need this guarantee disabled.
 
 The member must support the stream log codec before admitting the command.
 Managed zones use the existing member selection path. Local disk boundaries
-and snapshot selections use v3 records only when this codec is required.
+and snapshot selections use v4 records only when this codec is required.
 Earlier records with the formerly reserved bit remain invalid. Older readers
 cannot reopen upgraded stores. Never activate this on a live zone without
 qualifying its membership, upgrade and recovery paths.
@@ -487,7 +507,8 @@ consumer commit can trigger selection. Gate the receiver **before it claims
 a seat**. The leader checks the confirmed membership, including learners,
 and requires every member to offer the complete codec. A voting majority
 cannot override a missing reader. A released rc.23 member cannot offer it.
-The wire value `STORAGE_READER_STREAM_DELIVERY = 16` is an enum value.
+The wire value `STORAGE_READER_STREAM_DELIVERY = 17` is an enum value.
+Value 16 and the draft v3 on-disk selection are incompatible.
 The internal `MemberReader::StreamDelivery` bit is 128. The leader prepares
 its own disk and selects `RequireMemberReader` against the observed group
 configuration before submitting the data command. A fixed local group

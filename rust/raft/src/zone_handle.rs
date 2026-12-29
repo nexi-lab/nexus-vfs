@@ -395,6 +395,9 @@ impl ZoneHandle {
             CommandResult::LockResult(state) => Ok(state.acquired),
             CommandResult::CasResult { success, .. } => Ok(success),
             CommandResult::Value(_) | CommandResult::StreamReplay(_) => Ok(true),
+            CommandResult::StreamReceiptExpired => Err(RaftError::InvalidState(
+                "an expired receipt requires a typed stream outcome".into(),
+            )),
             CommandResult::ParentMount(_) => Err(RaftError::InvalidState(
                 "mount operations require a typed result".into(),
             )),

@@ -9,6 +9,33 @@ use crate::Permission;
 use contracts::lock_state::Locks;
 use std::sync::Arc;
 
+const TICKET_PREFIX: &str = "nxw1-";
+
+/// Issue once, before the first append. Persist and retry the entire id.
+/// The observed next offset is a lower bound, never the assigned position.
+/// A stale replica may issue a ticket too old for admission, never one that
+/// can revive a retired write. The nonce must be fresh for the writer.
+pub fn stream_ticket(observed_tail: u64, nonce: u128) -> String {
+    format!("{TICKET_PREFIX}{observed_tail:016x}-{nonce:032x}")
+}
+
+pub(super) fn ticket_tail(id: &[u8]) -> Result<Option<u64>, KernelError> {
+    let Some(body) = id.strip_prefix(TICKET_PREFIX.as_bytes()) else {
+        return Ok(None);
+    };
+    let invalid = || KernelError::NotCommitted("invalid stream ticket".into());
+    let (tail, nonce) = std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| s.split_once('-'))
+        .ok_or_else(invalid)?;
+    let tail = u64::from_str_radix(tail, 16).map_err(|_| invalid())?;
+    let nonce = u128::from_str_radix(nonce, 16).map_err(|_| invalid())?;
+    if id != stream_ticket(tail, nonce).as_bytes() {
+        return Err(invalid());
+    }
+    Ok(Some(tail))
+}
+
 struct LeaseTarget {
     backend: Arc<dyn Locks>,
     zone: String,
@@ -250,7 +277,7 @@ impl Kernel {
             .map_err(stream_mgr_err)?
             .ok_or_else(|| KernelError::FileNotFound(path.into()))?;
         stream
-            .append_offset(request)
+            .append_offset(request.digest)
             .map_err(|e| KernelError::from_metastore(&e, e.to_string()))
     }
 

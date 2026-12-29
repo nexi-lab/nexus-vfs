@@ -528,6 +528,11 @@ fn command_result_to_proto(result: &CommandResult) -> RaftResponse {
             error: None,
             result: Some(ProtoResponseResultVariant::StreamReplay(*offset)),
         },
+        CommandResult::StreamReceiptExpired => RaftResponse {
+            success: true,
+            error: None,
+            result: Some(ProtoResponseResultVariant::StreamReceiptExpired(true)),
+        },
         CommandResult::LockResult(lock_state) => {
             let first_holder = lock_state.holders.first();
             RaftResponse {
@@ -3953,7 +3958,14 @@ mod tests {
             super::super::proto_result_to_command_result(Some(wire)),
             CommandResult::StreamReplay(0)
         ));
+        let result = command_result_to_proto(&CommandResult::StreamReceiptExpired);
+        let wire = RaftResponse::decode(result.encode_to_vec().as_slice()).unwrap();
+        assert!(matches!(
+            super::super::proto_result_to_command_result(Some(wire)),
+            CommandResult::StreamReceiptExpired
+        ));
         let offered = log_codecs(1, true).into_inner().readers;
+        assert!(!offered.contains(&16));
         assert!(offered.contains(&(super::super::proto::StorageReader::StreamDelivery as i32)));
         assert!(log_codecs(1, false).into_inner().readers.is_empty());
     }
