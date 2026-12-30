@@ -36,6 +36,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -I .github/scripts/prepare-released-cluster.py
+      - name: Prepare the SudoCode Windows pin with the same protected verifier
+        working-directory: verifier
+        id: shipping
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -I - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("released", ".github/scripts/prepare-released-cluster.py")
+          verifier = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(verifier)
+          # sudoprivacy/sudocode 915709e50, rust/crates/service-host/runtime-artifacts.json.
+          verifier.RELEASE = "v0.8.29-rc.26"
+          verifier.DIGESTS = {
+              "windows-x86_64": "e4b789e051cc5f01a8aff64b1193b9cf37ed1a76d59c5aaab8efc1eeaf5d9da5",
+          }
+          root = Path(os.environ["RUNNER_TEMP"]) / "scode-prior"
+          root.mkdir()
+          os.environ["RUNNER_TEMP"] = str(root)
+          verifier.main()
+          PY
+      - name: Verify distinct released executables before starting a member
+        working-directory: verifier
+        env:
+          ORIGINAL: ${{ steps.baseline.outputs.binary }}
+          SHIPPING: ${{ steps.shipping.outputs.binary }}
+        run: |
+          set -euo pipefail
+          test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}"
+          test "$ORIGINAL" != "$SHIPPING"
+          "$ORIGINAL" --version | tee original.version
+          "$SHIPPING" --version | tee shipping.version
+          grep -F 'nexusd-cluster v0.8.29-rc.23 ' original.version
+          grep -F 'nexusd-cluster v0.8.29-rc.26 ' shipping.version
+          sha256sum "$ORIGINAL" "$SHIPPING"
       - uses: actions/checkout@v4
         with:
           path: candidate
@@ -158,4 +196,21 @@ jobs:
           set -euo pipefail
           cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test test_lost_zone_store --test test_zone_runtime_removal -- --test-threads=1
           cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test home_zones --test lost_zone_store -- --include-ignored --test-threads=1
+          git diff --exit-code
+      - name: Verify rc.26 refuses the new log codec before the learner upgrades
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' && steps.shipping.outcome == 'success' }}
+        env:
+          NEXUS_FILE_PRIOR_BINARY: ${{ steps.shipping.outputs.binary }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh released_learner_blocks_stream_delivery_until_its_in_place_upgrade -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test file_member_upgrade -- --ignored --exact
+          git diff --exit-code
+      - name: Verify rc.26 founder and home zone rollback before stream activation
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' && steps.shipping.outcome == 'success' }}
+        env:
+          NEXUS_E2E_BASELINE_CLUSTER_BINARY: ${{ steps.shipping.outputs.binary }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh three_voter_zone_survives_founder_loss_via_new_leader -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test three_voter_survives_founder_loss -- --exact
+          .github/scripts/named-tests.sh a_rolling_upgrade_ends_with_every_home_zone_followed_and_a_node_can_go_back a_root_that_takes_no_mount_yet_is_served_and_its_home_zone_is_founded_once a_node_that_went_back_and_lost_its_data_directory_returns_as_another_node a_vote_the_released_daemon_granted_in_a_home_zone_is_reported_by_its_owner -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test home_zones -- --ignored --exact --test-threads=1
           git diff --exit-code

@@ -70,6 +70,13 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
     use nexus_raft::transport::proto::StorageReader;
 
     let previous = std::env::var("NEXUS_FILE_PRIOR_BINARY").unwrap();
+    let version = std::process::Command::new(&previous)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8(version.stdout).unwrap();
+    let legacy = version.starts_with("nexusd-cluster v0.8.29-rc.23 ");
     let root = tempfile::tempdir().unwrap();
     let (ca, key) = generate_zone_ca("root").unwrap();
     let founder = Member::new(root.path(), 41, &ca, &key);
@@ -103,7 +110,14 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
         await_local_marker(&mut reader, "before-refusal").await;
         let info = reader.get_cluster_info().await.unwrap();
         assert_eq!(info.node_id, rolling.id);
-        assert!(info.storage_readers.is_none());
+        // rc.23 predates reader negotiation. Later peers can answer the
+        // negotiation RPC without supporting the new stream log codec.
+        if legacy {
+            assert!(info.storage_readers.is_none());
+        } else {
+            let readers = info.storage_readers.as_ref().unwrap();
+            assert!(!readers.prepared.contains(&codec));
+        }
         let roster = info.config.unwrap();
         assert!(roster.learners.iter().any(|m| m.id == rolling.id));
 
@@ -116,6 +130,10 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
                 matches!(&error, RaftError::ProposalRejected(why) if why.contains(&member)),
                 "{error}"
             );
+            if !legacy {
+                let refusal = format!("{member} did not confirm the StreamDelivery log codec");
+                assert!(error.to_string().contains(&refusal), "{error}");
+            }
         }
         let held = node.read_linearizable(|sm| sm.get_lock(seat)).await;
         assert!(held.unwrap().unwrap().is_none());
@@ -137,6 +155,9 @@ fn released_learner_blocks_stream_delivery_until_its_in_place_upgrade() {
         let reopened = rolling.start(&previous, BOOT_ZONE, TIMEOUT).await;
         let mut reader = client(&rolling.endpoint(), &config).await;
         await_local_marker(&mut reader, "after-refusal").await;
+        let reopened_info = reader.get_cluster_info().await.unwrap();
+        assert_eq!(reopened_info.node_id, rolling.id);
+        assert_eq!(reopened_info.storage_readers, info.storage_readers);
         write_marker(&mut writer, "released-reopen").await;
         await_local_marker(&mut reader, "released-reopen").await;
         reopened.stop().await;
