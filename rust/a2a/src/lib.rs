@@ -459,7 +459,10 @@ fn ensure_entry<K: KernelSyscall>(
     // retention even when a different writer won the creation race.
     if entry_type == DT_STREAM
         && capacity != DURABLE_TRANSCRIPT_RETENTION
-        && matches!(installed.capacity, None | Some(DURABLE_TRANSCRIPT_RETENTION))
+        && matches!(
+            installed.capacity,
+            None | Some(DURABLE_TRANSCRIPT_RETENTION)
+        )
     {
         return Err("a legacy mailbox requires a finite stream".into());
     }
