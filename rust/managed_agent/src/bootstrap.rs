@@ -7,6 +7,7 @@
 //! The child loads the original credential bundle, verifies its agent identity,
 //! authenticates the connection, then constructs its single managed context.
 
+pub use a2a::PeerStorage;
 use kernel::core::agents::registry::{AgentDescriptor, AgentKind};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
@@ -27,6 +28,10 @@ pub enum BootstrapKind {
 pub struct BootstrapConnection {
     pub endpoint: String,
     pub credential_directory: PathBuf,
+    /// Preserve the old frame when absent. An older child rejects the
+    /// additional field instead of falling back to the register protocol.
+    #[serde(default, skip_serializing_if = "PeerStorage::is_legacy")]
+    pub peer_storage: PeerStorage,
 }
 
 /// AgentDescriptor is the original kernel type, including its registry PID.
@@ -50,6 +55,9 @@ impl ManagedBootstrap {
     pub fn validate_for_child(&self, actual_os_pid: u32) -> io::Result<()> {
         if self.child_os_pid == 0 || self.child_os_pid != actual_os_pid {
             return Err(invalid("managed bootstrap child OS PID mismatch"));
+        }
+        if !self.connection.peer_storage.is_legacy() && !self.authenticated_senders {
+            return Err(invalid("managed peer streams require authenticated senders"));
         }
         if self.descriptor.kind != AgentKind::Managed || self.descriptor.state.is_terminal() {
             return Err(invalid(

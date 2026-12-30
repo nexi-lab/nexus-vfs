@@ -107,6 +107,7 @@ mod tests {
             connection: BootstrapConnection {
                 endpoint: "https://localhost".into(),
                 credential_directory: PathBuf::from("/identity"),
+                peer_storage: a2a::PeerStorage::Legacy,
             },
             launch: SpawnSpec::default(),
         };
@@ -134,6 +135,32 @@ mod tests {
         let other = OperationContext::new("owner", "root", false, Some("other"), false);
         assert!(profile.workspace(&kernel, &ctx).is_err());
         assert_ne!(profile.workspace(&kernel, &other).unwrap(), path);
+    }
+
+    #[test]
+    fn managed_profile_preserves_only_the_owner_storage_declaration() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&home).unwrap();
+        let path = home.join("profile.json");
+        let mut config = serde_json::json!({
+            "agent": "worker", "owner": "owner", "zone": "root", "model": "test",
+            "launch": {"cmd": home.join("child"), "cwd": home},
+            "connection": {"endpoint": "https://localhost", "credentialDirectory": home}
+        });
+        let load = |doc: &serde_json::Value| {
+            std::fs::write(&path, doc.to_string()).unwrap();
+            ManagedChildProfile::load(&path)
+        };
+        assert!(load(&config).unwrap().connection.peer_storage.is_legacy());
+        config["connection"]["peerStorage"] = "vfs-stream-v1".into();
+        let profile = load(&config).unwrap();
+        assert_eq!(profile.connection.peer_storage, a2a::PeerStorage::VfsStreamV1);
+        assert!(profile.authorizes("worker", "owner", "root", "test"));
+        assert!(!profile.authorizes("other", "owner", "root", "test"));
+        config["connection"]["peerStorage"] = "typo".into();
+        assert!(load(&config).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(home).unwrap();
     }
 
     #[test]

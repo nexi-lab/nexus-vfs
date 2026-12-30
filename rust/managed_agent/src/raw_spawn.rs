@@ -798,6 +798,7 @@ mod bootstrap_tests {
             connection: BootstrapConnection {
                 endpoint: "https://127.0.0.1:2126".into(),
                 credential_directory: std::env::temp_dir(),
+                peer_storage: a2a::PeerStorage::Legacy,
             },
             workspace_vfs_root: "/proc/child.42/workspace".into(),
             shell_root: None,
@@ -813,6 +814,7 @@ mod bootstrap_tests {
         let received = read_bootstrap(&mut Cursor::new(written), 42).unwrap();
         assert_eq!(received.descriptor.name, "worker");
         assert_eq!(received.workspace_vfs_root, frame.workspace_vfs_root);
+        assert!(received.connection.peer_storage.is_legacy());
         let mut acp = String::new();
         buffered.read_line(&mut acp).await.unwrap();
         assert_eq!(acp, "{\"jsonrpc\":\"2.0\",\"method\":\"event\"}\n");

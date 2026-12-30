@@ -32,6 +32,7 @@ fn fixture() -> ManagedBootstrap {
         connection: BootstrapConnection {
             endpoint: "https://127.0.0.1:2126".into(),
             credential_directory: std::env::temp_dir().join("original-credential"),
+            peer_storage: a2a::PeerStorage::Legacy,
         },
         workspace_vfs_root: "/workspace".into(),
         shell_root: None,
@@ -58,6 +59,40 @@ fn original_descriptor_roundtrips_and_buffered_acp_is_preserved() {
     let mut remaining = Vec::new();
     reader.read_to_end(&mut remaining).unwrap();
     assert_eq!(remaining, acp);
+}
+
+#[test]
+fn managed_peer_storage_is_explicit_and_never_downgrades() {
+    let mut document: serde_json::Value = serde_json::from_slice(&encoded()).unwrap();
+    assert!(document["connection"].get("peerStorage").is_none());
+    let decode = |value: &serde_json::Value| {
+        read_bootstrap(&mut Cursor::new(format!("{value}\n").into_bytes()), 123)
+    };
+    assert!(decode(&document).unwrap().connection.peer_storage.is_legacy());
+    for bad in [
+        serde_json::Value::Null,
+        serde_json::json!("legacy"),
+        serde_json::json!("vfs-stream-v2"),
+        serde_json::json!({"vfs-stream-v1": null}),
+    ] {
+        document["connection"]["peerStorage"] = bad;
+        assert!(decode(&document).is_err());
+    }
+    document["connection"]["peerStorage"] = "vfs-stream-v1".into();
+    let valid = decode(&document).unwrap();
+    assert_eq!(valid.connection.peer_storage, PeerStorage::VfsStreamV1);
+    let mut bytes = Vec::new();
+    write_bootstrap(&mut bytes, &valid).unwrap();
+    let roundtrip: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(roundtrip, document);
+
+    document["authenticatedSenders"] = false.into();
+    assert!(decode(&document).is_err());
+    let mut unverified = valid;
+    unverified.authenticated_senders = false;
+    let mut refused = Vec::new();
+    assert!(write_bootstrap(&mut refused, &unverified).is_err());
+    assert!(refused.is_empty());
 }
 
 #[test]

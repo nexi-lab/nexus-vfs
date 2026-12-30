@@ -75,6 +75,42 @@ pub use addresses::{
 // above with the other address questions.
 pub use mailbox_stamping_policy::{MailboxEnvelope, MAILBOX_WRITE_SUFFIXES};
 
+/// Storage selected by the owner of a provisioned peer namespace. Only
+/// omission selects the legacy format. A malformed declaration must never
+/// let a reader silently switch to a different source of progress.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PeerStorage {
+    #[default]
+    Legacy,
+    VfsStreamV1,
+}
+
+impl PeerStorage {
+    pub const STREAM_V1: &'static str = "vfs-stream-v1";
+
+    pub fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
+impl serde::Serialize for PeerStorage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Legacy => Err(serde::ser::Error::custom("omit legacy peer storage")),
+            Self::VfsStreamV1 => serializer.serialize_str(Self::STREAM_V1),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PeerStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match <String as serde::Deserialize>::deserialize(deserializer)?.as_str() {
+            Self::STREAM_V1 => Ok(Self::VfsStreamV1),
+            _ => Err(serde::de::Error::custom("unsupported peer storage")),
+        }
+    }
+}
+
 use kernel::kernel::syscall::KernelSyscall;
 use kernel::kernel::{Kernel, OperationContext};
 
