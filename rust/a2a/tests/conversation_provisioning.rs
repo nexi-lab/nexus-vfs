@@ -154,6 +154,7 @@ struct CountingKernel {
     inner: Kernel,
     setattrs: AtomicUsize,
     stat_unavailable: bool,
+    interrupted_path: Option<String>,
     read_floor: AtomicUsize,
 }
 
@@ -162,6 +163,7 @@ impl CountingKernel {
         Self {
             inner: Kernel::new(),
             stat_unavailable: false,
+            interrupted_path: None,
             setattrs: AtomicUsize::new(0),
             read_floor: AtomicUsize::new(0),
         }
@@ -368,6 +370,38 @@ fn wrong_index_cannot_publish_a_completion_sentinel() {
 }
 
 #[test]
+fn either_side_can_finish_an_interrupted_second_index() {
+    let first = agent_conversation_link_path("win-ai", "mac-ai");
+    let second = agent_conversation_link_path("mac-ai", "win-ai");
+    let cid = conversation_id("win-ai", "mac-ai");
+    let transcript = conversation_transcript_path(&cid);
+    let root = a2a::conversation_root_path(&cid);
+    let ctx = provisioning_ctx();
+    let mut k = CountingKernel {
+        interrupted_path: Some(second.clone()),
+        ..CountingKernel::new()
+    };
+
+    assert!(ensure_conversation(&k, &ctx, "win-ai", "mac-ai").is_err());
+    assert_eq!(stat(&k.inner, &first).entry_type, DT_LINK);
+    for path in [&second, &transcript] {
+        assert!(k.try_stat(path, &ctx.zone_id).unwrap().is_none());
+    }
+
+    k.interrupted_path = None;
+    ensure_conversation(&k, &ctx, "mac-ai", "win-ai").unwrap();
+    for path in [&first, &second] {
+        let link = stat(&k.inner, path);
+        assert_eq!(link.entry_type, DT_LINK);
+        assert_eq!(link.link_target.as_deref(), Some(root.as_str()));
+    }
+    assert_eq!(stat(&k.inner, &transcript).entry_type, DT_STREAM);
+    k.reset();
+    ensure_conversation(&k, &ctx, "win-ai", "mac-ai").unwrap();
+    assert_eq!(k.setattrs(), 0);
+}
+
+#[test]
 fn unavailable_transcript_observation_precedes_any_provisioning() {
     let kernel = CountingKernel {
         stat_unavailable: true,
@@ -405,6 +439,9 @@ impl KernelSyscall for CountingKernel {
         remote_metastore: Option<Arc<dyn kernel::meta_store::MetaStore>>,
     ) -> Result<SysSetAttrResult, KernelError> {
         self.setattrs.fetch_add(1, Ordering::Relaxed);
+        if self.interrupted_path.as_deref() == Some(path) {
+            return Err(KernelError::WouldBlock("index interrupted".into()));
+        }
         self.inner.sys_setattr(
             path,
             ctx,

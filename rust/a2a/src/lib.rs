@@ -149,6 +149,48 @@ pub fn ensure_conversation<K: KernelSyscall>(
     provision_conversation(kernel, ctx, agent_name, peer_name, LEGACY_MAILBOX)
 }
 
+/// One pair's validated addresses and publication order, shared by kernel
+/// callers and frontends that reach the same store through a backend.
+pub struct ConversationLayout<'a> {
+    agent: &'a str,
+    peer: &'a str,
+    cid: String,
+    root: String,
+    transcript: String,
+}
+
+impl<'a> ConversationLayout<'a> {
+    /// Reject invalid path components before either participant's index is touched.
+    pub fn new(agent: &'a str, peer: &'a str) -> Result<Self, &'static str> {
+        if !valid_agent_segment(agent) || !valid_agent_segment(peer) {
+            return Err("conversation participants must each be one valid agent name");
+        }
+        let cid = conversation_id(agent, peer);
+        Ok(Self {
+            agent,
+            peer,
+            root: conversation_root_path(&cid),
+            transcript: conversation_transcript_path(&cid),
+            cid,
+        })
+    }
+
+    /// Index each owner under the other participant's name, then publish the
+    /// transcript. Both callbacks must be idempotent. A failed index leaves
+    /// the completion sentinel absent so either side can finish provisioning.
+    pub fn provision<E>(
+        &self,
+        mut index: impl FnMut(&str, &str, &str) -> Result<(), E>,
+        publish: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (owner, other) in [(self.agent, self.peer), (self.peer, self.agent)] {
+            let alias = agent_conversation_link_path(owner, other);
+            index(owner, &alias, &self.root)?;
+        }
+        publish(&self.transcript)
+    }
+}
+
 fn provision_conversation<K: KernelSyscall>(
     kernel: &K,
     ctx: &OperationContext,
@@ -156,12 +198,8 @@ fn provision_conversation<K: KernelSyscall>(
     peer_name: &str,
     stream: (&str, usize),
 ) -> Result<(), String> {
-    if !valid_agent_segment(agent_name) || !valid_agent_segment(peer_name) {
-        return Err("conversation participants must each be one valid agent name".into());
-    }
-    let cid = conversation_id(agent_name, peer_name);
-    let conversation_root = conversation_root_path(&cid);
-    let transcript = conversation_transcript_path(&cid);
+    let layout = ConversationLayout::new(agent_name, peer_name)?;
+    let transcript = layout.transcript.as_str();
 
     // Steady-state exit: ONE `sys_stat` instead of the eleven `sys_setattr`
     // round trips below. A sender calls this on every send, and every call
@@ -176,7 +214,7 @@ fn provision_conversation<K: KernelSyscall>(
     // the stream and the links leave a transcript with no index, and this
     // early return would then skip repairing it forever.
     if let Some(existing) = kernel
-        .try_stat(&transcript, &ctx.zone_id)
+        .try_stat(transcript, &ctx.zone_id)
         .map_err(|error| error.to_string())?
     {
         if existing.entry_type != DT_STREAM {
@@ -185,7 +223,7 @@ fn provision_conversation<K: KernelSyscall>(
         // Stat reports the live tail. Only a typed reopen checks the
         // original retention budget, including on an empty legacy stream.
         if stream != LEGACY_MAILBOX {
-            return ensure_entry(kernel, ctx, &transcript, Entry::Stream(stream));
+            return ensure_entry(kernel, ctx, transcript, Entry::Stream(stream));
         }
         return Ok(());
     }
@@ -196,31 +234,18 @@ fn provision_conversation<K: KernelSyscall>(
     // `readdir`, and the chat list is the entire point of the index. Same
     // ordering `managed_agent::proc_entry` uses when it stamps `/proc`.
     ensure_dir(kernel, ctx, CONVERSATIONS_BASE)?;
-    ensure_dir(kernel, ctx, &conversation_root)?;
+    ensure_dir(kernel, ctx, &layout.root)?;
     ensure_dir(kernel, ctx, A2A_INBOX_BASE)?;
 
-    // Both participants get a chat-list entry. A conversation is not owned by
-    // whoever provisioned it, so indexing only the local agent would leave the
-    // peer unable to find it by listing.
-    // PAIRED, not a single name: each side's chat-list entry is named after the
-    // OTHER participant. Iterating one name and reusing it for the leaf would
-    // file both links under their own owner's name, so every entry would read
-    // "my conversation with myself" and a receiver listing the directory would
-    // derive the wrong transcript.
-    for (name, peer) in [(agent_name, peer_name), (peer_name, agent_name)] {
-        ensure_dir(kernel, ctx, &format!("{A2A_INBOX_BASE}/{name}"))?;
-        ensure_dir(kernel, ctx, &conversation_index(name))?;
-        index_conversation(
-            kernel,
-            ctx,
-            &agent_conversation_link_path(name, peer),
-            &conversation_root,
-        )
-        .map_err(|e| format!("index conversation {cid} for {name}: {e}"))?;
-    }
-
-    // Last — see the completion-sentinel note above.
-    ensure_entry(kernel, ctx, &transcript, Entry::Stream(stream))
+    layout.provision(
+        |owner, alias, root| {
+            ensure_dir(kernel, ctx, &format!("{A2A_INBOX_BASE}/{owner}"))?;
+            ensure_dir(kernel, ctx, &conversation_index(owner))?;
+            index_conversation(kernel, ctx, alias, root)
+                .map_err(|e| format!("index conversation {} for {owner}: {e}", layout.cid))
+        },
+        |path| ensure_entry(kernel, ctx, path, Entry::Stream(stream)),
+    )
 }
 
 /// Create `path` as a DT_DIR, idempotently.
