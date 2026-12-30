@@ -12,7 +12,6 @@ use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::stream_delivery::ticket_tail;
 use kernel::kernel::syscall::WriteMode;
 use kernel::kernel::{Kernel, KernelError};
-use serde::Deserialize;
 use std::collections::HashMap;
 
 /// A complete log from offset zero. WAL positions count committed appends.
@@ -32,22 +31,6 @@ pub struct Reader<'a> {
     pub actor: &'a str,
     pub register: Option<&'a [u8]>,
     pub seen: Option<&'a [u8]>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Register {
-    #[serde(rename = "holder", default)]
-    _holder: String,
-    read_offset: u64,
-    #[serde(rename = "epoch", default)]
-    _epoch: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Seen {
-    ids: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +61,7 @@ fn invalid(reason: &str) -> KernelError {
 fn old_position(reader: &Reader<'_>) -> Result<u64, KernelError> {
     match reader.register {
         None => Ok(0),
-        Some(bytes) => serde_json::from_slice::<Register>(bytes)
+        Some(bytes) => serde_json::from_slice::<crate::legacy::ReaderRegister>(bytes)
             .map(|r| r.read_offset)
             .map_err(|_| invalid("invalid legacy reader register")),
     }
@@ -170,7 +153,7 @@ impl<'a> Import<'a> {
         let next = [a, b];
         for (i, reader) in readers.iter().enumerate() {
             if let Some(bytes) = reader.seen {
-                let seen: Seen = serde_json::from_slice(bytes)
+                let seen: crate::legacy::Seen = serde_json::from_slice(bytes)
                     .map_err(|_| invalid("invalid legacy seen history"))?;
                 for (sender, id) in seen.ids {
                     if sender != actors[1 - i]

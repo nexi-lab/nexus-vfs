@@ -26,6 +26,7 @@ mod rpc_error_code {
 }
 pub mod runtime_status;
 pub mod rust_service;
+pub mod versioned_content;
 pub mod zone_id;
 pub mod zone_path;
 pub mod zone_wire_path;
@@ -47,6 +48,7 @@ pub use operation_context::OperationContext;
 pub use operation_id::{validate_operation_id, OperationIdError};
 pub use rpc_error_code::RpcErrorCode;
 pub use rust_service::{RustCallError, RustService};
+pub use versioned_content::{VersionToken, WriteOutcome};
 pub use zone_id::{validate_zone_id, validate_zone_id_for, ZoneIdError, ZoneIdUse};
 pub use zone_path::{validate_zone_path, ZonePathError};
 pub use zone_wire_path::{

@@ -45,6 +45,7 @@ pub mod collaboration_policy;
 #[cfg(feature = "experimental-domain-join")]
 pub mod domain_address;
 pub mod foreign_containment;
+pub mod legacy;
 pub mod mailbox_stamping_hook;
 pub mod mailbox_stamping_policy;
 pub mod session;
