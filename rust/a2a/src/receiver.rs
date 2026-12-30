@@ -199,6 +199,38 @@ impl<'a> Receiver<'a> {
         Ok(peers)
     }
 
+    fn check_selection(current: Vec<String>, selected: &[String]) -> Result<(), KernelError> {
+        let mut eligible: std::collections::HashSet<_> = current.into_iter().collect();
+        if selected.iter().any(|peer| !eligible.remove(peer)) {
+            return Err(KernelError::PermissionDenied(
+                "duplicate or unknown receiver contact".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn transcripts(&self, peers: &[String]) -> Result<Vec<String>, KernelError> {
+        peers.iter().map(|peer| self.transcript(peer)).collect()
+    }
+
+    /// A short-lived scan hint. Only return names whose authenticated
+    /// consumer has already reached the tail. Never acquire a read proof.
+    pub(super) fn idle_positions(
+        &self,
+        peers: Vec<String>,
+    ) -> Result<Vec<(String, u64)>, KernelError> {
+        Self::check_selection(self.contacts(&conversation_index(self.actor))?, &peers)?;
+        let paths = self.transcripts(&peers)?;
+        let idle = self
+            .kernel
+            .stream_idle_positions(&paths, self.ctx, &self.lease)?;
+        Ok(peers
+            .into_iter()
+            .zip(idle)
+            .filter_map(|(peer, position)| position.map(|offset| (peer, offset)))
+            .collect())
+    }
+
     /// Watch only empty heads. An already offered record must not keep
     /// waking the dispatcher, and a hint must never rotate its proof.
     pub(super) fn wait(
@@ -216,12 +248,7 @@ impl<'a> Receiver<'a> {
             if current != previous {
                 return Ok(true);
             }
-            let mut eligible: std::collections::HashSet<_> = current.into_iter().collect();
-            if idle.iter().any(|peer| !eligible.remove(peer)) {
-                return Err(KernelError::PermissionDenied(
-                    "duplicate or unknown watch contact".into(),
-                ));
-            }
+            Self::check_selection(current, idle)?;
         }
         Ok(self
             .observe(&directory, previous, idle, timeout_ms)?
@@ -236,10 +263,7 @@ impl<'a> Receiver<'a> {
         idle: &[String],
         timeout_ms: u64,
     ) -> Result<std::ops::ControlFlow<Vec<String>, bool>, KernelError> {
-        let streams = idle
-            .iter()
-            .map(|peer| self.transcript(peer))
-            .collect::<Result<Vec<_>, _>>()?;
+        let streams = self.transcripts(idle)?;
         let result = self.kernel.watch_directory_and_streams(
             directory,
             &streams,

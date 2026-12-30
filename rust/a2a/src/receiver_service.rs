@@ -5,7 +5,7 @@
 use super::Receiver;
 use contracts::lock_state::LeaseWindow;
 use contracts::{RustCallError, RustService};
-use kernel::kernel::stream_delivery::{StreamLease, StreamReceipt};
+use kernel::kernel::stream_delivery::{StreamLease, StreamReceipt, STREAM_INSPECTION_BATCH};
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::rpc_transport::RpcTransport;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,9 @@ enum Action {
         previous: Vec<String>,
         timeout_ms: u64,
     },
+    Idle {
+        peers: Vec<String>,
+    },
     Wait {
         previous: Vec<String>,
         idle: Vec<String>,
@@ -65,6 +68,9 @@ enum Reply {
     Released {},
     Peers {
         peers: Vec<String>,
+    },
+    Idle {
+        positions: Vec<(String, u64)>,
     },
     Hint {
         changed: bool,
@@ -195,6 +201,15 @@ impl Seat {
                 let peers = receiver.peers(&previous, timeout_ms)?;
                 require_live(&mut self.window)?;
                 Ok(Reply::Peers { peers })
+            }
+            Action::Idle { peers } => {
+                require_live(&mut self.window)?;
+                if peers.is_empty() || peers.len() > STREAM_INSPECTION_BATCH {
+                    return Err(ReceiveError::Refused);
+                }
+                let positions = receiver.idle_positions(peers)?;
+                require_live(&mut self.window)?;
+                Ok(Reply::Idle { positions })
             }
             Action::Read { peer, timeout_ms } => {
                 check_wait(require_live(&mut self.window)?, timeout_ms)?;
@@ -858,6 +873,50 @@ impl<'a> RemoteInbox<'a> {
         self.observed(result)
     }
 
+    /// Release the dispatcher between batches so a large directory cannot
+    /// hold up renewal or reconciliation of previously issued proofs.
+    pub const INSPECTION_BATCH: usize = STREAM_INSPECTION_BATCH;
+
+    /// Skip only provably empty heads in this scan. A pending head may be
+    /// reconciling a lost commit reply, even when its stream now looks empty.
+    /// An older runtime or a missing transcript yields no optimization. Every
+    /// omitted name still requires the ordinary authenticated head operation.
+    pub fn idle_positions(&mut self, peers: &[&str]) -> Result<HashMap<String, u64>, ReceiveError> {
+        self.live()?;
+        if peers.len() > Self::INSPECTION_BATCH {
+            return Err(ReceiveError::Refused);
+        }
+        let selected: Vec<_> = peers
+            .iter()
+            .copied()
+            .filter(|peer| !self.pending.contains_key(*peer))
+            .collect();
+        if selected.len() < 2 {
+            return Ok(HashMap::new());
+        }
+        let result = self.seat.authority.read(0, || Action::Idle {
+            peers: selected.iter().map(|s| (*s).to_owned()).collect(),
+        });
+        let positions = match self.observed(result) {
+            Ok(Reply::Idle { positions }) => positions,
+            Err(ReceiveError::Unknown) => {
+                self.live()?;
+                return Ok(HashMap::new());
+            }
+            Err(error) => return Err(error),
+            Ok(_) => return Err(ReceiveError::Unknown),
+        };
+        let mut requested: std::collections::HashSet<_> = selected.into_iter().collect();
+        let mut empty = HashMap::new();
+        for (peer, position) in positions {
+            if !requested.remove(peer.as_str()) {
+                return Err(ReceiveError::Unknown);
+            }
+            empty.insert(peer, position);
+        }
+        Ok(empty)
+    }
+
     /// True when this contact can be inspected without displacing another
     /// unconfirmed input. A full dispatcher can still serve all prior offers.
     pub fn has_capacity_for(&self, peer: &str) -> bool {
@@ -1044,6 +1103,7 @@ mod tests {
                             peers: vec!["bob".into()],
                         }
                     }
+                    Action::Idle { .. } => panic!("unexpected idle inspection"),
                     Action::Wait { .. } => panic!("unexpected passive wait"),
                     Action::Release {} => {
                         calls.push("release");
@@ -1445,6 +1505,9 @@ mod tests {
                 Action::Peers {
                     previous: vec![],
                     timeout_ms: 0,
+                },
+                Action::Idle {
+                    peers: vec!["bob".into()],
                 },
                 Action::Wait {
                     previous: vec![],

@@ -285,18 +285,52 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         for i in 0..128 {
             a2a::ensure_durable_conversation(kernel, &ctx, "a", &format!("idle-{i}")).unwrap();
         }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
         let a = actor("a");
+        let calls = AtomicUsize::new(0);
+        let unavailable = AtomicBool::new(false);
+        let lose_commit = AtomicBool::new(false);
+        let foreign = AtomicBool::new(false);
         let mut inbox = RemoteReceiver::claim_with(|method, data| {
+            calls.fetch_add(1, SeqCst);
+            let request: serde_json::Value = serde_json::from_slice(data).unwrap();
+            let action = &request["use"]["action"];
+            if action.get("idle").is_some() {
+                if unavailable.load(SeqCst) {
+                    return Err(());
+                }
+                if foreign.load(SeqCst) {
+                    return Ok(br#"{"Ok":{"idle":{"positions":[["outside",0]]}}}"#.to_vec());
+                }
+            }
             let (service, method) = method.split_once('.').unwrap();
-            kernel
+            let result = kernel
                 .dispatch_rust_call_ctx(&a, service, method, data)
                 .unwrap()
-                .map_err(|_| ())
+                .map_err(|_| ())?;
+            if action.get("commit").is_some() && lose_commit.swap(false, SeqCst) {
+                assert!(String::from_utf8_lossy(&result).contains("committed"));
+                return Err(());
+            }
+            Ok(result)
         })
         .unwrap()
         .into_inbox();
         let peers = inbox.peers(&[], 0).unwrap();
         assert_eq!(peers.len(), 129);
+        let names: Vec<_> = peers.iter().map(String::as_str).collect();
+        let before = calls.load(SeqCst);
+        let empty = inbox.idle_positions(&names).unwrap();
+        assert_eq!(calls.load(SeqCst) - before, 1);
+        assert_eq!(empty.len(), 129);
+        assert!(empty.values().all(|&position| position == 0));
+        assert!(!inbox.commit("b", 0).unwrap());
+        unavailable.store(true, SeqCst);
+        assert!(inbox.idle_positions(&names).unwrap().is_empty());
+        unavailable.store(false, SeqCst);
+        foreign.store(true, SeqCst);
+        assert_eq!(inbox.idle_positions(&names), Err(ReceiveError::Unknown));
+        foreign.store(false, SeqCst);
         for invalid in [vec!["b".into(), "b".into()], vec!["unknown".into()]] {
             let wait = inbox.prepare_wait(peers.clone(), invalid, 100).unwrap();
             assert_eq!(wait.wait(), Err(ReceiveError::Refused));
@@ -307,7 +341,7 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         let subset = inbox.prepare_wait(peers.clone(), idle.clone(), 1).unwrap();
         idle.push("b".into());
         assert_eq!(inbox.head("b", 0).unwrap(), (0, None));
-        let full = inbox.prepare_wait(peers, idle, 5000).unwrap();
+        let full = inbox.prepare_wait(peers.clone(), idle, 5000).unwrap();
         // Race a committed append against registration. With the old
         // truncation both waits observed exactly the same 128 empty heads.
         kernel
@@ -316,10 +350,21 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         assert!(!subset.wait().unwrap());
         assert!(full.wait().unwrap());
         assert_eq!(kernel.armed_watch_count(), 0);
+        let empty = inbox.idle_positions(&names).unwrap();
+        assert_eq!(empty.len(), 128);
+        assert!(!empty.contains_key("b"));
         let (start, head) = inbox.head("b", 0).unwrap();
         assert_eq!(start, 0);
         assert!(head.is_some());
+        // The server advanced but the reply never reached this inbox.
+        // A hint for the now empty stream must not bypass reconciliation.
+        lose_commit.store(true, SeqCst);
+        assert_eq!(inbox.commit("b", start), Err(ReceiveError::Unknown));
+        let empty = inbox.idle_positions(&names).unwrap();
+        assert_eq!(empty.len(), 128);
+        assert!(!empty.contains_key("b"));
         assert!(inbox.commit("b", start).unwrap());
+        assert_eq!(inbox.idle_positions(&names).unwrap().get("b"), Some(&1));
         assert_eq!(inbox.head("b", 0).unwrap(), (1, None));
         inbox.release().unwrap();
     });

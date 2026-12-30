@@ -686,12 +686,13 @@ pub trait MetaStore: Send + Sync {
     }
 
     /// Check every cursor and its retained bounds under the same read barrier.
-    /// This hint grants no authority to acknowledge a frame.
-    fn streams_ready(
+    /// Return one result per prefix in order. Only an empty unread interval
+    /// yields a position. No hint grants authority to acknowledge a frame.
+    fn stream_idle_positions(
         &self,
         _prefixes: &[&str],
         _lease: &crate::kernel::stream_delivery::StreamLease,
-    ) -> Result<bool, MetaStoreError> {
+    ) -> Result<Vec<Option<u64>>, MetaStoreError> {
         Err(MetaStoreError::NotCommitted(
             "store lacks durable stream readiness".into(),
         ))

@@ -1036,23 +1036,23 @@ impl MetaStore for ZoneMetaStore {
         .map_err(|e| MetaStoreError::IOError(format!("stream receipt read: {e}")))
     }
 
-    fn streams_ready(
+    fn stream_idle_positions(
         &self,
         prefixes: &[&str],
         lease: &kernel::kernel::stream_delivery::StreamLease,
-    ) -> Result<bool, MetaStoreError> {
+    ) -> Result<Vec<Option<u64>>, MetaStoreError> {
         let node = self.node()?;
         let consumer = lease.consumer();
         bridge_block_on(
             &self.runtime,
             node.confirmed_read(|sm| {
                 let now = kernel::lock_manager::lock_now_secs();
-                let mut ready = false;
+                let mut idle = Vec::with_capacity(prefixes.len());
                 for prefix in prefixes {
                     let range = sm.stream_range(prefix, &consumer, lease.key(), lease.id(), now)?;
-                    ready |= !range.is_empty();
+                    idle.push(range.is_empty().then_some(range.start));
                 }
-                Ok(ready)
+                Ok(idle)
             }),
         )
         .map_err(stream_cursor_error)

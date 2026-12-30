@@ -11,6 +11,9 @@ use std::sync::Arc;
 
 const TICKET_PREFIX: &str = "nxw1-";
 
+/// Maximum number of cursor checks under one applied-state guard.
+pub const STREAM_INSPECTION_BATCH: usize = 256;
+
 /// Issue once, before the first append. Persist and retry the entire id.
 /// The observed next offset is a lower bound, never the assigned position.
 /// A stale replica may issue a ticket too old for admission, never one that
@@ -293,8 +296,20 @@ impl Kernel {
         ctx: &OperationContext,
         lease: &StreamLease,
     ) -> Result<bool, KernelError> {
-        let mut ready = false;
-        for batch in paths.chunks(256) {
+        let idle = self.stream_idle_positions(paths, ctx, lease)?;
+        Ok(idle.iter().any(Option::is_none))
+    }
+
+    /// Report empty positions in input order. A nonempty range needs a
+    /// real read. No frame is fetched, reserved or acknowledged here.
+    pub fn stream_idle_positions(
+        &self,
+        paths: &[String],
+        ctx: &OperationContext,
+        lease: &StreamLease,
+    ) -> Result<Vec<Option<u64>>, KernelError> {
+        let mut idle = Vec::with_capacity(paths.len());
+        for batch in paths.chunks(STREAM_INSPECTION_BATCH) {
             let streams = batch
                 .iter()
                 .map(|path| self.consumer_stream(path, ctx, lease).map(|(_, s)| s))
@@ -306,13 +321,17 @@ impl Kernel {
                 .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
             for group in logs.chunk_by(|a, b| a.shares_store(b)) {
                 let prefixes: Vec<_> = group.iter().map(|log| log.prefix).collect();
-                ready |= group[0]
+                let positions = group[0]
                     .store
-                    .streams_ready(&prefixes, lease)
+                    .stream_idle_positions(&prefixes, lease)
                     .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+                if positions.len() != group.len() {
+                    return Err(KernelError::IOError("bad stream batch length".into()));
+                }
+                idle.extend(positions);
             }
         }
-        Ok(ready)
+        Ok(idle)
     }
 
     /// The current revision cannot be changed by a client-provided position.
