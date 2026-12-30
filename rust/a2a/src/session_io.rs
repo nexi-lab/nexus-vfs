@@ -66,7 +66,12 @@ impl<K: KernelSyscall> SessionMailbox<K> {
         }
         // A legacy controller can attach to a pair that a newer peer
         // already provisioned. Never put a control frame at its read head.
-        crate::ensure_mailbox_stream(kernel.as_ref(), &ctx, &endpoint.transcript)?;
+        crate::ensure_entry(
+            kernel.as_ref(),
+            &ctx,
+            &endpoint.transcript,
+            crate::Entry::SessionMailbox,
+        )?;
         if kernel
             .try_stat(&endpoint.transcript, &ctx.zone_id)
             .map_err(|error| error.to_string())?

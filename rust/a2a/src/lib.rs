@@ -409,6 +409,7 @@ enum Entry<'a> {
     Dir,
     Link(&'a str),
     Stream((&'a str, usize)),
+    SessionMailbox,
 }
 
 /// The shared `sys_setattr` shape for directories, indexes and streams. The 22
@@ -424,6 +425,7 @@ fn ensure_entry<K: KernelSyscall>(
         Entry::Dir => (DT_DIR, None, "", 0),
         Entry::Link(target) => (DT_LINK, Some(target), "", 0),
         Entry::Stream((profile, capacity)) => (DT_STREAM, None, profile, capacity),
+        Entry::SessionMailbox => (DT_STREAM, None, LEGACY_MAILBOX.0, LEGACY_MAILBOX.1),
     };
     let installed = kernel
         .sys_setattr(
@@ -455,16 +457,16 @@ fn ensure_entry<K: KernelSyscall>(
             /* remote_metastore */ None,
         )
         .map_err(|e| format!("{e:?}"))?;
-    // Stat reports the tail. The typed open returns the original
-    // retention even when a different writer won the creation race.
-    if entry_type == DT_STREAM
-        && capacity != DURABLE_TRANSCRIPT_RETENTION
+    // A generic opener can materialize an existing WAL with its original
+    // retention. Only ACP needs proof that it may put control frames here.
+    // Stat reports the tail, so use the typed open even after a creation race.
+    if matches!(entry, Entry::SessionMailbox)
         && matches!(
             installed.capacity,
             None | Some(DURABLE_TRANSCRIPT_RETENTION)
         )
     {
-        return Err("a legacy mailbox requires a finite stream".into());
+        return Err("an ACP mailbox requires a finite stream".into());
     }
     Ok(())
 }
