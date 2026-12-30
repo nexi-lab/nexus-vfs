@@ -57,7 +57,9 @@ impl ManagedBootstrap {
             return Err(invalid("managed bootstrap child OS PID mismatch"));
         }
         if !self.connection.peer_storage.is_legacy() && !self.authenticated_senders {
-            return Err(invalid("managed peer streams require authenticated senders"));
+            return Err(invalid(
+                "managed peer streams require authenticated senders",
+            ));
         }
         if self.descriptor.kind != AgentKind::Managed || self.descriptor.state.is_terminal() {
             return Err(invalid(

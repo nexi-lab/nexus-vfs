@@ -154,7 +154,10 @@ mod tests {
         assert!(load(&config).unwrap().connection.peer_storage.is_legacy());
         config["connection"]["peerStorage"] = "vfs-stream-v1".into();
         let profile = load(&config).unwrap();
-        assert_eq!(profile.connection.peer_storage, a2a::PeerStorage::VfsStreamV1);
+        assert_eq!(
+            profile.connection.peer_storage,
+            a2a::PeerStorage::VfsStreamV1
+        );
         assert!(profile.authorizes("worker", "owner", "root", "test"));
         assert!(!profile.authorizes("other", "owner", "root", "test"));
         config["connection"]["peerStorage"] = "typo".into();

@@ -68,7 +68,11 @@ fn managed_peer_storage_is_explicit_and_never_downgrades() {
     let decode = |value: &serde_json::Value| {
         read_bootstrap(&mut Cursor::new(format!("{value}\n").into_bytes()), 123)
     };
-    assert!(decode(&document).unwrap().connection.peer_storage.is_legacy());
+    assert!(decode(&document)
+        .unwrap()
+        .connection
+        .peer_storage
+        .is_legacy());
     for bad in [
         serde_json::Value::Null,
         serde_json::json!("legacy"),
