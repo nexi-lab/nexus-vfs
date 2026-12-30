@@ -19,31 +19,21 @@ impl VfsServiceImpl {
         &self,
         req: Request<WriteStreamOnceRequest>,
     ) -> Result<Response<WriteStreamOnceResponse>, Status> {
-        use kernel::kernel::syscall::{KernelSyscall, WriteMode};
+        use kernel::kernel::convenience::KernelConvenience;
         use kernel::kernel::vfs_proto::write_stream_once_response::Outcome;
         use kernel::kernel::KernelError;
         let (ctx, req) = self.authenticate(req).await?;
         let kernel = self.kernel.clone();
         let result = run_blocking(move || {
-            KernelSyscall::sys_write(
-                &*kernel,
-                &req.path,
-                &ctx,
-                &req.content,
-                WriteMode::StreamOnce(&req.request_id),
-            )
+            kernel.write_stream_once(&req.path, &ctx, &req.content, &req.request_id)
         })
         .await?;
         let outcome = match result {
-            Ok(written) if written.hit => Outcome::Offset(written.size),
-            Err(KernelError::StreamReceiptExpired) => Outcome::ReceiptExpired(true),
-            Ok(_) => Outcome::Failure(failure(ConditionalContentError::Unknown(
-                "missing stream write receipt".into(),
-            ))),
-            Err(KernelError::OutcomeUnknown(why)) => {
-                Outcome::Failure(failure(ConditionalContentError::Unknown(why)))
+            Ok(offset) => Outcome::Offset(offset),
+            Err(ConditionalContentError::Failed(KernelError::StreamReceiptExpired)) => {
+                Outcome::ReceiptExpired(true)
             }
-            Err(err) => Outcome::Failure(failure(ConditionalContentError::Failed(err))),
+            Err(error) => Outcome::Failure(failure(error)),
         };
         Ok(Response::new(WriteStreamOnceResponse {
             outcome: Some(outcome),

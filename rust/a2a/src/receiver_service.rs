@@ -508,6 +508,23 @@ pub struct RemoteReceiver<'a> {
     authority: Arc<Authority<'a>>,
 }
 
+impl RemoteReceiver<'static> {
+    /// Reuse the daemon's authenticated receiver service from its own host.
+    /// The caller supplies the planted agent context, never a target actor.
+    /// Missing service registration cannot fall back to a private receiver.
+    pub fn claim_embedded(
+        kernel: Arc<Kernel>,
+        ctx: OperationContext,
+    ) -> Result<Self, ReceiveError> {
+        super::receiver::authenticated_agent(&ctx).ok_or(ReceiveError::Refused)?;
+        Self::claim_with(move |_, payload| {
+            kernel
+                .dispatch_rust_call_ctx(&ctx, SERVICE, METHOD, payload)
+                .ok_or(RustCallError::NotFound)?
+        })
+    }
+}
+
 impl<'a> RemoteReceiver<'a> {
     pub const LEASE_SECONDS: u32 = TTL;
     pub const MAX_WAIT_MS: u64 = MAX_WAIT_MS;
@@ -1304,6 +1321,39 @@ mod tests {
                 Some(Err(RustCallError::PermissionDenied(_)))
             ));
         }
+    }
+
+    #[test]
+    fn embedded_and_transport_claims_share_the_installed_seat() {
+        let kernel = Arc::new(Kernel::new());
+        kernel.vfs_router_arc().add_mount("/", "root", None, false);
+        let ctx = actor("alice");
+        let embedded = || RemoteReceiver::claim_embedded(kernel.clone(), ctx.clone());
+        assert!(matches!(embedded(), Err(ReceiveError::Unknown)));
+        kernel
+            .bring_up_services(vec![crate::service_decl(true)])
+            .unwrap();
+        let mut wrong = ctx.clone();
+        wrong.subject_id = Some("bob".into());
+        assert!(matches!(
+            RemoteReceiver::claim_embedded(kernel.clone(), wrong),
+            Err(ReceiveError::Refused)
+        ));
+        let transport = || {
+            RemoteReceiver::claim_with(|_, data| {
+                kernel
+                    .dispatch_rust_call_ctx(&ctx, SERVICE, METHOD, data)
+                    .unwrap()
+            })
+        };
+        let first = embedded().unwrap();
+        assert_eq!((first.actor(), first.zone()), ("alice", "root"));
+        assert!(matches!(transport(), Err(ReceiveError::Busy)));
+        first.release().unwrap();
+        let second = transport().unwrap();
+        assert!(matches!(embedded(), Err(ReceiveError::Busy)));
+        second.release().unwrap();
+        embedded().unwrap().release().unwrap();
     }
 
     #[test]

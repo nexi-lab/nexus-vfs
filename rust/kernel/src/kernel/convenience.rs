@@ -26,6 +26,24 @@ use lib::search::{build_search_mode, grep::GrepMatch, search_lines};
 /// Tier 2 convenience surface — composed from Tier 1 `KernelSyscall`
 /// syscalls, with optimized overrides on the concrete `Kernel`.
 pub trait KernelConvenience: KernelSyscall {
+    /// Submit exactly one keyed frame through the normal write policy.
+    /// Only a positive receipt proves the offset, which may itself be zero.
+    /// An ambiguous outcome must be reconciled with the original request.
+    fn write_stream_once(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        content: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, super::conditional_content::ConditionalContentError> {
+        use super::conditional_content::ConditionalContentError::{Failed, Unknown};
+        match self.sys_write(path, ctx, content, WriteMode::StreamOnce(request_id)) {
+            Ok(written) if written.hit && written.size < u64::MAX => Ok(written.size),
+            Ok(_) => Err(Unknown("missing stream write receipt".into())),
+            Err(KernelError::OutcomeUnknown(why)) => Err(Unknown(why)),
+            Err(error) => Err(Failed(error)),
+        }
+    }
     /// Fast existence check: validate + route + metastore.exists.
     fn access(&self, path: &str, zone_id: &str) -> bool;
 
