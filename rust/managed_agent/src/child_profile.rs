@@ -160,10 +160,44 @@ mod tests {
         );
         assert!(profile.authorizes("worker", "owner", "root", "test"));
         assert!(!profile.authorizes("other", "owner", "root", "test"));
+        check_stream_control_admission(&path);
         config["connection"]["peerStorage"] = "typo".into();
         assert!(load(&config).is_err());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(home).unwrap();
+    }
+
+    fn check_stream_control_admission(path: &Path) {
+        use kernel::kernel::Kernel;
+        use kernel::service_registry::{RustCallError, RustService};
+        use std::sync::Arc;
+
+        let kernel = Arc::new(Kernel::new());
+        let service =
+            crate::ManagedAgentService::install_configured(&kernel, None, Some(path)).unwrap();
+        let mut controller = OperationContext::new("owner", "root", false, Some("control"), false);
+        controller.subject_type = "agent".into();
+        controller.subject_id = controller.agent_id.clone();
+        let mut req = crate::tests::req("worker");
+        req.owner_id = "owner".into();
+        req.model = "test".into();
+        req.managed_child = true;
+        for protocol in [None, Some(a2a::session::SESSION_PROTOCOL)] {
+            req.session_protocol = protocol.map(str::to_owned);
+            let payload = serde_json::to_vec(&req).unwrap();
+            let result = service.dispatch_with_context(&controller, "start_session_v1", &payload);
+            assert!(matches!(
+                result,
+                Err(RustCallError::InvalidArgument(reason)) if reason.contains("acp-live/1")
+            ));
+        }
+        let instances = kernel.agent_registry().list(None, None, None, None);
+        assert!(instances.is_empty());
+        let cid = a2a::conversation_id("worker", "control");
+        let transcript = a2a::conversation_transcript_path(&cid);
+        assert!(kernel.try_stat(&transcript, "root").unwrap().is_none());
+        req.session_protocol = Some(a2a::session::LIVE_SESSION_PROTOCOL.into());
+        service.check_control_transport(&req, &controller).unwrap();
     }
 
     #[test]

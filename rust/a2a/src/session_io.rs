@@ -56,7 +56,6 @@ impl<K: KernelSyscall> SessionMailbox<K> {
             let cid = crate::conversation_id(&endpoint.agent, &endpoint.controller);
             crate::ensure_dir(kernel.as_ref(), &ctx, crate::CONVERSATIONS_BASE)?;
             crate::ensure_dir(kernel.as_ref(), &ctx, &crate::conversation_root_path(&cid))?;
-            crate::ensure_mailbox_stream(kernel.as_ref(), &ctx, &endpoint.transcript)?;
         } else {
             crate::ensure_conversation(
                 kernel.as_ref(),
@@ -65,6 +64,9 @@ impl<K: KernelSyscall> SessionMailbox<K> {
                 &endpoint.controller,
             )?;
         }
+        // A legacy controller can attach to a pair that a newer peer
+        // already provisioned. Never put a control frame at its read head.
+        crate::ensure_mailbox_stream(kernel.as_ref(), &ctx, &endpoint.transcript)?;
         if kernel
             .try_stat(&endpoint.transcript, &ctx.zone_id)
             .map_err(|error| error.to_string())?

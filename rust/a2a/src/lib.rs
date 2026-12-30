@@ -140,7 +140,9 @@ fn is_node_name(value: &str) -> bool {
         .is_some_and(|n| value == format!("node/{n}"))
 }
 
-fn is_local_node(ctx: &OperationContext) -> bool {
+/// Only the authenticated local node can use a node-only ACP channel.
+/// A delegated agent or an administrator with a similar name cannot.
+pub fn is_local_node(ctx: &OperationContext) -> bool {
     ctx.is_system
         && ctx.is_admin
         && ctx.subject_type == "node"
@@ -423,7 +425,7 @@ fn ensure_entry<K: KernelSyscall>(
         Entry::Link(target) => (DT_LINK, Some(target), "", 0),
         Entry::Stream((profile, capacity)) => (DT_STREAM, None, profile, capacity),
     };
-    kernel
+    let installed = kernel
         .sys_setattr(
             path,
             ctx,
@@ -452,8 +454,16 @@ fn ensure_entry<K: KernelSyscall>(
             /* source */ None,
             /* remote_metastore */ None,
         )
-        .map(|_| ())
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| format!("{e:?}"))?;
+    // Stat reports the tail. The typed open returns the original
+    // retention even when a different writer won the creation race.
+    if entry_type == DT_STREAM
+        && capacity != DURABLE_TRANSCRIPT_RETENTION
+        && matches!(installed.capacity, None | Some(DURABLE_TRANSCRIPT_RETENTION))
+    {
+        return Err("a legacy mailbox requires a finite stream".into());
+    }
+    Ok(())
 }
 
 /// Provision the message stream at `path` as a DT_STREAM, idempotently.

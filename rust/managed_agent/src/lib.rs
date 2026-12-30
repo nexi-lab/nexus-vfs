@@ -206,8 +206,8 @@ pub(crate) struct StartSessionRequest {
     /// the pid-valued `session_id` accepted by get/cancel.
     #[serde(default)]
     pub resume_session_id: Option<String>,
-    /// Omitted clients retain the durable mailbox protocol. Live delivery is
-    /// negotiated explicitly, never a silent change to replay guarantees.
+    /// Omission requests the durable control mailbox. A stream deployment
+    /// requires an Agent controller to opt into live ACP explicitly.
     #[serde(default)]
     pub session_protocol: Option<String>,
 }
@@ -467,6 +467,11 @@ pub struct SpawnOptions {
 /// keeps the spawn body monomorphised against the same kernel
 /// concrete that the service holds.
 pub trait SpawnTask<K: KernelSyscall>: Send + Sync + 'static {
+    /// The deployment's peer namespace, fixed before the first launch.
+    fn peer_storage(&self) -> a2a::PeerStorage {
+        a2a::PeerStorage::Legacy
+    }
+
     /// Start an in-process host which owns a native cleanup completion latch.
     /// The provider must drive all existing writer/receiver/retirement joins,
     /// complete the latch, and only then publish Closed/Terminated on success.
@@ -554,6 +559,8 @@ pub trait SpawnTask<K: KernelSyscall>: Send + Sync + 'static {
 /// concrete and injected at install (Kernel-specific); this trait erases
 /// `K` so the generic `start_session` can call it. `None` in slim builds ⇒ `spawn_spec` is rejected with InvalidArgument.
 pub(crate) trait RawSpawn: Send + Sync {
+    fn peer_storage(&self) -> a2a::PeerStorage;
+
     /// Launch before registry insertion so the descriptor uses the actual child
     /// OS PID. Dropping an unattached launch terminates the child.
     fn prepare(
@@ -678,6 +685,42 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         req: StartSessionRequest,
     ) -> Result<StartSessionResponse, ManagedAgentError> {
         self.start_session_for(req, Some("test-controller"))
+    }
+
+    // Control frames cannot share a keep-forever peer log. Check before
+    // preparing an OS child, allocating an instance or opening either log.
+    fn check_control_transport(
+        &self,
+        req: &StartSessionRequest,
+        ctx: &OperationContext,
+    ) -> Result<(), RustCallError> {
+        let embedded = self
+            .spawn_provider
+            .as_ref()
+            .is_some_and(|host| !host.peer_storage().is_legacy());
+        let process = (req.managed_child || req.local_host.is_some() || req.spawn_spec.is_some())
+            && self
+                .raw_spawn
+                .as_ref()
+                .is_some_and(|host| !host.peer_storage().is_legacy());
+        if !embedded && !process {
+            return Ok(());
+        }
+        let live = req.session_protocol.as_deref() == Some(a2a::session::LIVE_SESSION_PROTOCOL);
+        if a2a::is_local_node(ctx) {
+            // LiveSession authenticates an Agent bound to the same owner.
+            // A node instead has its own unindexed control transcript.
+            if live {
+                return Err(RustCallError::InvalidArgument(
+                    "a node controller requires acp-mailbox/1".into(),
+                ));
+            }
+        } else if !live || ctx.agent_id.is_none() {
+            return Err(RustCallError::InvalidArgument(
+                "peer streams require session_protocol=acp-live/1 for Agent controllers".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn state_observer(&self, desc: &AgentDescriptor, instance: AgentInstance) -> StateObserver {
@@ -1731,6 +1774,7 @@ impl<K: KernelSyscall> RustService for ManagedAgentService<K> {
                         "managed children require a separate authenticated local controller delegated by the owner".into(),
                     ));
                 }
+                self.check_control_transport(&req, ctx)?;
                 let resp = self.start_session_for(
                     req,
                     Some(ctx.agent_id.as_deref().unwrap_or(&ctx.user_id)),

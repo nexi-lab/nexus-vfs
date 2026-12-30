@@ -82,6 +82,13 @@ impl KernelRawSpawn {
 }
 
 impl RawSpawn for KernelRawSpawn {
+    fn peer_storage(&self) -> a2a::PeerStorage {
+        self.child_profile
+            .as_ref()
+            .map(|profile| profile.connection.peer_storage)
+            .unwrap_or_default()
+    }
+
     fn prepare(
         &self,
         spec: ProcessLaunch,

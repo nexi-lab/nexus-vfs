@@ -339,6 +339,36 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
 }
 
 #[test]
+fn control_mailboxes_cannot_claim_an_empty_or_populated_peer_stream() {
+    use a2a::session::{SessionEndpoint, SessionSide};
+    use a2a::session_io::SessionMailbox;
+
+    with_zone(|kernel| {
+        let (a, b) = (actor("a"), actor("b"));
+        a2a::ensure_durable_conversation(kernel.as_ref(), &a, "a", "b").unwrap();
+        let endpoint = SessionEndpoint::new("a".into(), "b".into(), "control".into());
+        let refuse = || {
+            for (ctx, side) in [(&a, SessionSide::Agent), (&b, SessionSide::Controller)] {
+                let result =
+                    SessionMailbox::open(kernel.clone(), ctx.clone(), endpoint.clone(), side);
+                assert!(matches!(result, Err(reason) if reason.contains("finite stream")));
+            }
+        };
+        refuse();
+        kernel
+            .write_stream_once(&endpoint.transcript, &b, ONE, b"same")
+            .unwrap();
+        refuse();
+        let reader = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let frame = reader.next("b", 0).unwrap().unwrap();
+        assert_eq!((frame.offset(), frame.data()), (0, ONE));
+        frame.commit().unwrap();
+        assert!(reader.next("b", 0).unwrap().is_none());
+        reader.release().unwrap();
+    });
+}
+
+#[test]
 fn detached_receipt_commits_only_its_original_read_across_tail_growth_and_handoff() {
     with_wal(|kernel, path| {
         let (a, b) = (actor("a"), actor("b"));
