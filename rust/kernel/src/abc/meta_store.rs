@@ -685,6 +685,18 @@ pub trait MetaStore: Send + Sync {
         ))
     }
 
+    /// Check every cursor and its retained bounds under the same read barrier.
+    /// This hint grants no authority to acknowledge a frame.
+    fn streams_ready(
+        &self,
+        _prefixes: &[&str],
+        _lease: &crate::kernel::stream_delivery::StreamLease,
+    ) -> Result<bool, MetaStoreError> {
+        Err(MetaStoreError::NotCommitted(
+            "store lacks durable stream readiness".into(),
+        ))
+    }
+
     /// Read the authenticated cursor or acknowledge exactly its next frame.
     /// The expected offset doubles as the consumer revision on an append-only WAL.
     fn stream_progress(

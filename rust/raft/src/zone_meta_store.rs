@@ -1036,6 +1036,28 @@ impl MetaStore for ZoneMetaStore {
         .map_err(|e| MetaStoreError::IOError(format!("stream receipt read: {e}")))
     }
 
+    fn streams_ready(
+        &self,
+        prefixes: &[&str],
+        lease: &kernel::kernel::stream_delivery::StreamLease,
+    ) -> Result<bool, MetaStoreError> {
+        let node = self.node()?;
+        let consumer = lease.consumer();
+        bridge_block_on(
+            &self.runtime,
+            node.confirmed_read(|sm| {
+                let now = kernel::lock_manager::lock_now_secs();
+                let mut ready = false;
+                for prefix in prefixes {
+                    let range = sm.stream_range(prefix, &consumer, lease.key(), lease.id(), now)?;
+                    ready |= !range.is_empty();
+                }
+                Ok(ready)
+            }),
+        )
+        .map_err(stream_cursor_error)
+    }
+
     fn stream_progress(
         &self,
         stream_prefix: &str,
@@ -1057,12 +1079,7 @@ impl MetaStore for ZoneMetaStore {
                     )
                 }),
             )
-            .map_err(|e| match e {
-                RaftError::UnsupportedOperation(reason) => {
-                    MetaStoreError::NotCommitted(reason.into())
-                }
-                other => MetaStoreError::IOError(format!("stream cursor read: {other}")),
-            })
+            .map_err(stream_cursor_error)
         };
         let Some(expected) = expected else {
             return read();
@@ -1278,6 +1295,13 @@ fn append_offset(stream_prefix: &str, result: CommandResult) -> Result<u64, Meta
             }),
         CommandResult::Error(e) => Err(unknown(format!("apply answered with an error: {e}"))),
         _ => Err(unknown("apply returned no offset".to_string())),
+    }
+}
+
+fn stream_cursor_error(error: RaftError) -> MetaStoreError {
+    match error {
+        RaftError::UnsupportedOperation(reason) => MetaStoreError::NotCommitted(reason.into()),
+        other => MetaStoreError::IOError(format!("stream cursor read: {other}")),
     }
 }
 

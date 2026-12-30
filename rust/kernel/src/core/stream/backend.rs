@@ -4,6 +4,10 @@
 //! `crate::stream`; SHM, stdio, WAL, and remote variants live in
 //! sibling files.
 
+use std::sync::Arc;
+
+use crate::meta_store::{MetaStore, MetaStoreError};
+
 #[derive(Debug)]
 pub enum StreamError {
     ReceiptExpired,
@@ -46,6 +50,23 @@ pub enum StreamError {
     OutcomeUnknown(String),
 }
 
+/// Borrow the same WAL binding for a single receipt or a grouped watch.
+pub struct ConsumerLog<'a> {
+    pub(crate) store: &'a Arc<dyn MetaStore>,
+    pub(crate) prefix: &'a str,
+}
+
+impl ConsumerLog<'_> {
+    pub(crate) fn shares_store(&self, other: &Self) -> bool {
+        // Separate zone wrappers can refer to the same state machine.
+        Arc::ptr_eq(self.store, other.store)
+            || self
+                .store
+                .coherence_key()
+                .is_some_and(|key| other.store.coherence_key() == Some(key))
+    }
+}
+
 /// Uniform interface for stream backends (memory, shared memory, future gRPC).
 ///
 /// Enables `DashMap<String, Arc<dyn StreamBackend>>` in StreamManager for
@@ -62,14 +83,19 @@ pub trait StreamBackend: Send + Sync {
     }
 
     /// Only a persistent backend may advertise resumable consumption.
-    fn progress(
-        &self,
-        _lease: &crate::kernel::stream_delivery::StreamLease,
-        _expected: Option<u64>,
-    ) -> Result<u64, crate::meta_store::MetaStoreError> {
-        Err(crate::meta_store::MetaStoreError::NotCommitted(
+    fn consumer_log(&self) -> Result<ConsumerLog<'_>, MetaStoreError> {
+        Err(MetaStoreError::NotCommitted(
             "consumption requires a durable stream".into(),
         ))
+    }
+
+    fn progress(
+        &self,
+        lease: &crate::kernel::stream_delivery::StreamLease,
+        expected: Option<u64>,
+    ) -> Result<u64, MetaStoreError> {
+        let log = self.consumer_log()?;
+        log.store.stream_progress(log.prefix, lease, expected)
     }
 
     /// Backends without atomic request receipts must refuse a keyed frame.

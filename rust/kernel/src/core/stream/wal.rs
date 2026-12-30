@@ -34,6 +34,7 @@ use parking_lot::Mutex;
 use crate::abc::meta_store::{MetaStore, MetaStoreError, StreamAppend, StreamSegment};
 use crate::extensions::conditional_metadata::ConditionalMetadataError;
 use crate::extensions::guarded_records::RecordIoGuard;
+use crate::stream::backend::ConsumerLog;
 use crate::stream::{StreamBackend, StreamError};
 
 /// Side-table key prefix for wal-stream entries. Every entry is keyed
@@ -778,11 +779,7 @@ impl StreamBackend for WalStreamCore {
         self.store.stream_append_offset(&self.prefix, request)
     }
 
-    fn progress(
-        &self,
-        lease: &crate::kernel::stream_delivery::StreamLease,
-        expected: Option<u64>,
-    ) -> Result<u64, MetaStoreError> {
+    fn consumer_log(&self) -> Result<ConsumerLog<'_>, MetaStoreError> {
         self.check_delivery_support()?;
         // Byte retention is independent of consumer progress. In particular
         // an offline consumer need not have committed its first offset yet.
@@ -792,7 +789,10 @@ impl StreamBackend for WalStreamCore {
                 "durable consumer requires an unbounded WAL".into(),
             ));
         }
-        self.store.stream_progress(&self.prefix, lease, expected)
+        Ok(ConsumerLog {
+            store: &self.store,
+            prefix: &self.prefix,
+        })
     }
 
     fn push(&self, data: &[u8]) -> Result<usize, StreamError> {

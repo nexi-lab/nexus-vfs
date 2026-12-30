@@ -150,6 +150,19 @@ impl super::FullStateMachine {
         id: &str,
         now: u64,
     ) -> Result<u64> {
+        self.stream_range(prefix, consumer, resource, id, now)
+            .map(|range| range.start)
+    }
+
+    /// A watch needs only the unread interval, never the frame contents.
+    pub(crate) fn stream_range(
+        &self,
+        prefix: &str,
+        consumer: &[u8; 32],
+        resource: &str,
+        id: &str,
+        now: u64,
+    ) -> Result<std::ops::Range<u64>> {
         if !valid_prefix(prefix) || !self.active_consumer(consumer, resource, id, now) {
             return Err(RaftError::UnsupportedOperation(
                 "no current exclusive stream lease",
@@ -166,7 +179,7 @@ impl super::FullStateMachine {
                 "stream cursor outside retained range",
             ));
         }
-        Ok(current)
+        Ok(current..tail)
     }
 
     /// Lock mutations close the previous metadata transaction before changing

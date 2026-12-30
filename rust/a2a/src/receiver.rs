@@ -250,14 +250,11 @@ impl<'a> Receiver<'a> {
                     Ok(now) if timeout_ms > 0 && now == previous => now,
                     ready => return Some(ready),
                 };
-                for peer in idle {
-                    match self.next_with_position(peer, 0) {
-                        Ok((_, None)) => {}
-                        Ok(_) => return Some(Ok(now)),
-                        Err(error) => return Some(Err(error)),
-                    }
+                match self.kernel.streams_ready(&streams, self.ctx, &self.lease) {
+                    Ok(false) => None,
+                    Ok(true) => Some(Ok(now)),
+                    Err(error) => Some(Err(error)),
                 }
-                None
             },
         )?;
         match result {

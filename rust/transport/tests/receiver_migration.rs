@@ -126,11 +126,8 @@ fn cold_replay(kernel: &Arc<Kernel>) {
     let cache = Arc::new(PathLocalBackend::new(storage.path(), false).unwrap());
     let coordinator = kernel.distributed_coordinator();
     let store = coordinator.metastore_for_zone(kernel, "root").unwrap();
-    let mount = |k: &Kernel| {
-        k.install_mount_metastore(Kernel::canonical_mount_key("/", "root"), store.clone());
-        k.set_federation_cache(cache.clone());
-    };
-    mount(kernel);
+    kernel.install_mount_metastore(Kernel::canonical_mount_key("/", "root"), store.clone());
+    kernel.set_federation_cache(cache.clone());
     let ctx = OperationContext::new("owner", "root", true, None, true);
     a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "a", "b").unwrap();
     a2a::ensure_conversation(kernel.as_ref(), &ctx, "a", "c").unwrap();
@@ -172,13 +169,69 @@ fn cold_replay(kernel: &Arc<Kernel>) {
     assert_eq!(store.stream_earliest(&prefix).unwrap(), 0);
     alice.release().unwrap();
 
+    // A ready prefix cannot hide a bounded log in the next batch. Exercise
+    // the kernel directly. The contact service separately rejects duplicates.
+    let lease = kernel
+        .claim_stream_consumer(&a2a::receiver_resource("a"), &a, 60)
+        .unwrap()
+        .unwrap();
+    let mut group = vec![path.clone(); 256];
+    assert!(kernel.streams_ready(&group, &a, &lease).unwrap());
+    group.push(finite);
+    assert!(matches!(
+        kernel.streams_ready(&group, &a, &lease),
+        Err(KernelError::NotCommitted(_))
+    ));
+    lease.release().unwrap();
+
+    let reopen = |backend: Arc<PathLocalBackend>| {
+        let k = Arc::new(Kernel::new());
+        k.set_distributed_coordinator(coordinator.clone());
+        k.set_self_address("127.0.0.1:0");
+        k.arm_stream_materializer();
+        k.vfs_router_arc().add_mount("/", "root", None, false);
+        k.install_mount_metastore(Kernel::canonical_mount_key("/", "root"), store.clone());
+        k.set_federation_cache(backend);
+        k
+    };
+
+    // Reopen against the same applied metadata but an empty content cache.
+    // The armed check must find Bob's unread cold frame without fetching it.
+    // A real read still has to fetch the bytes and cannot consume the hint.
+    {
+        let empty = tempfile::tempdir().unwrap();
+        let blank = PathLocalBackend::new(empty.path(), false).unwrap();
+        let missing = reopen(Arc::new(blank));
+        missing
+            .bring_up_services(vec![a2a::service_decl(true)])
+            .unwrap();
+        a2a::ensure_durable_conversation(missing.as_ref(), &ctx, "a", "b").unwrap();
+        let mut inbox = a2a::RemoteReceiver::claim_with(|method, data| {
+            let (service, method) = method.split_once('.').unwrap();
+            missing
+                .dispatch_rust_call_ctx(&b, service, method, data)
+                .unwrap()
+                .map_err(|_| ())
+        })
+        .unwrap()
+        .into_inbox();
+        let peers = inbox.peers(&[], 0).unwrap();
+        assert_eq!(peers, ["a"]);
+        let wait = inbox.prepare_wait(peers.clone(), peers, 5000).unwrap();
+        assert!(wait.wait().unwrap());
+        assert_eq!(missing.armed_watch_count(), 0);
+        inbox.release().unwrap();
+        let seat = Receiver::claim(&missing, &b, 60).unwrap().unwrap();
+        assert!(matches!(
+            seat.next("a", 0),
+            Err(KernelError::IOError(reason)) if reason.contains("cold segment")
+        ));
+        seat.release().unwrap();
+    }
+
     // Rebuild the handles from replicated inodes. A legacy opener's
     // different byte budget must not change the durable WAL's policy.
-    let fresh = Arc::new(Kernel::new());
-    fresh.set_distributed_coordinator(coordinator);
-    fresh.arm_stream_materializer();
-    fresh.vfs_router_arc().add_mount("/", "root", None, false);
-    mount(&fresh);
+    let fresh = reopen(cache.clone());
     assert!(!fresh.has_stream(&path));
     a2a::ensure_mailbox_stream(fresh.as_ref(), &ctx, &path).unwrap();
     a2a::ensure_durable_conversation(fresh.as_ref(), &ctx, "b", "a").unwrap();
@@ -198,6 +251,30 @@ fn cold_replay(kernel: &Arc<Kernel>) {
     }
     alice.release().unwrap();
     bob.release().unwrap();
+
+    // Bob consumed his entire log. The same grant cannot speak for Alice,
+    // and a replacement receiver fences even a metadata-only observation.
+    let claim = || {
+        fresh
+            .claim_stream_consumer(&a2a::receiver_resource("b"), &b, 60)
+            .unwrap()
+            .unwrap()
+    };
+    let first = claim();
+    let paths = std::slice::from_ref(&path);
+    assert!(!fresh.streams_ready(paths, &b, &first).unwrap());
+    assert!(matches!(
+        fresh.streams_ready(paths, &a, &first),
+        Err(KernelError::PermissionDenied(_))
+    ));
+    first.clone().release().unwrap();
+    let next = claim();
+    assert!(matches!(
+        fresh.streams_ready(paths, &b, &first),
+        Err(KernelError::NotCommitted(_))
+    ));
+    assert!(!fresh.streams_ready(paths, &b, &next).unwrap());
+    next.release().unwrap();
 }
 
 #[test]

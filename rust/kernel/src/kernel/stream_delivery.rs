@@ -284,6 +284,37 @@ impl Kernel {
             .map_err(|e| KernelError::from_metastore(&e, e.to_string()))
     }
 
+    /// Recheck idle streams after arming a watch. Bound the work under one
+    /// applied-state read guard without limiting the number of watched paths.
+    /// A ready prefix must never mask a refused path later in the list.
+    pub fn streams_ready(
+        &self,
+        paths: &[String],
+        ctx: &OperationContext,
+        lease: &StreamLease,
+    ) -> Result<bool, KernelError> {
+        let mut ready = false;
+        for batch in paths.chunks(256) {
+            let streams = batch
+                .iter()
+                .map(|path| self.consumer_stream(path, ctx, lease).map(|(_, s)| s))
+                .collect::<Result<Vec<_>, _>>()?;
+            let logs = streams
+                .iter()
+                .map(|stream| stream.consumer_log())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            for group in logs.chunk_by(|a, b| a.shares_store(b)) {
+                let prefixes: Vec<_> = group.iter().map(|log| log.prefix).collect();
+                ready |= group[0]
+                    .store
+                    .streams_ready(&prefixes, lease)
+                    .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?;
+            }
+        }
+        Ok(ready)
+    }
+
     /// The current revision cannot be changed by a client-provided position.
     pub fn stream_consumer_position(
         &self,
