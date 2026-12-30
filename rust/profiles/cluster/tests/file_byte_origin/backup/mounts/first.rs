@@ -1,5 +1,5 @@
 use super::{
-    common, image, json, json_output,
+    assert_refused, common, image, json, json_output,
     separate::{run, stage},
 };
 use crate::{
@@ -262,24 +262,15 @@ async fn exercise_original_enrollment(identified: bool) {
             &custody,
             target_id,
         );
-        assert!(!result.status.success() && result.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(reason),
-            "{result:?}"
-        );
+        assert_refused(&result, reason);
     }
     let no_route = run(&founder, "recover-mounts", &evidence, &custody, target_id);
-    assert!(!no_route.status.success() && no_route.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&no_route.stderr).contains("original parent and paths"));
+    assert_refused(&no_route, "original parent and paths");
     let enroll = |id| run(&founder, "enroll-mount-target", &evidence, &custody, id);
     if !identified {
         let working = image(&founder.data, "library");
         let missing = enroll(None);
-        assert!(!missing.status.success() && missing.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&missing.stderr).contains("supply --target-id"),
-            "{missing:?}"
-        );
+        assert_refused(&missing, "supply --target-id");
         assert_eq!(image(&founder.data, "library"), working);
     }
     let first_id = if identified { None } else { Some(target_id) };

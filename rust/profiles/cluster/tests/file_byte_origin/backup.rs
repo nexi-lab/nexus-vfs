@@ -102,6 +102,17 @@ fn json_output(response: std::process::Output) -> Value {
     serde_json::from_slice(&response.stdout).unwrap()
 }
 
+/// A command that refused for `reason`, and reported nothing as done.
+#[track_caller]
+fn assert_refused(response: &std::process::Output, reason: &str) {
+    let error = String::from_utf8_lossy(&response.stderr);
+    assert!(
+        !response.status.success() && response.stdout.is_empty() && error.contains(reason),
+        "expected a refusal for '{reason}', got {}: {error}",
+        response.status
+    );
+}
+
 fn sha256(bytes: &[u8]) -> String {
     hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
 }
