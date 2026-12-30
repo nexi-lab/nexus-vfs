@@ -44,11 +44,31 @@ impl<K: KernelSyscall> SessionMailbox<K> {
             return Err("session mailbox actor does not match its authenticated context".into());
         }
         ctx.propagates_cross_node = true;
-        crate::ensure_conversation(kernel.as_ref(), &ctx, &endpoint.agent, &endpoint.controller)?;
+        if crate::is_node_name(&endpoint.controller) {
+            // The node operator uses ACP without an Agent inbox. Keep the
+            // original endpoint and stamping hook. Never create a peer link
+            // named after a controller or split its identity into directories.
+            if !crate::valid_agent_segment(&endpoint.agent)
+                || (matches!(side, SessionSide::Controller) && !crate::is_local_node(&ctx))
+            {
+                return Err("invalid node session identity".into());
+            }
+            let cid = crate::conversation_id(&endpoint.agent, &endpoint.controller);
+            crate::ensure_dir(kernel.as_ref(), &ctx, crate::CONVERSATIONS_BASE)?;
+            crate::ensure_dir(kernel.as_ref(), &ctx, &crate::conversation_root_path(&cid))?;
+            crate::ensure_mailbox_stream(kernel.as_ref(), &ctx, &endpoint.transcript)?;
+        } else {
+            crate::ensure_conversation(
+                kernel.as_ref(),
+                &ctx,
+                &endpoint.agent,
+                &endpoint.controller,
+            )?;
+        }
         if kernel
-            .try_stat(&endpoint.transcript, contracts::ROOT_ZONE_ID)
+            .try_stat(&endpoint.transcript, &ctx.zone_id)
             .map_err(|error| error.to_string())?
-            .is_none_or(|entry| entry.entry_type != 4)
+            .is_none_or(|entry| entry.entry_type != kernel::meta_store::DT_STREAM)
         {
             return Err("session conversation requires a framed stream backend".into());
         }

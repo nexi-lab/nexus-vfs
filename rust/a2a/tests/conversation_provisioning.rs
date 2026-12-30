@@ -36,6 +36,42 @@ const DT_REG: u8 = 0;
 const DT_LINK: u8 = 6;
 
 #[test]
+fn node_controller_uses_the_session_log_without_creating_peer_indexes() {
+    use a2a::session::{SessionEndpoint, SessionPayload, SessionSide};
+    use a2a::session_io::SessionMailbox;
+
+    let k = Arc::new(Kernel::new());
+    k.vfs_router_arc().add_mount("/", "root", None, false);
+    k.bring_up_services(vec![a2a::service_decl(true)]).unwrap();
+    let agent = receiver_ctx(Some("worker"));
+    let mut node = OperationContext::new("node/7", "root", true, None, true);
+    node.subject_type = "node".into();
+    node.subject_id = Some(node.user_id.clone());
+    let endpoint = |id: &str| SessionEndpoint::new("worker".into(), id.into(), "one".into());
+    let open = |ctx, id: &str, side| SessionMailbox::open(k.clone(), ctx, endpoint(id), side);
+    for id in ["node/", "node/07", "node/+7", "node/../7", "node/7/other"] {
+        assert!(open(agent.clone(), id, SessionSide::Agent).is_err());
+    }
+    assert!(ensure_conversation(&*k, &agent, "worker", "node/7").is_err());
+    let mut invalid = node.clone();
+    invalid.is_system = false;
+    assert!(open(invalid, "node/7", SessionSide::Controller).is_err());
+    let impostor = receiver_ctx(Some("node/7"));
+    assert!(open(impostor, "node/7", SessionSide::Controller).is_err());
+    assert!(k.sys_stat(&endpoint("node/7").transcript, "root").is_none());
+
+    let host = open(agent, "node/7", SessionSide::Agent).unwrap();
+    let admin = open(node, "node/7", SessionSide::Controller).unwrap();
+    let rpc = SessionPayload::Rpc {
+        message: serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+    };
+    admin.send(rpc.clone()).unwrap();
+    assert_eq!(host.receive(0).unwrap(), Some(rpc));
+    assert!(k.sys_stat("/agents/node", "root").is_none());
+    assert!(k.sys_stat("/agents/worker/conversations", "root").is_none());
+}
+
+#[test]
 fn new_session_attachment_recovers_retained_log_and_ignores_old_generation() {
     use a2a::session::{SessionCodec, SessionEndpoint, SessionPayload, SessionSide};
     use a2a::session_io::SessionMailbox;

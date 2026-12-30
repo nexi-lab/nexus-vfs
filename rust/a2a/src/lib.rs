@@ -131,6 +131,25 @@ pub fn ensure_agent_state_stream<K: KernelSyscall>(
 /// for a peer who has never been online. Do not reuse the legacy RAM size.
 pub const DURABLE_TRANSCRIPT_RETENTION: usize = 0;
 
+// A node principal is an opaque controller identity. It may contribute
+// to a conversation ID but must never become a component of an agent path.
+fn is_node_name(value: &str) -> bool {
+    value
+        .strip_prefix("node/")
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| value == format!("node/{n}"))
+}
+
+fn is_local_node(ctx: &OperationContext) -> bool {
+    ctx.is_system
+        && ctx.is_admin
+        && ctx.subject_type == "node"
+        && is_node_name(&ctx.user_id)
+        && ctx.subject_id.as_deref() == Some(ctx.user_id.as_str())
+        && ctx.agent_id.is_none()
+        && ctx.trust_domain.is_none()
+}
+
 const LEGACY_MAILBOX: (&str, usize) = (MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY);
 
 /// Provision for fenced delivery or offline import. Require a non-trimming

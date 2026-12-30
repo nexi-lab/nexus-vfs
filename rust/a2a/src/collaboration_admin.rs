@@ -56,19 +56,7 @@ impl SpaceManagementService {
 }
 
 fn require_node(ctx: &OperationContext) -> Result<(), RustCallError> {
-    let named_node = ctx
-        .user_id
-        .strip_prefix("node/")
-        .and_then(|s| s.parse::<u64>().ok())
-        .is_some_and(|n| ctx.user_id == format!("node/{n}"));
-    if !ctx.is_system
-        || !ctx.is_admin
-        || ctx.subject_type != "node"
-        || !named_node
-        || ctx.subject_id.as_deref() != Some(ctx.user_id.as_str())
-        || ctx.agent_id.is_some()
-        || ctx.trust_domain.is_some()
-    {
+    if !crate::is_local_node(ctx) {
         return Err(RustCallError::PermissionDenied(
             "collaboration management requires an authenticated local Node identity".into(),
         ));
