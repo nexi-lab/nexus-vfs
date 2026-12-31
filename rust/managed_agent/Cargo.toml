@@ -2,6 +2,7 @@
 name = "managed-agent"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Managed-agent control plane — ManagedAgentService (spawn/get/cancel), the SpawnTask DI seam, proc_entry + workspace-boundary hooks. Kernel-tier: knows only the SpawnTask trait, never an agent runtime."
 authors = ["Nexus Team"]
 publish = false

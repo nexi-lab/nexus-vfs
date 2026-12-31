@@ -2,6 +2,7 @@
 name = "kernel"
 version = "0.10.1"
 edition = "2021"
+license.workspace = true
 
 [lib]
 name = "kernel"

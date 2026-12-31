@@ -2,6 +2,7 @@
 name = "nexus-http-api"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "HTTP file access, search, document management, credentials, and ReBAC administration"
 
 [lib]

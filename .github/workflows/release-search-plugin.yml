@@ -141,6 +141,7 @@ jobs:
           mkdir -p "dist/${PKG}"
           cp "${BUILD_DIR}/${{ matrix.dylib }}"     "dist/${PKG}/"
           cp "${BUILD_DIR}/${{ matrix.dylib }}.sig" "dist/${PKG}/"
+          cp LICENSE "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           ls -la "dist/${PKG}.tar.gz"
 
@@ -154,6 +155,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$pkg" | Out-Null
           Copy-Item "$buildDir/${{ matrix.dylib }}"     "dist/$pkg/"
           Copy-Item "$buildDir/${{ matrix.dylib }}.sig" "dist/$pkg/"
+          Copy-Item LICENSE "dist/$pkg/"
           Compress-Archive -Force -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip"
           Get-Item "dist/$pkg.zip" | Format-List Length, FullName
 
