@@ -5,7 +5,10 @@ use auth::ApiKeyAuthProvider;
 use contracts::lock_state::Locks;
 use contracts::runtime_status::OnlineAgents;
 use kernel::abc::meta_store::MetaStore;
+use kernel::core::agents::host_cleanup::ManagedHostCleanup;
+use kernel::core::agents::registry::AgentState;
 use kernel::hal::distributed_coordinator::*;
+use managed_agent::{SpawnHandle, SpawnOptions, SpawnTask};
 use nexus_raft::transport::{
     generate_node_cert, generate_session_agent_cert, generate_zone_ca, TlsConfig,
 };
@@ -302,4 +305,93 @@ async fn zone_presence_names_every_owners_online_agents_only() {
         .kernel
         .set_distributed_coordinator(Arc::new(Membership(vec![])));
     assert_eq!(first.presence(strict).await.online, vec!["agent-a"]);
+}
+
+/// Capture the real observation binding handed to an embedded engine. The
+/// fixture owns no engine workers, so its startup is also its last local work.
+#[derive(Default)]
+struct DirectoryHost(Mutex<Option<Arc<dyn RuntimeObservationHost>>>);
+
+struct DirectorySession(Option<a2a::session::SessionEndpoint>);
+
+impl SpawnHandle for DirectorySession {
+    fn abort(&self) {}
+
+    fn session_endpoint(&self) -> Option<&a2a::session::SessionEndpoint> {
+        self.0.as_ref()
+    }
+}
+
+impl SpawnTask<Kernel> for DirectoryHost {
+    fn spawn(
+        &self,
+        _: Arc<Kernel>,
+        _: AgentDescriptor,
+        _: Arc<dyn Fn(AgentState, Option<String>) + Send + Sync>,
+    ) -> Result<Box<dyn SpawnHandle>, String> {
+        panic!("the service must supply a managed instance binding")
+    }
+
+    fn spawn_with_cleanup(
+        &self,
+        _: Arc<Kernel>,
+        _: AgentDescriptor,
+        options: SpawnOptions,
+        cleanup: ManagedHostCleanup,
+        _: Arc<dyn Fn(AgentState, Option<String>) + Send + Sync>,
+    ) -> Result<Box<dyn SpawnHandle>, String> {
+        *self.0.lock().unwrap() = options.runtime_observation;
+        assert!(cleanup.complete(Ok(())));
+        let endpoint = options.session_transport.map(|t| t.endpoint().clone());
+        Ok(Box::new(DirectorySession(endpoint)))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cohost_directory_refuses_partial_presence_and_recovers() {
+    let (ca, key) = generate_zone_ca("root").unwrap();
+    let mut first = TlsNode::start(&ca, &key, 1, "alice", "controller").await;
+    let mut second = TlsNode::start(&ca, &key, 2, "bob", "agent-b").await;
+    let host = Arc::new(DirectoryHost::default());
+    let kernel = Arc::clone(&first.node.kernel);
+    managed_agent::install_managed_agent_with_spawn(&kernel, host.clone()).unwrap();
+    let opened = first
+        .node
+        .call(
+            "",
+            "managed_agent.start_session_v1",
+            json!({"agent_id":"directory-reader"}),
+        )
+        .await;
+    let detail = String::from_utf8_lossy(&opened.payload);
+    assert!(!opened.is_error, "{detail}");
+    let session: Value = serde_json::from_slice(&opened.payload).unwrap();
+    let directory = host.0.lock().unwrap().take().unwrap();
+    let route = |endpoint: &str| {
+        kernel.set_distributed_coordinator(Arc::new(Membership(vec![endpoint.into()])));
+    };
+    route(&second.endpoint);
+    second
+        .node
+        .register_as("agent-b", &uuid::Uuid::new_v4().to_string())
+        .await;
+    let online = || directory.online_agents().unwrap().online;
+    assert!(online().iter().any(|name| name == "agent-b"));
+
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    route(&format!("https://{}", silent.local_addr().unwrap()));
+    let refused = directory.online_agents().unwrap_err();
+    assert!(refused.contains("incomplete runtime presence"), "{refused}");
+    route(&second.endpoint);
+    assert!(online().iter().any(|name| name == "agent-b"));
+    let closed = first
+        .node
+        .call(
+            "",
+            "managed_agent.cancel_v1",
+            json!({"session_id":session["session_id"],"mode":"session"}),
+        )
+        .await;
+    assert!(!closed.is_error);
+    assert!(directory.online_agents().is_err());
 }

@@ -1443,9 +1443,13 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
             Arc::new(move |owner, zone| {
                 let kernel = weak_kernel.upgrade().ok_or("runtime host retired")?;
                 let ctx = contracts::OperationContext::new(owner, zone, false, None, false);
-                let payload =
-                    serde_json::to_vec(&contracts::runtime_status::PresenceRequest::default())
-                        .map_err(|error| error.to_string())?;
+                // The model sees a boolean for every addressable peer. A
+                // missing registry must fail the read, never imply offline.
+                let payload = serde_json::to_vec(&contracts::runtime_status::PresenceRequest {
+                    zone_id: None,
+                    require_complete: true,
+                })
+                .map_err(|error| error.to_string())?;
                 let result = kernel
                     .dispatch_rust_call_ctx(&ctx, "runtime_directory", "presence_v1", &payload)
                     .ok_or("runtime directory is unavailable")?
