@@ -95,6 +95,7 @@ impl Kernel {
             return Some(StatResult {
                 path: path.to_string(),
                 size: 4096,
+                stream_capacity: None,
                 content_id: None,
                 mime_type: "inode/directory".to_string(),
                 is_directory: true,
@@ -122,6 +123,7 @@ impl Kernel {
         Some(StatResult {
             path: path.to_string(),
             size: 0,
+            stream_capacity: None,
             content_id: None,
             mime_type: "application/x-nexus-zone".to_string(),
             is_directory: false,

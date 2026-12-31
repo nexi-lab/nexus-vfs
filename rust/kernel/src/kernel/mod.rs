@@ -530,6 +530,9 @@ pub struct SysSetAttrResult {
 pub struct StatResult {
     pub path: String,
     pub size: u64,
+    /// Stored DT_STREAM retention in bytes. Zero means keep forever on a WAL.
+    /// The live tail replaces size, never this inode policy.
+    pub stream_capacity: Option<u64>,
     pub content_id: Option<String>,
     pub mime_type: String,
     pub is_directory: bool,
@@ -568,6 +571,7 @@ impl From<crate::meta_store::FileMetadata> for StatResult {
             .to_string();
         Self {
             path: entry.path,
+            stream_capacity: (entry.entry_type == DT_STREAM).then_some(entry.size),
             size: if is_dir && entry.size == 0 {
                 4096
             } else {

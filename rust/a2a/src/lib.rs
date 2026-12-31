@@ -550,6 +550,8 @@ pub fn service_decl(fail_closed: bool) -> kernel::kernel::ServiceDecl {
                 .service_handle("a2a")
                 .ok_or("a2a registration missing")?;
             attach_stamp_hook(kernel, &handle, true);
+            let guard = legacy::RegisterGuard(std::sync::Arc::downgrade(kernel));
+            kernel.register_service_hook(&handle, Box::new(guard));
             Ok(())
         }),
     }

@@ -8,10 +8,46 @@
 
 use crate::{conversation_id, conversation_reader_path};
 use contracts::{VersionToken, WriteOutcome};
+use kernel::core::dispatch::{HookContext, HookOutcome, NativeInterceptHook};
+use kernel::kernel::Kernel;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+/// An older client can win the seat after a stream receiver exits. Its
+/// first missing register would mean offset zero, even after consumption.
+/// Gate the register itself, including ordinary and versioned I/O, on the
+/// server so this also covers clients released before migration.
+pub(super) struct RegisterGuard(pub Weak<Kernel>);
+
+impl NativeInterceptHook for RegisterGuard {
+    fn name(&self) -> &str {
+        "a2a_legacy_register"
+    }
+
+    fn on_pre(&self, ctx: &HookContext) -> Result<HookOutcome, String> {
+        if !matches!(ctx, HookContext::Read(_) | HookContext::Write(_)) {
+            return Ok(HookOutcome::Pass);
+        }
+        let Some(path) = crate::addresses::reader_transcript(ctx.path()) else {
+            return Ok(HookOutcome::Pass);
+        };
+        // The normal permission gate has already run. Inspect local inode
+        // policy only, without reading content or invoking the hook again.
+        // A contact can be visible before its transcript. No legacy claim
+        // is safe until the backing log is known.
+        let kernel = self.0.upgrade().ok_or("receiver offline")?;
+        let stat = kernel
+            .stat_for_peer(&path, &ctx.identity().zone_id)
+            .map_err(|_| "cannot verify legacy transcript storage")?;
+        match stat {
+            Some(row) if row.entry_type == kernel::meta_store::DT_REG => Ok(HookOutcome::Pass),
+            Some(row) if row.stream_capacity.is_some_and(|n| n > 0) => Ok(HookOutcome::Pass),
+            _ => Err("legacy reader requires a byte log or finite stream".into()),
+        }
+    }
+}
 
 /// Operations supplied by the same filesystem that holds the legacy log.
 /// A missing path, an unavailable primitive and a failed read are distinct.

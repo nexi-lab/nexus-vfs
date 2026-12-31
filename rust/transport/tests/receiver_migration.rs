@@ -461,6 +461,67 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
 }
 
 #[test]
+fn legacy_registers_cannot_restart_an_empty_or_consumed_peer_stream() {
+    use kernel::kernel::conditional_content::ConditionalContentError::Failed;
+
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let register = conversation_reader_path(&conversation_id("a", "b"), "a");
+        let blocked = |tail| {
+            let stat = kernel.stat_for_peer(path, "root").unwrap().unwrap();
+            assert_eq!(stat.stream_capacity, Some(0));
+            assert_eq!(stat.size, tail);
+            for file in [&register, &format!("{register}.seen")] {
+                assert!(matches!(
+                    kernel.read(file, &a, 0, 0),
+                    Err(KernelError::PermissionDenied(_))
+                ));
+                assert!(matches!(
+                    kernel.write(file, &a, b"old", 0),
+                    Err(KernelError::PermissionDenied(_))
+                ));
+                assert!(matches!(
+                    kernel.read_versioned_content(file, &a),
+                    Err(Failed(KernelError::PermissionDenied(_)))
+                ));
+                assert!(matches!(
+                    kernel.replace_content_if_version(file, &a, b"old", None),
+                    Err(Failed(KernelError::PermissionDenied(_)))
+                ));
+                assert!(kernel.try_stat(file, "root").unwrap().is_none());
+            }
+        };
+        blocked(0);
+        // A legacy log can have exactly the same tail. Its register still
+        // works, and user files with a similar suffix stay outside the guard.
+        let old = conversation_id("a", "c");
+        let cursor = conversation_reader_path(&old, "a");
+        assert!(matches!(
+            kernel.apply_mutating_write_hooks(&cursor, &a, b"old"),
+            Err(KernelError::PermissionDenied(_))
+        ));
+        a2a::ensure_conversation(kernel, &a, "a", "c").unwrap();
+        let log = conversation_transcript_path(&old);
+        let stat = kernel.stat_for_peer(&log, "root").unwrap().unwrap();
+        assert_eq!(stat.size, 0);
+        let capacity = a2a::MAILBOX_STREAM_CAPACITY as u64;
+        assert_eq!(stat.stream_capacity, Some(capacity));
+        for file in [cursor, format!("/workspace{register}")] {
+            assert!(kernel.apply_mutating_write_hooks(&file, &a, b"old").is_ok());
+        }
+
+        kernel.write_stream_once(path, &b, ONE, b"same").unwrap();
+        let reader = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        reader.next("b", 0).unwrap().unwrap().commit().unwrap();
+        reader.release().unwrap();
+        blocked(1);
+        let next = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        assert!(next.next("b", 0).unwrap().is_none());
+        next.release().unwrap();
+    });
+}
+
+#[test]
 fn control_mailboxes_cannot_claim_an_empty_or_populated_peer_stream() {
     use a2a::session::{SessionEndpoint, SessionSide};
     use a2a::session_io::SessionMailbox;

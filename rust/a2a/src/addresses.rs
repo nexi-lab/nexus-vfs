@@ -100,6 +100,7 @@ const CONVERSATIONS_SEGMENT: &str = "/conversations/";
 
 /// Path segment introducing a conversation's per-participant reader registers.
 const READERS_SEGMENT: &str = "/readers/";
+const CID_HEX_LEN: usize = 32;
 
 /// Segment under an agent's presence holding its conversation DT_LINKs, so
 /// `readdir("{A2A_INBOX_BASE}/{name}/conversations")` is that agent's chat list.
@@ -156,7 +157,7 @@ pub fn conversation_id(a: &str, b: &str) -> String {
     hasher.update(first.as_bytes());
     hasher.update(&[0u8]);
     hasher.update(second.as_bytes());
-    hasher.finalize().to_hex()[..32].to_string()
+    hasher.finalize().to_hex()[..CID_HEX_LEN].to_string()
 }
 
 fn conversation_path(cid: &str, suffix: impl std::fmt::Display) -> String {
@@ -304,6 +305,19 @@ pub fn is_conversation_transcript_path(path: &str) -> bool {
 #[must_use]
 pub fn is_conversation_reader_path(path: &str) -> bool {
     path.contains(CONVERSATIONS_SEGMENT) && path.contains(READERS_SEGMENT)
+}
+
+/// Only direct children of the canonical per-pair reader directory carry
+/// legacy progress. Do not reinterpret matching suffixes in user workspaces.
+pub(crate) fn reader_transcript(path: &str) -> Option<String> {
+    let (cid, leaf) = path
+        .strip_prefix(CONVERSATIONS_BASE)?
+        .strip_prefix('/')?
+        .split_once(READERS_SEGMENT)?;
+    if cid.len() != CID_HEX_LEN || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    valid_agent_segment(leaf).then(|| conversation_transcript_path(cid))
 }
 
 #[cfg(test)]
