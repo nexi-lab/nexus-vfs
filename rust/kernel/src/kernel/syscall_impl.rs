@@ -1087,9 +1087,9 @@ impl Kernel {
                 } else {
                     None
                 };
-                let effective_content = target_replacement.as_deref().unwrap_or(effective_content);
+                let bytes = target_replacement.as_deref().unwrap_or(effective_content);
                 let request = mode.scoped_request(&target_ctx)?;
-                match self.append_authorized_frame(&address, effective_content, request) {
+                match self.append_authorized_frame(&address, bytes, &target_ctx, request) {
                     Ok(receipt) => {
                         let offset = receipt.offset;
                         if !receipt.replayed {
@@ -1101,7 +1101,7 @@ impl Kernel {
                             self.dispatch_native_post(&HookContext::Write(WriteHookCtx {
                                 path: path.to_string(),
                                 identity: HookIdentity::from(ctx),
-                                content: effective_content.to_vec(),
+                                content: bytes.to_vec(),
                                 is_new_file: false,
                                 content_id: None,
                                 new_version: 0,

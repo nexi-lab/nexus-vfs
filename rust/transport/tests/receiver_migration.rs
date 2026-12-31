@@ -610,6 +610,60 @@ fn legacy_writers_cannot_bypass_receipts_on_durable_peer_streams() {
 }
 
 #[test]
+fn durable_admission_checks_the_stamped_pair_before_spending_the_key() {
+    use kernel::kernel::conditional_content::ConditionalContentError::Failed;
+
+    with_wal(|kernel, path| {
+        let (a, b, c) = (actor("a"), actor("b"), actor("c"));
+        let alias = a2a::agent_conversation_link_path("b", "a") + a2a::TRANSCRIPT_LEAF;
+        let session = br#"{"to":"a","kind":"session","body":"control"}"#;
+        let shutdown = br#"{"to":"a","kind":"shutdown_request","body":"stop"}"#;
+        let wrong = br#"{"to":"c","body":"wrong pair"}"#;
+        let invalid = br#"{"to":"a","body":"hello","delivery":"unknown"}"#;
+        let batch = [ONE, b"\n", THREE].concat();
+        let refuse = |target: &str, ctx: &OperationContext, bytes: &[u8]| {
+            assert!(matches!(
+                kernel.write_stream_once(target, ctx, bytes, b"same"),
+                Err(Failed(KernelError::PermissionDenied(_)))
+            ));
+            assert_eq!(kernel.stream_tail(path).unwrap(), 0);
+            let receipt = kernel.stream_append_offset(path, ctx, b"same").unwrap();
+            assert_eq!(receipt, None);
+        };
+        for target in [path, alias.as_str()] {
+            for bytes in [
+                session.as_slice(),
+                shutdown,
+                wrong,
+                invalid,
+                &batch,
+                b"not JSON",
+                THREE,
+            ] {
+                refuse(target, &b, bytes);
+            }
+            // The submitted sender matches the pair, the stamped one does not.
+            refuse(target, &c, ONE);
+        }
+        // The body may discuss a control request without becoming one.
+        let data = br#"{"to":"a","from":"c","body":"shutdown_request","send_id":"same"}"#;
+        for target in [&alias, path] {
+            let offset = kernel.write_stream_once(target, &b, data, b"same").unwrap();
+            assert_eq!(offset, 0);
+        }
+        assert_eq!(kernel.stream_tail(path).unwrap(), 1);
+        let reader = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let frame = reader.next("b", 0).unwrap().unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(frame.data()).unwrap();
+        assert_eq!(actual["from"], "b");
+        assert_eq!(actual["body"], "shutdown_request");
+        frame.commit().unwrap();
+        assert!(reader.next("b", 0).unwrap().is_none());
+        reader.release().unwrap();
+    });
+}
+
+#[test]
 fn control_mailboxes_cannot_claim_an_empty_or_populated_peer_stream() {
     use a2a::session::{SessionEndpoint, SessionSide};
     use a2a::session_io::SessionMailbox;

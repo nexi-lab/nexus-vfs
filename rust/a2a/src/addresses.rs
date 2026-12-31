@@ -316,8 +316,9 @@ fn pair_entry(path: &str) -> Option<(&str, &str)> {
     valid.then_some((cid, suffix))
 }
 
-pub(crate) fn is_pair_transcript(path: &str) -> bool {
-    matches!(pair_entry(path), Some((_, TRANSCRIPT_LEAF)))
+pub(crate) fn pair_transcript_id(path: &str) -> Option<&str> {
+    let (cid, suffix) = pair_entry(path)?;
+    (suffix == TRANSCRIPT_LEAF).then_some(cid)
 }
 
 /// Only direct children of the canonical per-pair reader directory carry

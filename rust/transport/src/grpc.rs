@@ -2945,10 +2945,28 @@ pub(crate) mod tests {
                 ops,
             );
         kernel.vfs_router_arc().add_mount("/", "root", None, false);
+        // Reproduce historical incompatible records before installing the
+        // authenticated service. Neither receiver may offer or skip them.
+        use kernel::kernel::conditional_content::ConditionalContentError;
+        let ctx = OperationContext::new("owner", "root", true, None, true);
+        let historical = ["old-alice", "old-carol"];
+        for (sender, to, kind) in [
+            (historical[0], "bob", "session"),
+            (historical[1], "eve", "message"),
+        ] {
+            a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, sender, "bob").unwrap();
+            let log = a2a::conversation_transcript_path(&a2a::conversation_id(sender, "bob"));
+            let writer = OperationContext::new("owner", "root", false, Some(sender), false);
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "from": sender, "to": to, "kind": kind, "body": "historical"
+            }))
+            .unwrap();
+            let old = kernel.write_stream_once(&log, &writer, &bytes, b"old");
+            assert_eq!(old.unwrap(), 0);
+        }
         kernel
             .bring_up_services(vec![a2a::service_decl(true)])
             .unwrap();
-        let ctx = OperationContext::new("owner", "root", true, None, true);
         a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "alice", "bob").unwrap();
         let path = a2a::conversation_transcript_path(&a2a::conversation_id("alice", "bob"));
         let mut svc = VfsServiceImpl::for_test(kernel.clone());
@@ -3144,31 +3162,33 @@ pub(crate) mod tests {
         assert!(replacement.commit("alice", 4).unwrap());
         assert_eq!(replacement.head("alice", 0).unwrap(), (5, None));
 
-        // Never present or consume a control record or a wrong destination.
-        assert_eq!(
+        // A refused append cannot obstruct the next legitimate delivery.
+        assert!(matches!(
             a1.write_stream_once(
                 &path,
                 br#"{"to":"bob","kind":"session","body":"control"}"#,
                 b"control"
-            )
-            .unwrap(),
-            5
-        );
-        assert_eq!(
+            ),
+            Err(ConditionalContentError::Failed(_))
+        ));
+        assert!(matches!(
             c.write_stream_once(
                 &other_path,
                 br#"{"to":"eve","body":"wrong"}"#,
                 b"misaddressed"
-            )
-            .unwrap(),
-            2
-        );
+            ),
+            Err(ConditionalContentError::Failed(_))
+        ));
         for (sender, position) in [("alice", 5), ("carol", 2)] {
+            assert_eq!(replacement.head(sender, 0).unwrap(), (position, None));
+            assert!(!replacement.commit(sender, position).unwrap());
+        }
+        for sender in historical {
             assert_eq!(
                 replacement.head(sender, 0),
                 Err(ReceiveError::IncompatibleFrame)
             );
-            assert!(!replacement.commit(sender, position).unwrap());
+            assert!(!replacement.commit(sender, 0).unwrap());
         }
         // A newly indexed contact and invalid frames in other conversations
         // do not invalidate the receiver or hold up a valid third peer.
@@ -3189,7 +3209,7 @@ pub(crate) mod tests {
         replacement.release().unwrap();
 
         let remote = RemoteReceiver::claim(&b).unwrap();
-        for sender in ["alice", "carol"] {
+        for sender in historical {
             assert!(matches!(
                 remote.next(sender, 0),
                 Err(ReceiveError::IncompatibleFrame)
@@ -3200,8 +3220,13 @@ pub(crate) mod tests {
         // API. No rejected record was retired by either remote reader.
         let bob = TestAuth.resolve(&AuthCredentials::from_token("b")).unwrap();
         let raw = a2a::Receiver::claim(&kernel, &bob, 60).unwrap().unwrap();
-        assert_eq!(raw.next("alice", 0).unwrap().unwrap().offset(), 5);
-        assert_eq!(raw.next("carol", 0).unwrap().unwrap().offset(), 2);
+        for sender in historical {
+            assert_eq!(raw.next(sender, 0).unwrap().unwrap().offset(), 0);
+        }
+        assert!(raw.next("alice", 0).unwrap().is_none());
+        assert!(raw.next("carol", 0).unwrap().is_none());
+        assert_eq!(kernel.stream_tail(&path).unwrap(), 5);
+        assert_eq!(kernel.stream_tail(&other_path).unwrap(), 2);
         assert!(raw.next("dave", 0).unwrap().is_none());
         assert!(raw.release().unwrap());
 

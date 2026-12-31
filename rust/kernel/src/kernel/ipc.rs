@@ -246,7 +246,8 @@ impl Kernel {
             }
             Ok(())
         })?;
-        self.append_authorized_frame(&address, replacement.as_deref().unwrap_or(data), None)
+        let bytes = replacement.as_deref().unwrap_or(data);
+        self.append_authorized_frame(&address, bytes, ctx, None)
             .map(|receipt| receipt.offset as usize)
             .map_err(stream_mgr_err)
     }
@@ -258,17 +259,24 @@ impl Kernel {
         &self,
         address: &super::StreamAddress,
         data: &[u8],
-        request: Option<crate::meta_store::StreamRequest>,
+        ctx: &OperationContext,
+        request: Option<super::syscall::ScopedRequest<'_>>,
     ) -> Result<crate::meta_store::StreamAppend, crate::stream_manager::StreamManagerError> {
         let key = address.key();
+        let request_id = request.as_ref().map(|r| r.id);
         let check = |retention| {
             self.native_hooks
                 .read_unconditional()
-                .requires_stream_receipt(&address.path, retention)
+                .check_wal_append(&crate::core::dispatch::WalAppend {
+                    path: &address.path,
+                    retention,
+                    agent: ctx.agent_id.as_deref(),
+                    data,
+                    request_id,
+                })
         };
-        let receipt = self
-            .stream_manager
-            .write_frame(&key, data, request, check)?;
+        let stored = request.map(|r| r.storage);
+        let receipt = self.stream_manager.write_frame(&key, data, stored, check)?;
         if !receipt.replayed {
             self.wake_file_watch_in_zone(&address.path, &address.zone);
         }

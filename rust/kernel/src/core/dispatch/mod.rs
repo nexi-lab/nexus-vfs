@@ -548,6 +548,16 @@ pub enum HookOutcome {
     Replace(Vec<u8>),
 }
 
+/// Final input to a WAL append. A hook may refuse these bytes, never
+/// rewrite them. The request ID is borrowed only for the local decision.
+pub struct WalAppend<'a> {
+    pub path: &'a str,
+    pub retention: u64,
+    pub agent: Option<&'a str>,
+    pub data: &'a [u8],
+    pub request_id: Option<&'a [u8]>,
+}
+
 /// INTERCEPT hook — called before/after each syscall.
 ///
 /// Pre-hooks can abort by returning Err (message becomes PermissionError).
@@ -614,12 +624,11 @@ pub trait NativeInterceptHook: Send + Sync {
         Ok(HookOutcome::Pass)
     }
 
-    /// Require an idempotency key on this WAL. Evaluated for a nonempty
-    /// ordinary append on the resolved stream, after permission and content
-    /// hooks. The retention comes from the very backend receiving the bytes.
-    /// No authorization or identity is inferred from the frame contents.
-    fn requires_stream_receipt(&self, _path: &str, _retention: u64) -> bool {
-        false
+    /// Check a nonempty append after authorization and all content hooks.
+    /// The path and retention belong to the backend receiving the bytes.
+    /// Use only the supplied facts. No I/O or reentry under the registry lock.
+    fn check_wal_append(&self, _append: &WalAppend<'_>) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Post-intercept: fire-and-forget after operation completes.
@@ -974,10 +983,10 @@ impl NativeHookRegistry {
         Ok(replacement)
     }
 
-    pub(crate) fn requires_stream_receipt(&self, path: &str, retention: u64) -> bool {
+    pub(crate) fn check_wal_append(&self, append: &WalAppend<'_>) -> Result<(), &'static str> {
         self.hooks
             .iter()
-            .any(|entry| entry.hook.requires_stream_receipt(path, retention))
+            .try_for_each(|entry| entry.hook.check_wal_append(append))
     }
 
     /// Dispatch post-hooks (fire-and-forget).

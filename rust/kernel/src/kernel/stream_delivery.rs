@@ -283,7 +283,7 @@ impl Kernel {
             .map_err(stream_mgr_err)?
             .ok_or_else(|| KernelError::FileNotFound(path.into()))?;
         stream
-            .append_offset(request.digest)
+            .append_offset(request.storage.digest)
             .map_err(|e| KernelError::from_metastore(&e, e.to_string()))
     }
 

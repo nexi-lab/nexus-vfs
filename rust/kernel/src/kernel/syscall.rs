@@ -90,11 +90,18 @@ impl From<u64> for WriteMode<'_> {
     }
 }
 
-impl WriteMode<'_> {
+/// Keep the original key bound to its storage identity until the final
+/// admission check. Only the scoped request reaches storage.
+pub(super) struct ScopedRequest<'a> {
+    pub id: &'a [u8],
+    pub storage: crate::meta_store::StreamRequest,
+}
+
+impl<'a> WriteMode<'a> {
     pub(super) fn scoped_request(
         self,
         ctx: &OperationContext,
-    ) -> Result<Option<crate::meta_store::StreamRequest>, KernelError> {
+    ) -> Result<Option<ScopedRequest<'a>>, KernelError> {
         let Self::StreamOnce(id) = self else {
             return Ok(None);
         };
@@ -105,9 +112,12 @@ impl WriteMode<'_> {
         }
         let mut hash = stream_identity(ctx, "nexus-vfs stream writer request v1");
         hash.update(id);
-        Ok(Some(crate::meta_store::StreamRequest {
-            digest: *hash.finalize().as_bytes(),
-            observed_tail: super::stream_delivery::ticket_tail(id)?,
+        Ok(Some(ScopedRequest {
+            id,
+            storage: crate::meta_store::StreamRequest {
+                digest: *hash.finalize().as_bytes(),
+                observed_tail: super::stream_delivery::ticket_tail(id)?,
+            },
         }))
     }
 }

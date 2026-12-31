@@ -27,9 +27,11 @@ impl NativeInterceptHook for LegacyGuard {
         "a2a_legacy_register"
     }
 
-    fn requires_stream_receipt(&self, path: &str, retention: u64) -> bool {
-        retention == crate::DURABLE_TRANSCRIPT_RETENTION as u64
-            && crate::addresses::is_pair_transcript(path)
+    fn check_wal_append(
+        &self,
+        append: &kernel::core::dispatch::WalAppend<'_>,
+    ) -> Result<(), &'static str> {
+        crate::receiver::check_append(append)
     }
 
     fn on_pre(&self, ctx: &HookContext) -> Result<HookOutcome, String> {

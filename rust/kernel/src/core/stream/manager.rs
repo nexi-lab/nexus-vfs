@@ -228,7 +228,7 @@ impl StreamManager {
 
     #[cfg(test)]
     fn write_nowait(&self, path: &str, data: &[u8]) -> Result<usize, StreamManagerError> {
-        self.write_frame(path, data, None, |_| false)
+        self.write_frame(path, data, None, |_| Ok(()))
             .map(|result| result.offset as usize)
     }
 
@@ -251,14 +251,13 @@ impl StreamManager {
         path: &str,
         data: &[u8],
         request: Option<crate::meta_store::StreamRequest>,
-        requires_receipt: impl FnOnce(u64) -> bool,
+        check: impl FnOnce(u64) -> Result<(), &'static str>,
     ) -> Result<crate::meta_store::StreamAppend, StreamManagerError> {
         let buf = self
             .resolve(path)?
             .ok_or_else(|| StreamManagerError::NotFound(path.to_string()))?;
-        let plain = request.is_none() && !data.is_empty();
-        if plain && buf.wal_retention().is_some_and(requires_receipt) {
-            return Err(StreamManagerError::ReceiptRequired);
+        if let Some(retention) = buf.wal_retention().filter(|_| !data.is_empty()) {
+            check(retention).map_err(StreamManagerError::AppendRefused)?;
         }
         let receipt = buf
             .push_frame(data, request)
@@ -532,9 +531,8 @@ impl StreamManager {
 
 #[derive(Debug)]
 pub enum StreamManagerError {
-    /// A policy rejection before submission. Retrying the same ordinary
-    /// write cannot succeed even when the replica is fully caught up.
-    ReceiptRequired,
+    /// A policy rejection before submission. No bytes or receipt were stored.
+    AppendRefused(&'static str),
     Exists(String),
     NotFound(String),
     Closed(String),

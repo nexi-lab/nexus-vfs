@@ -53,27 +53,62 @@ pub fn is_peer_message(from: &str, to: &str, kind: &str, body: &str) -> bool {
         && !body.is_empty()
 }
 
-/// Import and live presentation must accept the same ordinary peer frames.
-/// A frame is one stamped object. An unverified JSONL batch, control record
-/// or third-party sender cannot authorize progress on this pair.
+/// Admission, import and delivery share one definition of an ordinary frame.
+fn ordinary_envelope(bytes: &[u8]) -> Result<PeerEnvelope, &'static str> {
+    let env: PeerEnvelope =
+        serde_json::from_slice(bytes).map_err(|_| "expected one complete envelope per frame")?;
+    if !is_peer_message(
+        &env.message.from,
+        &env.message.to,
+        &env.kind,
+        &env.message.body,
+    ) {
+        return Err("expected an ordinary peer message");
+    }
+    Ok(env)
+}
+
+/// Check the final stamped frame before it can take a position. Never
+/// infer a sender from a JSON field. An ID-less frame uses its WAL offset
+/// as its delivery identity, including on import of older conversations.
+pub(super) fn check_append(
+    append: &kernel::core::dispatch::WalAppend<'_>,
+) -> Result<(), &'static str> {
+    if append.retention != crate::DURABLE_TRANSCRIPT_RETENTION as u64 {
+        return Ok(());
+    }
+    let Some(cid) = crate::addresses::pair_transcript_id(append.path) else {
+        return Ok(());
+    };
+    let key = append
+        .request_id
+        .ok_or("stream requires an idempotent append")?;
+    let env = ordinary_envelope(append.data)?;
+    let sender = env.message.from.as_str();
+    if append.agent != Some(sender) || conversation_id(sender, &env.message.to) != cid {
+        return Err("peer identities do not match this transcript");
+    }
+    if env
+        .send_id
+        .is_some_and(|id| !id.is_empty() && id.as_bytes() != key)
+    {
+        return Err("peer send ID differs from the stream request");
+    }
+    Ok(())
+}
+
+/// An unverified JSONL batch, control record or third-party sender
+/// cannot authorize progress on this pair.
 pub(super) fn ordinary_record(
     actors: [&str; 2],
     bytes: &[u8],
 ) -> Result<(usize, Option<String>), &'static str> {
-    let env: PeerEnvelope =
-        serde_json::from_slice(bytes).map_err(|_| "expected one complete envelope per frame")?;
+    let env = ordinary_envelope(bytes)?;
     let writer = actors
         .iter()
         .position(|actor| *actor == env.message.from)
         .ok_or("unexpected sender")?;
-    if env.message.to != actors[1 - writer]
-        || !is_peer_message(
-            &env.message.from,
-            &env.message.to,
-            &env.kind,
-            &env.message.body,
-        )
-    {
+    if env.message.to != actors[1 - writer] {
         return Err("not an ordinary message for this pair");
     }
     Ok((writer, env.send_id.filter(|id| !id.is_empty())))

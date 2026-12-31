@@ -212,7 +212,7 @@ fn behind_with_a_local_stream() -> Kernel {
     kernel.create_stream(INBOX, 4096).unwrap();
     let first = kernel
         .stream_manager
-        .write_frame(INBOX, b"old", None, |_| true);
+        .write_frame(INBOX, b"old", None, |_| Err("expected memory"));
     assert_eq!(first.unwrap().offset, 0);
     declare_mount_of_a_replica_that_is_behind(&kernel);
     kernel
@@ -525,7 +525,7 @@ fn a_failed_close_leaves_the_node_local_stream_open() {
     refused(kernel.close_stream(INBOX));
     kernel
         .stream_manager
-        .write_frame(INBOX, b"still open", None, |_| true)
+        .write_frame(INBOX, b"still open", None, |_| Err("expected memory"))
         .unwrap();
 }
 
