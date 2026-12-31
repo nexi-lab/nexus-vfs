@@ -231,7 +231,7 @@ pub struct Cursor<B: Storage + ?Sized> {
     seen: Option<Seen>,
 }
 
-fn history_path(register: &str) -> String {
+pub(crate) fn history_path(register: &str) -> String {
     format!("{register}.seen")
 }
 

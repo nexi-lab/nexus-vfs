@@ -1,6 +1,6 @@
 //! Frozen legacy exports to a fresh isolated Raft WAL. No running daemon or
 //! user workspace is consulted.
-use a2a::migration::{History, Import, Positions, Reader};
+use a2a::migration::{FrozenStream, History, Import, Positions, Reader};
 use a2a::{conversation_id, conversation_reader_path, conversation_transcript_path, Receiver};
 use kernel::kernel::conditional_content::ConditionalContentError::Failed;
 use kernel::kernel::convenience::KernelConvenience;
@@ -182,6 +182,8 @@ fn cold_replay(kernel: &Arc<Kernel>) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(store.stream_earliest(&prefix).unwrap(), 0);
+    // A retained suffix cannot masquerade as the whole legacy source.
+    assert!(FrozenStream::capture(kernel, [&a, &actor("c")], 3).is_err());
     alice.release().unwrap();
 
     // A ready prefix cannot hide a bounded log in the next batch. Exercise
@@ -714,6 +716,58 @@ fn detached_receipt_commits_only_its_original_read_across_tail_growth_and_handof
         assert_eq!(bob.next("a", 0).unwrap().unwrap().offset(), 1);
         replacement.release().unwrap();
         bob.release().unwrap();
+    });
+}
+
+#[test]
+fn frozen_capture_requires_both_readers_and_the_exact_original_tail() {
+    use kernel::vfs_router::RouteResult;
+    use kernel::{Permission, PermissionProvider};
+
+    struct DenyRegister(String);
+    impl PermissionProvider for DenyRegister {
+        fn check(
+            &self,
+            path: &str,
+            _route: Option<&RouteResult>,
+            permission: Permission,
+            ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            if path == self.0
+                && matches!(permission, Permission::Read)
+                && ctx.agent_id.as_deref() == Some("b")
+            {
+                return Err(KernelError::PermissionDenied("private register".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let (a, b) = (actor("a"), actor("b"));
+    with_zone(|kernel| {
+        let cid = conversation_id("a", "b");
+        let path = conversation_transcript_path(&cid);
+        let read = |tail| FrozenStream::capture(kernel, [&a, &b], tail);
+        assert!(read(0).is_err());
+        a2a::ensure_conversation(kernel.as_ref(), &a, "a", "b").unwrap();
+        assert_eq!(read(0).unwrap().prepare().unwrap().positions().frames, 0);
+        kernel.stream_write_nowait(&path, ONE, &b).unwrap();
+        kernel.stream_write_nowait(&path, TWO, &a).unwrap();
+        assert!(read(1).is_err());
+        assert!(read(3).is_err());
+        assert!(FrozenStream::capture(kernel, [&a, &a], 2).is_err());
+        let snapshot = read(2).unwrap();
+        let import = snapshot.prepare().unwrap();
+        assert_eq!(import.positions().next, [0, 0]);
+        assert_eq!(import.positions().frames, 2);
+        assert_no_sidecars(kernel, &cid);
+        let register = conversation_reader_path(&cid, "b");
+        kernel.set_permission_provider(Arc::new(Box::new(DenyRegister(register))));
+        assert!(matches!(read(2), Err(KernelError::PermissionDenied(_))));
+        assert_eq!(kernel.stream_tail(&path).unwrap(), 2);
+    });
+    with_wal(|kernel, _| {
+        assert!(FrozenStream::capture(kernel, [&a, &b], 0).is_err());
     });
 }
 

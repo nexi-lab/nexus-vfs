@@ -3,7 +3,7 @@
 //! The caller must freeze both sides (including outboxes), verify the source
 //! provenance and isolate the destination from other writers and consumers.
 //! A local file with a self-reported sender cannot establish that provenance.
-//! This code has no RPC, no scheduler and no access to mutable legacy files.
+//! This code has no RPC or scheduler. Only read an isolated, frozen source.
 //! Do not open the destination for service until the whole import succeeds.
 
 use crate::addresses::valid_agent_segment;
@@ -13,6 +13,9 @@ use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::stream_delivery::ticket_tail;
 use kernel::kernel::{Kernel, KernelError};
 use std::collections::HashMap;
+
+mod frozen;
+pub use frozen::FrozenStream;
 
 /// A complete log from offset zero. WAL positions count committed appends.
 /// JSONL positions count source bytes, including CR and LF.
@@ -71,24 +74,50 @@ impl<'a> Import<'a> {
     /// Validate the entire input before acquiring leases or changing the WAL.
     /// Repeated sends collapse by writer and send ID, never by text alone.
     pub fn prepare(history: History<'a>, readers: [Reader<'a>; 2]) -> Result<Self, KernelError> {
+        match history {
+            History::Wal {
+                original_path,
+                frames,
+            } => {
+                let cid = conversation_id(readers[0].actor, readers[1].actor);
+                if original_path != conversation_transcript_path(&cid) {
+                    return Err(invalid("legacy WAL does not name this canonical pair"));
+                }
+                Self::from_records(readers, true, frames.iter().copied().zip(1..))
+            }
+            History::JsonLines(bytes) => {
+                let mut end = 0;
+                let lines = bytes.split_inclusive(|b| *b == b'\n').map(|line| {
+                    end += line.len() as u64;
+                    (line, end)
+                });
+                Self::from_records(readers, false, lines)
+            }
+        }
+    }
+
+    fn from_records(
+        readers: [Reader<'a>; 2],
+        framed: bool,
+        records_in: impl Iterator<Item = (&'a [u8], u64)>,
+    ) -> Result<Self, KernelError> {
         let actors = readers.map(|r| r.actor);
         if actors[0] == actors[1] || !actors.iter().all(|s| valid_agent_segment(s)) {
             return Err(invalid("expected two distinct peer identities"));
-        }
-        let framed = matches!(&history, History::Wal { .. });
-        if let History::Wal { original_path, .. } = &history {
-            // The pre-send-ID delivery identity includes the exact source path.
-            if original_path
-                != &conversation_transcript_path(&conversation_id(actors[0], actors[1]))
-            {
-                return Err(invalid("legacy WAL does not name this canonical pair"));
-            }
         }
         let source = [old_position(&readers[0])?, old_position(&readers[1])?];
         let mut next = source.map(|position| (position == 0).then_some(0));
         let mut records: Vec<Record<'a>> = Vec::new();
         let mut sends = HashMap::<(usize, String), usize>::new();
-        let mut push = |bytes: &'a [u8], end: u64| -> Result<(), KernelError> {
+        for (record, end) in records_in {
+            let bytes = if framed {
+                record
+            } else {
+                let data = record
+                    .strip_suffix(b"\n")
+                    .ok_or_else(|| invalid("incomplete legacy JSONL line"))?;
+                data.strip_suffix(b"\r").unwrap_or(data)
+            };
             let (writer, send_id) = super::ordinary_record(actors, bytes).map_err(invalid)?;
             let recipient = 1 - writer;
             if let Some(id) = send_id {
@@ -126,24 +155,6 @@ impl<'a> Import<'a> {
             for i in 0..2 {
                 if source[i] == end {
                     next[i] = Some(records.len() as u64);
-                }
-            }
-            Ok(())
-        };
-        match history {
-            History::Wal { frames, .. } => {
-                for (i, bytes) in frames.iter().enumerate() {
-                    push(bytes, i as u64 + 1)?;
-                }
-            }
-            History::JsonLines(bytes) => {
-                let mut end = 0;
-                for line in bytes.split_inclusive(|b| *b == b'\n') {
-                    end += line.len() as u64;
-                    let data = line
-                        .strip_suffix(b"\n")
-                        .ok_or_else(|| invalid("incomplete legacy JSONL line"))?;
-                    push(data.strip_suffix(b"\r").unwrap_or(data), end)?;
                 }
             }
         }
