@@ -795,6 +795,105 @@ fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
 }
 
 #[test]
+fn restore_refuses_a_one_sided_index_before_spending_a_send_or_a_cursor() {
+    let source = [ONE, TWO, ONE, THREE];
+    let import = Import::prepare(wal(&source), sides()).unwrap();
+    for (owner, peer) in [("a", "b"), ("b", "a")] {
+        with_wal(|kernel, path| {
+            let (a, b) = (actor("a"), actor("b"));
+            let admin = OperationContext::new("owner", "root", true, None, true);
+            let alias = a2a::agent_conversation_link_path(owner, peer);
+            assert!(kernel.unlink(&alias, &admin, false).unwrap().hit);
+            let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+            let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+            assert_eq!(alice.peers(&[], 0).unwrap().is_empty(), owner == "a");
+            assert_eq!(bob.peers(&[], 0).unwrap().is_empty(), owner == "b");
+            assert!(matches!(
+                import.restore([&alice, &bob]),
+                Err(KernelError::NotCommitted(why)) if why.contains("not discoverable")
+            ));
+            assert_eq!(kernel.stream_tail(path).unwrap(), 0);
+            for ctx in [&a, &b] {
+                let receipt = kernel.stream_append_offset(path, ctx, b"same").unwrap();
+                assert_eq!(receipt, None);
+            }
+            assert!(kernel.try_stat(&alias, "root").unwrap().is_none());
+            alice.release().unwrap();
+            bob.release().unwrap();
+        });
+    }
+}
+
+#[test]
+fn restore_rechecks_discovery_and_leaves_both_pending_heads_unspent() {
+    use kernel::vfs_router::RouteResult;
+    use kernel::{Permission, PermissionProvider};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Visibility {
+        first_write: AtomicBool,
+        hidden: Arc<AtomicBool>,
+    }
+    impl PermissionProvider for Visibility {
+        fn check(
+            &self,
+            path: &str,
+            _route: Option<&RouteResult>,
+            permission: Permission,
+            ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            if matches!(permission, Permission::Write)
+                && path.ends_with("/transcript")
+                && self.first_write.swap(false, Ordering::SeqCst)
+            {
+                self.hidden.store(true, Ordering::SeqCst);
+            }
+            if path == "/agents/b/conversations/a"
+                && ctx.agent_id.as_deref() == Some("b")
+                && self.hidden.load(Ordering::SeqCst)
+            {
+                return Err(KernelError::PermissionDenied("hidden contact".into()));
+            }
+            Ok(())
+        }
+    }
+
+    let source = [ONE, TWO, ONE, THREE];
+    let import = Import::prepare(wal(&source), sides()).unwrap();
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        let hidden = Arc::new(AtomicBool::new(false));
+        kernel.set_permission_provider(Arc::new(Box::new(Visibility {
+            first_write: AtomicBool::new(true),
+            hidden: hidden.clone(),
+        })));
+        assert_eq!(bob.peers(&[], 0).unwrap(), ["a"]);
+        assert!(matches!(
+            import.restore([&alice, &bob]),
+            Err(KernelError::OutcomeUnknown(why)) if why.contains("not discoverable")
+        ));
+        assert!(bob.peers(&[], 0).unwrap().is_empty());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
+        let pending = || {
+            let left = alice.next("b", 0).unwrap().unwrap();
+            let right = bob.next("a", 0).unwrap().unwrap();
+            assert_eq!((left.offset(), left.data()), (2, THREE));
+            assert_eq!((right.offset(), right.data()), (1, TWO));
+        };
+        pending();
+        hidden.store(false, Ordering::SeqCst);
+        assert_eq!(bob.peers(&[], 0).unwrap(), ["a"]);
+        assert_eq!(import.restore([&alice, &bob]).unwrap(), import.positions());
+        assert_eq!(kernel.stream_tail(path).unwrap(), 3);
+        pending();
+        alice.release().unwrap();
+        bob.release().unwrap();
+    });
+}
+
+#[test]
 fn a_refused_second_append_leaves_a_recoverable_prefix_and_no_false_clean_refusal() {
     use kernel::core::dispatch::{HookContext, HookOutcome, NativeInterceptHook};
     use std::sync::atomic::{AtomicBool, Ordering};

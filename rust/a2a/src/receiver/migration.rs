@@ -181,6 +181,18 @@ impl<'a> Import<'a> {
         self.positions
     }
 
+    // An intact WAL can outlive one of its indexes. Check both ordinary
+    // receiver views without trusting a link to select the transcript.
+    fn check_discovery(&self, seats: [&Receiver<'_>; 2]) -> Result<(), KernelError> {
+        for (i, seat) in seats.iter().enumerate() {
+            let peer = self.actors[1 - i];
+            if !seat.peers(&[], 0)?.iter().any(|name| name == peer) {
+                return Err(invalid("destination peer is not discoverable"));
+            }
+        }
+        Ok(())
+    }
+
     /// Replay into a provisioned, offline WAL using the two authenticated
     /// receivers in the same order as the input readers. No public request
     /// accepts a start offset. Each advance spends a fresh VFS read proof.
@@ -197,6 +209,7 @@ impl<'a> Import<'a> {
         {
             return Err(invalid("wrong destination receiver identities"));
         }
+        self.check_discovery(seats)?;
         let path = conversation_transcript_path(&conversation_id(self.actors[0], self.actors[1]));
         let position =
             |i: usize| kernel.stream_consumer_position(&path, seats[i].ctx, &seats[i].lease);
@@ -256,9 +269,17 @@ impl<'a> Import<'a> {
                     frame.commit()?;
                     changed = true;
                 }
-                if position(i)? != self.positions.next[i] {
+            }
+            // Verify the handoff only after both advances. A read proof is
+            // deliberately dropped here. The host still owns consumption.
+            self.check_discovery(seats)?;
+            for (i, seat) in seats.iter().enumerate() {
+                let next = self.positions.next[i];
+                let expected = self.records.get(next as usize).map(|record| record.bytes);
+                let (at, frame) = seat.next_with_position(self.actors[1 - i], 0)?;
+                if at != next || frame.as_ref().map(|f| f.data()) != expected {
                     return Err(KernelError::OutcomeUnknown(
-                        "restore progress not confirmed".into(),
+                        "restore progress or next frame not confirmed".into(),
                     ));
                 }
             }
