@@ -3847,31 +3847,40 @@ mod tests {
     /// paths must preserve that uncertainty and must not repeat the append.
     #[test]
     fn keyed_writes_never_degrade_to_an_ordinary_write() {
-        use super::syscall::{KernelSyscall, WriteMode};
+        use super::conditional_content::ConditionalContentError::Failed;
+        use super::convenience::KernelConvenience;
+        use super::syscall::KernelSyscall;
         let k = Kernel::new();
+        let syscalls: &dyn KernelSyscall = &k;
+        let service: &dyn KernelConvenience = &k;
         let ctx = OperationContext::new("test", "root", true, None, true);
         k.add_mount("/s", "root", None, None, None, false).unwrap();
         setattr(&k, "/s/memory", DT_STREAM as i32).unwrap();
         setattr(&k, "/s/pipe", DT_PIPE as i32).unwrap();
         for path in ["/s/memory", "/s/pipe", "/s/missing"] {
-            let outcome =
-                KernelSyscall::sys_write(&k, path, &ctx, b"payload", WriteMode::StreamOnce(b"req"));
+            let outcome = service.write_stream_once(path, &ctx, b"payload", b"req");
             assert!(
-                matches!(outcome, Err(KernelError::NotCommitted(_))),
+                matches!(outcome, Err(Failed(KernelError::NotCommitted(_)))),
                 "{path}"
             );
         }
         assert_eq!(k.stream_tail("/s/memory").unwrap(), 0);
         assert!(matches!(
-            KernelSyscall::sys_write(&k, "/s/memory", &ctx, b"x", WriteMode::StreamOnce(b"")),
-            Err(KernelError::NotCommitted(_))
+            service.write_stream_once("/s/memory", &ctx, b"x", b""),
+            Err(Failed(KernelError::NotCommitted(_)))
         ));
-        KernelSyscall::sys_write(&k, "/s/memory", &ctx, b"ordinary", 0).unwrap();
+        syscalls
+            .sys_write("/s/memory", &ctx, b"ordinary", 0)
+            .unwrap();
         // Memory uses framed byte offsets. The read receipt gives the next offset.
         let (body, next) = k.stream_read_at("/s/memory", 0).unwrap().unwrap();
         assert_eq!(body, b"ordinary");
         assert_eq!(k.stream_tail("/s/memory").unwrap(), next);
         assert!(k.stream_read_at("/s/memory", next).unwrap().is_none());
+        service.write("/s/memory", &ctx, b"second", 0).unwrap();
+        let (second, end) = k.stream_read_at("/s/memory", next).unwrap().unwrap();
+        assert_eq!(second, b"second");
+        assert_eq!(k.stream_tail("/s/memory").unwrap(), end);
     }
 
     #[test]

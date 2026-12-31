@@ -8,9 +8,9 @@
 
 use crate::addresses::valid_agent_segment;
 use crate::{conversation_id, conversation_transcript_path, Receiver};
+use kernel::kernel::conditional_content::ConditionalContentError;
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::stream_delivery::ticket_tail;
-use kernel::kernel::syscall::WriteMode;
 use kernel::kernel::{Kernel, KernelError};
 use std::collections::HashMap;
 
@@ -217,14 +217,20 @@ impl<'a> Import<'a> {
         let mut changed = false;
         let mut apply = || {
             for (i, record) in self.records.iter().enumerate().skip(prefix) {
-                let write = kernel.write(
-                    &path,
-                    seats[record.writer].ctx,
-                    record.bytes,
-                    WriteMode::StreamOnce(&record.request),
-                )?;
+                let offset = kernel
+                    .write_stream_once(
+                        &path,
+                        seats[record.writer].ctx,
+                        record.bytes,
+                        &record.request,
+                    )
+                    .map_err(|error| match error {
+                        ConditionalContentError::Unsupported => invalid("keyed append unsupported"),
+                        ConditionalContentError::Failed(error) => error,
+                        ConditionalContentError::Unknown(why) => KernelError::OutcomeUnknown(why),
+                    })?;
                 changed = true;
-                if !write.hit || write.size != i as u64 {
+                if offset != i as u64 {
                     return Err(KernelError::OutcomeUnknown(
                         "unexpected restore append position".into(),
                     ));

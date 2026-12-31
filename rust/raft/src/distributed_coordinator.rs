@@ -3659,8 +3659,9 @@ mod tests {
     #[test]
     fn stream_delivery_kernel_to_raft_retries_are_scoped_to_the_writer() {
         use contracts::OperationContext;
+        use kernel::kernel::conditional_content::ConditionalContentError::Failed;
         use kernel::kernel::convenience::KernelConvenience;
-        use kernel::kernel::syscall::WriteMode;
+        use kernel::kernel::KernelError;
         let directory = tempfile::tempdir().unwrap();
         let manager = crate::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
         let zone = manager.create_zone("root").unwrap();
@@ -3708,14 +3709,14 @@ mod tests {
                 None,
             )
             .unwrap();
-        let once = WriteMode::StreamOnce(b"same-request");
+        let service: &dyn KernelConvenience = kernel.as_ref();
         let append = |ctx: &OperationContext, data: &[u8]| {
-            kernel.write(path, ctx, data, once).map(|w| w.size)
+            service.write_stream_once(path, ctx, data, b"same-request")
         };
         // A default store must refuse before any frame is published. Only
         // the isolated test store is explicitly admitted below.
         assert!(
-            matches!(append(&a, b"one"), Err(kernel::kernel::KernelError::NotCommitted(reason))
+            matches!(append(&a, b"one"), Err(Failed(KernelError::NotCommitted(reason)))
             if reason.contains("storage upgrade not allowed"))
         );
         assert_eq!(kernel.stream_tail(path).unwrap(), 0);
@@ -3726,7 +3727,7 @@ mod tests {
         assert_eq!(append(&a, b"one").unwrap(), 0);
         assert!(matches!(
             append(&a, b"other"),
-            Err(kernel::kernel::KernelError::NotCommitted(_))
+            Err(Failed(KernelError::NotCommitted(_)))
         ));
         assert_eq!(append(&b, b"two").unwrap(), 1);
         assert_eq!(kernel.stream_tail(path).unwrap(), 2);
@@ -3737,10 +3738,9 @@ mod tests {
         let ready = std::sync::Barrier::new(2);
         let submit = || {
             ready.wait();
-            kernel
-                .write(path, &a, b"race", WriteMode::StreamOnce(b"overlap"))
+            service
+                .write_stream_once(path, &a, b"race", b"overlap")
                 .unwrap()
-                .size
         };
         std::thread::scope(|scope| {
             let first = scope.spawn(submit);

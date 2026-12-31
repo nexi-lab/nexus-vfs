@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use kernel::kernel::conditional_content::ConditionalContentError::Failed;
+use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::syscall::KernelSyscall;
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::{Permission, PermissionProvider};
@@ -507,7 +509,8 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
     // Authorizing the first and resolving again would use the denied second
     // installation in a single write. Each hop must authorize its own target.
     selections.store(0, Ordering::SeqCst);
-    let write = || KernelSyscall::sys_write(kernel.as_ref(), &stream_alias, &ctx, b"-one", 0);
+    let syscalls: &dyn KernelSyscall = kernel.as_ref();
+    let write = || syscalls.sys_write(&stream_alias, &ctx, b"-one", 0);
     write().unwrap();
     assert_eq!(selections.load(Ordering::SeqCst), 1);
     assert!(matches!(write(), Err(KernelError::PermissionDenied(_))));
@@ -519,18 +522,14 @@ fn a_read_checks_directory_links_in_the_selected_volume_instance() {
     // A keyed write takes the identical route. The first target is a
     // memory stream, so it must refuse durable append without falling back.
     selections.store(0, Ordering::SeqCst);
-    let keyed = || {
-        KernelSyscall::sys_write(
-            kernel.as_ref(),
-            &stream_alias,
-            &ctx,
-            b"-keyed",
-            kernel::kernel::syscall::WriteMode::StreamOnce(b"request"),
-        )
-    };
-    assert!(matches!(keyed(), Err(KernelError::NotCommitted(_))));
+    let service: &dyn KernelConvenience = kernel.as_ref();
+    let keyed = || service.write_stream_once(&stream_alias, &ctx, b"-keyed", b"request");
+    assert!(matches!(keyed(), Err(Failed(KernelError::NotCommitted(_)))));
     assert_eq!(selections.load(Ordering::SeqCst), 1);
-    assert!(matches!(keyed(), Err(KernelError::PermissionDenied(_))));
+    assert!(matches!(
+        keyed(),
+        Err(Failed(KernelError::PermissionDenied(_)))
+    ));
     assert_eq!(selections.load(Ordering::SeqCst), 2);
     assert_eq!(contents("/first/events"), b"/first-one");
     assert_eq!(contents("/second/events"), b"/second");

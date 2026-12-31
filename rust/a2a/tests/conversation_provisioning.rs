@@ -522,14 +522,14 @@ impl KernelSyscall for CountingKernel {
         result.stream_next_offset = result.stream_next_offset.map(|next| next + floor);
         Ok(result)
     }
-    fn sys_write<'a>(
+    fn sys_write(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        mode: impl Into<kernel::kernel::syscall::WriteMode<'a>>,
+        offset: u64,
     ) -> Result<SysWriteResult, KernelError> {
-        KernelSyscall::sys_write(&self.inner, path, ctx, content, mode)
+        KernelSyscall::sys_write(&self.inner, path, ctx, content, offset)
     }
     fn sys_unlink(
         &self,

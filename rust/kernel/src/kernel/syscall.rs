@@ -79,7 +79,7 @@ pub struct ReaddirOpts {
 /// Its caller chooses a stable request id, never the assigned stream offset.
 /// The kernel derives the writer scope independently of audit correlation.
 #[derive(Clone, Copy, Debug)]
-pub enum WriteMode<'a> {
+pub(crate) enum WriteMode<'a> {
     Offset(u64),
     StreamOnce(&'a [u8]),
 }
@@ -164,12 +164,12 @@ pub trait KernelSyscall: Send + Sync + 'static {
     ) -> Result<SysReadResult, KernelError>;
 
     /// Returns success only when the destination accepted the write.
-    fn sys_write<'a>(
+    fn sys_write(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        mode: impl Into<WriteMode<'a>>,
+        offset: u64,
     ) -> Result<SysWriteResult, KernelError>;
 
     fn sys_unlink(
@@ -309,21 +309,14 @@ impl KernelSyscall for crate::kernel::Kernel {
         )
     }
 
-    fn sys_write<'a>(
+    fn sys_write(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        mode: impl Into<WriteMode<'a>>,
+        offset: u64,
     ) -> Result<SysWriteResult, KernelError> {
-        let written = self.sys_write_with_link_depth(path, ctx, content, mode, 1)?;
-        if written.hit {
-            Ok(written)
-        } else {
-            Err(KernelError::IOError(format!(
-                "write was not handled at {path}"
-            )))
-        }
+        self.write_one(path, ctx, content, WriteMode::Offset(offset))
     }
 
     fn sys_unlink(

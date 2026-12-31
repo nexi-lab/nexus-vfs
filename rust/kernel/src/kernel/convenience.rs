@@ -29,20 +29,17 @@ pub trait KernelConvenience: KernelSyscall {
     /// Submit exactly one keyed frame through the normal write policy.
     /// Only a positive receipt proves the offset, which may itself be zero.
     /// An ambiguous outcome must be reconciled with the original request.
+    /// An adapter that only implements ordinary writes cannot emulate this
+    /// guarantee by dropping the key, even on the first attempt.
     fn write_stream_once(
         &self,
-        path: &str,
-        ctx: &OperationContext,
-        content: &[u8],
-        request_id: &[u8],
+        _path: &str,
+        _ctx: &OperationContext,
+        _content: &[u8],
+        _request_id: &[u8],
     ) -> Result<u64, super::conditional_content::ConditionalContentError> {
-        use super::conditional_content::ConditionalContentError::{Failed, Unknown};
-        match self.sys_write(path, ctx, content, WriteMode::StreamOnce(request_id)) {
-            Ok(written) if written.hit && written.size < u64::MAX => Ok(written.size),
-            Ok(_) => Err(Unknown("missing stream write receipt".into())),
-            Err(KernelError::OutcomeUnknown(why)) => Err(Unknown(why)),
-            Err(error) => Err(Failed(error)),
-        }
+        use super::conditional_content::ConditionalContentError;
+        Err(ConditionalContentError::Unsupported)
     }
     /// Fast existence check: validate + route + metastore.exists.
     fn access(&self, path: &str, zone_id: &str) -> bool;
@@ -162,16 +159,15 @@ pub trait KernelConvenience: KernelSyscall {
         self.sys_read(path, ctx, timeout_ms, offset)
     }
 
-    /// Write at an offset, or pass `WriteMode::StreamOnce(id)` to recover
-    /// the original stream offset on a retry of the same authenticated frame.
-    fn write<'a>(
+    /// Create or replace through the same completed write as the syscall surface.
+    fn write(
         &self,
         path: &str,
         ctx: &OperationContext,
         content: &[u8],
-        mode: impl Into<WriteMode<'a>>,
+        offset: u64,
     ) -> Result<SysWriteResult, KernelError> {
-        self.sys_write(path, ctx, content, mode)
+        self.sys_write(path, ctx, content, offset)
     }
 
     /// Tier 2 `mkdir` — create a directory.
@@ -499,6 +495,22 @@ impl<'a> MountOptions<'a> {
 // ── `impl KernelConvenience for Kernel` — optimized overrides ────────
 
 impl KernelConvenience for Kernel {
+    fn write_stream_once(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        content: &[u8],
+        request_id: &[u8],
+    ) -> Result<u64, super::conditional_content::ConditionalContentError> {
+        use super::conditional_content::ConditionalContentError::{Failed, Unknown};
+        match self.write_one(path, ctx, content, WriteMode::StreamOnce(request_id)) {
+            Ok(written) if written.size < u64::MAX => Ok(written.size),
+            Ok(_) => Err(Unknown("missing stream write receipt".into())),
+            Err(KernelError::OutcomeUnknown(why)) => Err(Unknown(why)),
+            Err(error) => Err(Failed(error)),
+        }
+    }
+
     fn access(&self, path: &str, zone_id: &str) -> bool {
         // Delegate to the inherent method on Kernel (syscall_impl.rs).
         Kernel::access(self, path, zone_id)

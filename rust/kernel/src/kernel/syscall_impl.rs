@@ -921,6 +921,25 @@ impl Kernel {
         self.sys_write_batch_impl(reqs, ctx)
     }
 
+    /// The single-path syscall and the keyed Tier 2 adapter both require a
+    /// handled write. The vectored API keeps its per-item hit indicators.
+    pub(super) fn write_one(
+        &self,
+        path: &str,
+        ctx: &OperationContext,
+        content: &[u8],
+        mode: super::syscall::WriteMode<'_>,
+    ) -> Result<SysWriteResult, KernelError> {
+        let written = self.sys_write_with_link_depth(path, ctx, content, mode, 1)?;
+        if written.hit {
+            Ok(written)
+        } else {
+            Err(KernelError::IOError(format!(
+                "write was not handled at {path}"
+            )))
+        }
+    }
+
     pub(crate) fn sys_write_with_link_depth<'a>(
         &self,
         path: &str,

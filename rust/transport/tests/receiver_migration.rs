@@ -2,9 +2,9 @@
 //! user workspace is consulted.
 use a2a::migration::{History, Import, Positions, Reader};
 use a2a::{conversation_id, conversation_reader_path, conversation_transcript_path, Receiver};
+use kernel::kernel::conditional_content::ConditionalContentError::Failed;
 use kernel::kernel::convenience::KernelConvenience;
 use kernel::kernel::stream_delivery::stream_ticket;
-use kernel::kernel::syscall::WriteMode;
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,9 +163,10 @@ fn cold_replay(kernel: &Arc<Kernel>) {
                 "from": "a", "to": peer, "body": body, "send_id": id
             }))
             .unwrap();
-            let mode = WriteMode::StreamOnce(id.as_bytes());
-            let result = kernel.write(target, &a, &bytes, mode).unwrap();
-            assert_eq!(result.size, i);
+            let offset = kernel
+                .write_stream_once(target, &a, &bytes, id.as_bytes())
+                .unwrap();
+            assert_eq!(offset, i);
             if target == &path && i == 0 {
                 alice.next("b", 0).unwrap().unwrap().commit().unwrap();
             }
@@ -359,7 +360,7 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         // Race a committed append against registration. With the old
         // truncation both waits observed exactly the same 128 empty heads.
         kernel
-            .write(path, &actor("b"), ONE, WriteMode::StreamOnce(b"same"))
+            .write_stream_once(path, &actor("b"), ONE, b"same")
             .unwrap();
         assert!(!subset.wait().unwrap());
         assert!(full.wait().unwrap());
@@ -419,9 +420,7 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
         let before = inbox
             .prepare_wait(peers.clone(), peers.clone(), 5000)
             .unwrap();
-        kernel
-            .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
-            .unwrap();
+        kernel.write_stream_once(path, &b, ONE, b"same").unwrap();
         assert!(before.wait().unwrap());
         let (start, head) = inbox.head("b", 0).unwrap();
         assert_eq!(start, 0);
@@ -454,9 +453,7 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
         std::thread::scope(|scope| {
             let parked = scope.spawn(move || tail.wait());
             armed();
-            kernel
-                .write(path, &b, THREE, WriteMode::StreamOnce(b"third"))
-                .unwrap();
+            kernel.write_stream_once(path, &b, THREE, b"third").unwrap();
             assert_eq!(parked.join().unwrap(), Ok(true));
         });
         assert_eq!(kernel.armed_watch_count(), 0);
@@ -476,8 +473,6 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
 
 #[test]
 fn legacy_registers_cannot_restart_an_empty_or_consumed_peer_stream() {
-    use kernel::kernel::conditional_content::ConditionalContentError::Failed;
-
     with_wal(|kernel, path| {
         let (a, b) = (actor("a"), actor("b"));
         let register = conversation_reader_path(&conversation_id("a", "b"), "a");
@@ -611,8 +606,6 @@ fn legacy_writers_cannot_bypass_receipts_on_durable_peer_streams() {
 
 #[test]
 fn durable_admission_checks_the_stamped_pair_before_spending_the_key() {
-    use kernel::kernel::conditional_content::ConditionalContentError::Failed;
-
     with_wal(|kernel, path| {
         let (a, b, c) = (actor("a"), actor("b"), actor("c"));
         let alias = a2a::agent_conversation_link_path("b", "a") + a2a::TRANSCRIPT_LEAF;
@@ -699,14 +692,10 @@ fn detached_receipt_commits_only_its_original_read_across_tail_growth_and_handof
         let (a, b) = (actor("a"), actor("b"));
         let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
         let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
-        kernel
-            .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
-            .unwrap();
+        kernel.write_stream_once(path, &b, ONE, b"same").unwrap();
         let (body, first) = alice.next("b", 0).unwrap().unwrap().into_parts();
         assert_eq!(body, ONE);
-        kernel
-            .write(path, &b, THREE, WriteMode::StreamOnce(b"third"))
-            .unwrap();
+        kernel.write_stream_once(path, &b, THREE, b"third").unwrap();
         bob.next("a", 0).unwrap().unwrap().commit().unwrap();
         assert!(first.commit(kernel, &b).is_err());
         assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
@@ -745,10 +734,9 @@ fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
         assert_eq!(kernel.stream_tail(path).unwrap(), 0);
 
         // Crash after the first durable append and only one side's commit.
-        let first = kernel
-            .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
-            .unwrap();
-        assert_eq!(first.size, 0);
+        let service: &dyn KernelConvenience = kernel;
+        let first = service.write_stream_once(path, &b, ONE, b"same").unwrap();
+        assert_eq!(first, 0);
         assert_eq!(
             kernel.stream_append_offset(path, &a, b"same").unwrap(),
             None
@@ -777,28 +765,14 @@ fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
         // An ambiguous completion must be safely repeatable.
         assert_eq!(import.restore([&alice, &bob]).unwrap(), expected);
         assert_eq!(kernel.stream_tail(path).unwrap(), 3);
-        assert_eq!(
-            kernel
-                .write(path, &a, TWO, WriteMode::StreamOnce(b"same"))
-                .unwrap()
-                .size,
-            1
-        );
-        assert_eq!(
-            kernel
-                .write(path, &b, ONE, WriteMode::StreamOnce(b"same"))
-                .unwrap()
-                .size,
-            0
-        );
-        assert!(kernel
-            .write(path, &b, THREE, WriteMode::StreamOnce(b"same"))
-            .is_err());
+        assert_eq!(service.write_stream_once(path, &a, TWO, b"same").unwrap(), 1);
+        assert_eq!(service.write_stream_once(path, &b, ONE, b"same").unwrap(), 0);
+        assert!(service.write_stream_once(path, &b, THREE, b"same").is_err());
         // A matching key with changed bytes reaches the storage check.
         let changed = br#"{"from":"b","to":"a","body":"changed","send_id":"same"}"#;
         assert!(matches!(
-            kernel.write(path, &b, changed, WriteMode::StreamOnce(b"same")),
-            Err(KernelError::NotCommitted(why)) if why.contains("reused with different data")
+            service.write_stream_once(path, &b, changed, b"same"),
+            Err(Failed(KernelError::NotCommitted(why))) if why.contains("reused with different data")
         ));
         let next = alice.next("b", 0).unwrap().unwrap();
         assert_eq!(next.offset(), 2);
@@ -1043,8 +1017,10 @@ fn legacy_history_cannot_activate_the_receipt_window() {
             (&a, &old, &opaque, 1),
             (&b, &live, &ticket, 3),
         ] {
-            let mode = WriteMode::StreamOnce(key.as_bytes());
-            assert_eq!(kernel.write(path, ctx, bytes, mode).unwrap().size, offset);
+            let actual = kernel
+                .write_stream_once(path, ctx, bytes, key.as_bytes())
+                .unwrap();
+            assert_eq!(actual, offset);
         }
         assert_eq!(kernel.stream_tail(path).unwrap(), 4);
         assert_eq!(alice.next("b", 0).unwrap().unwrap().data(), ONE);
@@ -1088,9 +1064,7 @@ fn mismatched_keyed_content_or_an_extra_tail_refuses_before_any_cursor_moves() {
         // Only a pre-upgrade writer can produce a key and send ID mismatch.
         a2a::ensure_durable_conversation(kernel.as_ref(), &a, "a", "b").unwrap();
         let path = &conversation_transcript_path(&conversation_id("a", "b"));
-        kernel
-            .write(path, &b, THREE, WriteMode::StreamOnce(b"same"))
-            .unwrap();
+        kernel.write_stream_once(path, &b, THREE, b"same").unwrap();
         install(kernel);
         let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
         let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
@@ -1099,8 +1073,8 @@ fn mismatched_keyed_content_or_an_extra_tail_refuses_before_any_cursor_moves() {
             Some(0)
         );
         assert!(matches!(
-            kernel.write(path, &b, THREE, WriteMode::StreamOnce(b"same")),
-            Err(KernelError::PermissionDenied(why)) if why.contains("peer send ID differs")
+            kernel.write_stream_once(path, &b, THREE, b"same"),
+            Err(Failed(KernelError::PermissionDenied(why))) if why.contains("peer send ID differs")
         ));
         assert!(matches!(
             import.restore([&alice, &bob]),
