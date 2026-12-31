@@ -2,6 +2,7 @@
 name = "auth"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "API-key authentication policy — sk- HMAC credentials resolved into an OperationContext"
 
 [lib]

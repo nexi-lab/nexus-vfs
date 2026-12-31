@@ -2,6 +2,7 @@
 name = "llm-mount"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Drives an LLM mount: a write under the mount is a completion request, and the reply streams to a sibling DT_STREAM. Kernel-tier service; knows the ObjectStore extension trait, never a provider's wire format."
 authors = ["Nexus Team"]
 publish = false

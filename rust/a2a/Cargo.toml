@@ -2,6 +2,7 @@
 name = "a2a"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "A2A messaging substrate — the mailbox `from`-stamp hook (unforgeable sender)"
 authors = ["Nexus Team"]
 publish = false

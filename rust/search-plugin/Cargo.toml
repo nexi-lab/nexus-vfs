@@ -2,6 +2,7 @@
 name = "nexus-search-plugin"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Indexed search and VFS discovery as a Nexus gRPC service plugin"
 authors = ["Nexus Team"]
 publish = false

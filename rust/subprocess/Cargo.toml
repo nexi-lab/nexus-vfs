@@ -2,6 +2,7 @@
 name = "subprocess"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Hosted-subprocess substrate — spawn an argv child and surface its stdio to the VFS. The ACP one-shot path and the managed-agent raw control-plane path both build on it."
 authors = ["Nexus Team"]
 publish = false
