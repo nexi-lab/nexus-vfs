@@ -765,8 +765,14 @@ fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
         // An ambiguous completion must be safely repeatable.
         assert_eq!(import.restore([&alice, &bob]).unwrap(), expected);
         assert_eq!(kernel.stream_tail(path).unwrap(), 3);
-        assert_eq!(service.write_stream_once(path, &a, TWO, b"same").unwrap(), 1);
-        assert_eq!(service.write_stream_once(path, &b, ONE, b"same").unwrap(), 0);
+        assert_eq!(
+            service.write_stream_once(path, &a, TWO, b"same").unwrap(),
+            1
+        );
+        assert_eq!(
+            service.write_stream_once(path, &b, ONE, b"same").unwrap(),
+            0
+        );
         assert!(service.write_stream_once(path, &b, THREE, b"same").is_err());
         // A matching key with changed bytes reaches the storage check.
         let changed = br#"{"from":"b","to":"a","body":"changed","send_id":"same"}"#;
