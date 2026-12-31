@@ -6,6 +6,7 @@
 //! controller traffic; the host capability never crosses the wire.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,11 +30,37 @@ const BATCH_FRAMES: usize = 128;
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 const RETIRED_CHANNELS: usize = 8;
 const RETIRED_TTL: Duration = Duration::from_secs(60);
+const CONTROLLER_IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub(crate) struct BorrowedControl {
+    pub session_id: String,
+    admitted: AtomicBool,
+    host_ready: AtomicBool,
+}
+
+impl BorrowedControl {
+    pub fn admit(&self) {
+        self.admitted.store(true, Ordering::Release);
+    }
+    pub fn mark_ready(&self, id: &str) -> Result<(), String> {
+        if id != self.session_id || self.host_ready.swap(true, Ordering::AcqRel) {
+            return Err("runtime did not confirm the approved conversation exactly once".into());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn ready(&self) -> bool {
+        self.admitted.load(Ordering::Acquire) && self.host_ready.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SessionTransport {
     endpoint: SessionEndpoint,
     live: Option<Arc<LiveSession>>,
+    pub(crate) borrowed: Option<Arc<BorrowedControl>>,
 }
 
 impl SessionTransport {
@@ -46,6 +73,7 @@ impl SessionTransport {
         Ok(Self {
             endpoint,
             live: None,
+            borrowed: None,
         })
     }
 
@@ -62,7 +90,31 @@ impl SessionTransport {
                 output_ready: Condvar::new(),
             })
         });
-        Self { endpoint, live }
+        Self {
+            endpoint,
+            live,
+            borrowed: None,
+        }
+    }
+
+    pub(crate) fn borrow_runtime(
+        endpoint: SessionEndpoint,
+        desc: &AgentDescriptor,
+        session_id: String,
+    ) -> Self {
+        let mut transport = Self::new(endpoint, desc);
+        transport.borrowed = Some(Arc::new(BorrowedControl {
+            session_id,
+            admitted: AtomicBool::new(false),
+            host_ready: AtomicBool::new(false),
+        }));
+        transport
+            .live()
+            .expect("runtime control uses live transport")
+            .state
+            .lock()
+            .expires = Some(Instant::now() + CONTROLLER_IDLE);
+        transport
     }
 
     #[inline]
@@ -128,6 +180,8 @@ type EncodedPayload = Arc<RawValue>;
 
 #[derive(Debug, Default)]
 struct State {
+    // Only borrowed transports expire when the controller stops reading.
+    expires: Option<Instant>,
     output: VecDeque<DeliveryFrame<EncodedPayload>>,
     output_bytes: usize,
     input: VecDeque<(SessionPayload, usize)>,
@@ -136,6 +190,14 @@ struct State {
     accepted: u64,
     retired: bool,
     closed: bool,
+}
+
+impl State {
+    #[inline]
+    fn control_expired(&self) -> bool {
+        self.expires
+            .is_some_and(|end| self.retired || end <= Instant::now())
+    }
 }
 
 /// A service-owned capability, not a second engine/session state registry.
@@ -178,7 +240,7 @@ impl LiveSession {
     pub(crate) fn submit(&self, sequence: u64, payload: SessionPayload) -> Result<(), String> {
         let bytes = encode_payload(&payload)?.get().len();
         let mut state = self.state.lock();
-        if state.retired || state.closed {
+        if state.retired || state.closed || state.control_expired() {
             return Err("live ACP attachment no longer accepts input".into());
         }
         if sequence > MAX_SEQUENCE || sequence != state.accepted + 1 {
@@ -201,7 +263,7 @@ impl LiveSession {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock();
         loop {
-            if state.retired || state.closed {
+            if state.retired || state.closed || state.control_expired() {
                 return Err("live ACP host attachment is closed".into());
             }
             if let Some((payload, bytes)) = state.input.pop_front() {
@@ -253,6 +315,12 @@ impl LiveSession {
         if after > state.sent {
             return Err("live ACP cursor is ahead of this attachment".into());
         }
+        if state.control_expired() {
+            return Err("runtime control expired".into());
+        }
+        if state.expires.is_some() {
+            state.expires = Some(Instant::now() + CONTROLLER_IDLE);
+        }
         while timeout_ms != 0 && state.sent == after && !state.closed {
             if self
                 .output_ready
@@ -261,6 +329,10 @@ impl LiveSession {
             {
                 break;
             }
+        }
+        // A previously authorized reader may have been sleeping during revocation.
+        if state.control_expired() {
+            return Err("runtime control expired".into());
         }
         let earliest = state
             .output
@@ -298,9 +370,12 @@ impl LiveSession {
         })
     }
 
-    fn retire(&self) {
+    pub(crate) fn retire(&self) {
         let mut state = self.state.lock();
         state.retired = true;
+        if state.expires.is_some() {
+            state.closed = true;
+        }
         state.input.clear();
         state.input_bytes = 0;
         self.input_ready.notify_all();
@@ -363,6 +438,32 @@ mod tests {
             .live_session(&started.session_id, &channel, &ctx, false)
             .unwrap();
         (svc, ctx, live)
+    }
+
+    #[test]
+    fn borrowed_control_expires_on_both_paths_and_revocation_wakes_parked_readers() {
+        let kernel = Arc::new(Kernel::new());
+        let (_svc, _, live) = open_live(&kernel, "borrowed-expiry");
+        let payload = SessionPayload::Rpc {
+            message: serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        };
+        live.state.lock().expires = Some(Instant::now());
+        assert!(live.read(0, 0).is_err());
+        assert!(live.submit(1, payload.clone()).is_err());
+        assert!(live.receive(Duration::ZERO).is_err());
+
+        let first = Instant::now() + Duration::from_secs(10);
+        live.state.lock().expires = Some(first);
+        let reader = Arc::clone(&live);
+        let parked = std::thread::spawn(move || reader.read(0, 1000));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while live.state.lock().expires == Some(first) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        live.retire();
+        assert!(parked.join().unwrap().is_err());
+        assert!(live.submit(1, payload).is_err());
     }
 
     #[test]
