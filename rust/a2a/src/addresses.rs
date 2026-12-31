@@ -307,16 +307,24 @@ pub fn is_conversation_reader_path(path: &str) -> bool {
     path.contains(CONVERSATIONS_SEGMENT) && path.contains(READERS_SEGMENT)
 }
 
+/// Recognize only the service-owned namespace on the resolved volume.
+/// The wider stamp predicate also includes paths inside user workspaces.
+fn pair_entry(path: &str) -> Option<(&str, &str)> {
+    let relative = path.strip_prefix(CONVERSATIONS_SEGMENT)?;
+    let (cid, suffix) = relative.split_at_checked(CID_HEX_LEN)?;
+    let valid = cid.bytes().all(|b| b.is_ascii_hexdigit());
+    valid.then_some((cid, suffix))
+}
+
+pub(crate) fn is_pair_transcript(path: &str) -> bool {
+    matches!(pair_entry(path), Some((_, TRANSCRIPT_LEAF)))
+}
+
 /// Only direct children of the canonical per-pair reader directory carry
 /// legacy progress. Do not reinterpret matching suffixes in user workspaces.
 pub(crate) fn reader_transcript(path: &str) -> Option<String> {
-    let (cid, leaf) = path
-        .strip_prefix(CONVERSATIONS_BASE)?
-        .strip_prefix('/')?
-        .split_once(READERS_SEGMENT)?;
-    if cid.len() != CID_HEX_LEN || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+    let (cid, suffix) = pair_entry(path)?;
+    let leaf = suffix.strip_prefix(READERS_SEGMENT)?;
     valid_agent_segment(leaf).then(|| conversation_transcript_path(cid))
 }
 

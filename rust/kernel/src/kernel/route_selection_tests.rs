@@ -210,7 +210,9 @@ fn caller() -> OperationContext {
 fn behind_with_a_local_stream() -> Kernel {
     let kernel = Kernel::new();
     kernel.create_stream(INBOX, 4096).unwrap();
-    let first = kernel.stream_manager.write_frame(INBOX, b"old", None);
+    let first = kernel
+        .stream_manager
+        .write_frame(INBOX, b"old", None, |_| true);
     assert_eq!(first.unwrap().offset, 0);
     declare_mount_of_a_replica_that_is_behind(&kernel);
     kernel
@@ -523,7 +525,7 @@ fn a_failed_close_leaves_the_node_local_stream_open() {
     refused(kernel.close_stream(INBOX));
     kernel
         .stream_manager
-        .write_frame(INBOX, b"still open", None)
+        .write_frame(INBOX, b"still open", None, |_| true)
         .unwrap();
 }
 

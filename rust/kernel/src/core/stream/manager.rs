@@ -228,7 +228,7 @@ impl StreamManager {
 
     #[cfg(test)]
     fn write_nowait(&self, path: &str, data: &[u8]) -> Result<usize, StreamManagerError> {
-        self.write_frame(path, data, None)
+        self.write_frame(path, data, None, |_| false)
             .map(|result| result.offset as usize)
     }
 
@@ -243,15 +243,25 @@ impl StreamManager {
     ///
     /// Out-of-crate producers go through [`crate::kernel::Kernel::stream_write_nowait`]
     /// or the [`crate::extensions::llm_streaming::StreamSink`] it backs.
+    ///
+    /// Keep admission and append on a single resolved handle even across
+    /// a concurrent remount. The policy callback runs before push or wake.
     pub(crate) fn write_frame(
         &self,
         path: &str,
         data: &[u8],
         request: Option<crate::meta_store::StreamRequest>,
+        requires_receipt: impl FnOnce(u64) -> bool,
     ) -> Result<crate::meta_store::StreamAppend, StreamManagerError> {
         let buf = self
             .resolve(path)?
             .ok_or_else(|| StreamManagerError::NotFound(path.to_string()))?;
+        let plain = request.is_none() && !data.is_empty();
+        if plain && buf.wal_retention().is_some_and(requires_receipt) {
+            return Err(StreamManagerError::Backend(StreamError::NotReplicated(
+                "stream requires an idempotent append".into(),
+            )));
+        }
         let receipt = buf
             .push_frame(data, request)
             .map_err(StreamManagerError::Backend)?;

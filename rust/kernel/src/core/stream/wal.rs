@@ -774,6 +774,10 @@ impl WalStreamCore {
 }
 
 impl StreamBackend for WalStreamCore {
+    fn wal_retention(&self) -> Option<u64> {
+        Some(self.retention)
+    }
+
     fn append_offset(&self, request: [u8; 32]) -> Result<Option<u64>, MetaStoreError> {
         self.check_delivery_support()?;
         self.store.stream_append_offset(&self.prefix, request)

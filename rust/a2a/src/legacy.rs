@@ -18,12 +18,18 @@ use std::sync::{Arc, Weak};
 /// An older client can win the seat after a stream receiver exits. Its
 /// first missing register would mean offset zero, even after consumption.
 /// Gate the register itself, including ordinary and versioned I/O, on the
-/// server so this also covers clients released before migration.
-pub(super) struct RegisterGuard(pub Weak<Kernel>);
+/// server so this also covers clients released before migration. Require
+/// a storage receipt on the same transcripts even for an older sender.
+pub(super) struct LegacyGuard(pub Weak<Kernel>);
 
-impl NativeInterceptHook for RegisterGuard {
+impl NativeInterceptHook for LegacyGuard {
     fn name(&self) -> &str {
         "a2a_legacy_register"
+    }
+
+    fn requires_stream_receipt(&self, path: &str, retention: u64) -> bool {
+        retention == crate::DURABLE_TRANSCRIPT_RETENTION as u64
+            && crate::addresses::is_pair_transcript(path)
     }
 
     fn on_pre(&self, ctx: &HookContext) -> Result<HookOutcome, String> {

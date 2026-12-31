@@ -73,6 +73,12 @@ impl ConsumerLog<'_> {
 /// heterogeneous backend dispatch.
 pub trait StreamBackend: Send + Sync {
     fn push(&self, data: &[u8]) -> Result<usize, StreamError>;
+    /// Configured byte retention for a WAL, independent of its live tail.
+    /// Zero retains history. Other kinds of stream have no WAL policy.
+    fn wal_retention(&self) -> Option<u64> {
+        None
+    }
+
     fn append_offset(
         &self,
         _request: [u8; 32],

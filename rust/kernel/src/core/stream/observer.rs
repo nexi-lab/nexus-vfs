@@ -53,8 +53,10 @@ impl MutationObserver for StreamEventObserver {
     fn on_mutation(&self, event: &FileEvent) {
         self.ensure_stream();
         let json = event.to_json();
+        // This internal event producer creates a memory stream only. Never
+        // fall through to an existing WAL if creation lost a name race.
         let _ = self
             .stream_manager
-            .write_frame(&self.stream_path, json.as_bytes(), None);
+            .write_frame(&self.stream_path, json.as_bytes(), None, |_| true);
     }
 }

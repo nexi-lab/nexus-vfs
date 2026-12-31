@@ -614,6 +614,14 @@ pub trait NativeInterceptHook: Send + Sync {
         Ok(HookOutcome::Pass)
     }
 
+    /// Require an idempotency key on this WAL. Evaluated for a nonempty
+    /// ordinary append on the resolved stream, after permission and content
+    /// hooks. The retention comes from the very backend receiving the bytes.
+    /// No authorization or identity is inferred from the frame contents.
+    fn requires_stream_receipt(&self, _path: &str, _retention: u64) -> bool {
+        false
+    }
+
     /// Post-intercept: fire-and-forget after operation completes.
     fn on_post(&self, _ctx: &HookContext) {}
 
@@ -964,6 +972,12 @@ impl NativeHookRegistry {
             }
         }
         Ok(replacement)
+    }
+
+    pub(crate) fn requires_stream_receipt(&self, path: &str, retention: u64) -> bool {
+        self.hooks
+            .iter()
+            .any(|entry| entry.hook.requires_stream_receipt(path, retention))
     }
 
     /// Dispatch post-hooks (fire-and-forget).

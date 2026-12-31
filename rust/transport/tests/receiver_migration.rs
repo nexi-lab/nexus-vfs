@@ -47,7 +47,7 @@ fn actor(name: &str) -> OperationContext {
     ctx
 }
 
-fn with_zone(test: impl FnOnce(&Arc<Kernel>)) {
+fn with_storage(test: impl FnOnce(&Arc<Kernel>)) {
     let directory = tempfile::tempdir().unwrap();
     let manager = nexus_raft::ZoneManager::isolated(directory.path().to_str().unwrap()).unwrap();
     let zone = manager.create_zone("root").unwrap();
@@ -67,10 +67,20 @@ fn with_zone(test: impl FnOnce(&Arc<Kernel>)) {
             ops,
         );
     kernel.vfs_router_arc().add_mount("/", "root", None, false);
+    test(&kernel);
+}
+
+fn install(kernel: &Arc<Kernel>) {
     kernel
         .bring_up_services(vec![a2a::service_decl(true)])
         .unwrap();
-    test(&kernel);
+}
+
+fn with_zone(test: impl FnOnce(&Arc<Kernel>)) {
+    with_storage(|kernel| {
+        install(kernel);
+        test(kernel);
+    });
 }
 
 fn with_wal(test: impl FnOnce(&Kernel, &str)) {
@@ -79,17 +89,21 @@ fn with_wal(test: impl FnOnce(&Kernel, &str)) {
         a2a::ensure_durable_conversation(kernel.as_ref(), &ctx, "a", "b").unwrap();
         let cid = conversation_id("a", "b");
         test(kernel, &conversation_transcript_path(&cid));
-        for name in ["a", "b"] {
-            let register = conversation_reader_path(&cid, name);
-            for file in [
-                format!("{register}.seen"),
-                register,
-                format!("/agents/{name}/receiver.lock"),
-            ] {
-                assert!(kernel.try_stat(&file, "root").unwrap().is_none(), "{file}");
-            }
-        }
+        assert_no_sidecars(kernel, &cid);
     });
+}
+
+fn assert_no_sidecars(kernel: &Kernel, cid: &str) {
+    for name in ["a", "b"] {
+        let register = conversation_reader_path(cid, name);
+        for file in [
+            format!("{register}.seen"),
+            register,
+            format!("/agents/{name}/receiver.lock"),
+        ] {
+            assert!(kernel.try_stat(&file, "root").unwrap().is_none(), "{file}");
+        }
+    }
 }
 
 #[test]
@@ -522,6 +536,71 @@ fn legacy_registers_cannot_restart_an_empty_or_consumed_peer_stream() {
 }
 
 #[test]
+fn legacy_writers_cannot_bypass_receipts_on_durable_peer_streams() {
+    with_wal(|kernel, path| {
+        let b = actor("b");
+        let alias = a2a::agent_conversation_link_path("b", "a") + a2a::TRANSCRIPT_LEAF;
+        let refuse = |target: &str| {
+            // A plausible send_id in the payload is not an append receipt.
+            for error in [
+                kernel.write(target, &b, ONE, 0).map(|r| r.size).unwrap_err(),
+                kernel.stream_write_nowait(target, ONE, &b).unwrap_err(),
+            ] {
+                let KernelError::NotCommitted(why) = error else {
+                    panic!("{error:?}");
+                };
+                assert!(why.contains("stream requires an idempotent append"), "{why}");
+            }
+        };
+        refuse(path);
+        refuse(&alias);
+        assert_eq!(kernel.stream_tail(path).unwrap(), 0);
+        assert_eq!(kernel.write_stream_once(path, &b, ONE, b"same").unwrap(), 0);
+        refuse(path);
+        refuse(&alias);
+        assert_eq!(kernel.write_stream_once(&alias, &b, ONE, b"same").unwrap(), 0);
+        assert_eq!(kernel.stream_tail(path).unwrap(), 1);
+
+        // Same namespace, different retention. Then same retention and
+        // suffix, but outside the canonical pair namespace.
+        a2a::ensure_conversation(kernel, &b, "b", "c").unwrap();
+        let rolling = conversation_transcript_path(&conversation_id("b", "c"));
+        let unrelated = format!("/workspace{path}");
+        kernel
+            .sys_setattr(
+                &unrelated,
+                &b,
+                i32::from(kernel::meta_store::DT_STREAM),
+                "",
+                None,
+                None,
+                None,
+                "wal",
+                "root",
+                false,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        for target in [rolling, unrelated] {
+            assert_eq!(kernel.stream_write_nowait(&target, ONE, &b).unwrap(), 0);
+            assert_eq!(kernel.write(&target, &b, ONE, 0).unwrap().size, 1);
+            assert_eq!(kernel.stream_tail(&target).unwrap(), 2);
+        }
+    });
+}
+
+#[test]
 fn control_mailboxes_cannot_claim_an_empty_or_populated_peer_stream() {
     use a2a::session::{SessionEndpoint, SessionSide};
     use a2a::session_io::SessionMailbox;
@@ -768,11 +847,15 @@ fn mixed_newlines_use_source_bytes_and_never_split_utf8_or_pending_messages() {
 fn identical_but_unkeyed_prefix_is_never_adopted_or_appended_twice() {
     let source = [ONE, TWO, ONE, THREE];
     let import = Import::prepare(wal(&source), sides()).unwrap();
-    with_wal(|kernel, path| {
+    with_storage(|kernel| {
         let (a, b) = (actor("a"), actor("b"));
+        // Seed genuine pre-upgrade bytes before the service is installed.
+        a2a::ensure_durable_conversation(kernel.as_ref(), &a, "a", "b").unwrap();
+        let path = &conversation_transcript_path(&conversation_id("a", "b"));
+        assert!(kernel.write(path, &b, ONE, 0u64).unwrap().hit);
+        install(kernel);
         let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
         let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
-        assert!(kernel.write(path, &b, ONE, 0u64).unwrap().hit);
         assert!(import.restore([&alice, &bob]).is_err());
         assert_eq!(kernel.stream_tail(path).unwrap(), 1);
         assert_eq!(
@@ -782,6 +865,7 @@ fn identical_but_unkeyed_prefix_is_never_adopted_or_appended_twice() {
         assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
         alice.release().unwrap();
         bob.release().unwrap();
+        assert_no_sidecars(kernel, &conversation_id("a", "b"));
     });
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::core::vfs_router::RouteResult;
 use crate::extensions::llm_streaming::StreamSink;
 
-use super::{pipe_mgr_err, stream_mgr_err, Kernel, KernelError, OperationContext};
+use super::{pipe_mgr_err, stream_mgr_err, Kernel, KernelError, OperationContext, RwLockExt};
 
 impl Kernel {
     // ── IPC Registry — Pipe methods (delegates to PipeManager) ──────────
@@ -261,7 +261,12 @@ impl Kernel {
         request: Option<crate::meta_store::StreamRequest>,
     ) -> Result<crate::meta_store::StreamAppend, crate::stream_manager::StreamManagerError> {
         let key = address.key();
-        let receipt = self.stream_manager.write_frame(&key, data, request)?;
+        let check = |retention| {
+            self.native_hooks
+                .read_unconditional()
+                .requires_stream_receipt(&address.path, retention)
+        };
+        let receipt = self.stream_manager.write_frame(&key, data, request, check)?;
         if !receipt.replayed {
             self.wake_file_watch_in_zone(&address.path, &address.zone);
         }
