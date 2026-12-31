@@ -56,8 +56,8 @@ impl MutationObserver for StreamEventObserver {
         // This internal event producer creates a memory stream only. Never
         // fall through to an existing WAL if creation lost a name race.
         let refuse_wal = |_| Err("event observer requires a memory stream");
-        let _ = self
-            .stream_manager
-            .write_frame(&self.stream_path, json.as_bytes(), None, refuse_wal);
+        let _ =
+            self.stream_manager
+                .write_frame(&self.stream_path, json.as_bytes(), None, refuse_wal);
     }
 }

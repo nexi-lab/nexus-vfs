@@ -265,15 +265,15 @@ impl Kernel {
         let key = address.key();
         let request_id = request.as_ref().map(|r| r.id);
         let check = |retention| {
-            self.native_hooks
-                .read_unconditional()
-                .check_wal_append(&crate::core::dispatch::WalAppend {
+            self.native_hooks.read_unconditional().check_wal_append(
+                &crate::core::dispatch::WalAppend {
                     path: &address.path,
                     retention,
                     agent: ctx.agent_id.as_deref(),
                     data,
                     request_id,
-                })
+                },
+            )
         };
         let stored = request.map(|r| r.storage);
         let receipt = self.stream_manager.write_frame(&key, data, stored, check)?;
