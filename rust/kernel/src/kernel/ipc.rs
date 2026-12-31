@@ -266,7 +266,9 @@ impl Kernel {
                 .read_unconditional()
                 .requires_stream_receipt(&address.path, retention)
         };
-        let receipt = self.stream_manager.write_frame(&key, data, request, check)?;
+        let receipt = self
+            .stream_manager
+            .write_frame(&key, data, request, check)?;
         if !receipt.replayed {
             self.wake_file_watch_in_zone(&address.path, &address.zone);
         }

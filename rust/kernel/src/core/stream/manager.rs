@@ -258,9 +258,7 @@ impl StreamManager {
             .ok_or_else(|| StreamManagerError::NotFound(path.to_string()))?;
         let plain = request.is_none() && !data.is_empty();
         if plain && buf.wal_retention().is_some_and(requires_receipt) {
-            return Err(StreamManagerError::Backend(StreamError::NotReplicated(
-                "stream requires an idempotent append".into(),
-            )));
+            return Err(StreamManagerError::ReceiptRequired);
         }
         let receipt = buf
             .push_frame(data, request)
@@ -534,6 +532,9 @@ impl StreamManager {
 
 #[derive(Debug)]
 pub enum StreamManagerError {
+    /// A policy rejection before submission. Retrying the same ordinary
+    /// write cannot succeed even when the replica is fully caught up.
+    ReceiptRequired,
     Exists(String),
     NotFound(String),
     Closed(String),

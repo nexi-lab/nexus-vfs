@@ -543,13 +543,19 @@ fn legacy_writers_cannot_bypass_receipts_on_durable_peer_streams() {
         let refuse = |target: &str| {
             // A plausible send_id in the payload is not an append receipt.
             for error in [
-                kernel.write(target, &b, ONE, 0).map(|r| r.size).unwrap_err(),
+                kernel
+                    .write(target, &b, ONE, 0)
+                    .map(|r| r.size)
+                    .unwrap_err(),
                 kernel.stream_write_nowait(target, ONE, &b).unwrap_err(),
             ] {
-                let KernelError::NotCommitted(why) = error else {
+                let KernelError::PermissionDenied(why) = error else {
                     panic!("{error:?}");
                 };
-                assert!(why.contains("stream requires an idempotent append"), "{why}");
+                assert!(
+                    why.contains("stream requires an idempotent append"),
+                    "{why}"
+                );
             }
         };
         refuse(path);
@@ -558,7 +564,10 @@ fn legacy_writers_cannot_bypass_receipts_on_durable_peer_streams() {
         assert_eq!(kernel.write_stream_once(path, &b, ONE, b"same").unwrap(), 0);
         refuse(path);
         refuse(&alias);
-        assert_eq!(kernel.write_stream_once(&alias, &b, ONE, b"same").unwrap(), 0);
+        assert_eq!(
+            kernel.write_stream_once(&alias, &b, ONE, b"same").unwrap(),
+            0
+        );
         assert_eq!(kernel.stream_tail(path).unwrap(), 1);
 
         // Same namespace, different retention. Then same retention and

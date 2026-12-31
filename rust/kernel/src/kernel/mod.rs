@@ -2806,6 +2806,9 @@ fn stream_mgr_err_at(
         None => "stream append".to_owned(),
     };
     match (e, append_path) {
+        (Manager::ReceiptRequired, _) => {
+            KernelError::PermissionDenied("stream requires an idempotent append".into())
+        }
         (Backend(StreamError::Closed(msg)), _) => KernelError::StreamClosed(msg.to_string()),
         (Backend(StreamError::MetadataVisibility(error)), _) => {
             KernelError::MetadataVisibility(error)
