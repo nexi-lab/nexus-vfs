@@ -794,6 +794,12 @@ fn restore_resumes_an_exact_prefix_then_reconciles_outbox_and_both_cursors() {
         assert!(kernel
             .write(path, &b, THREE, WriteMode::StreamOnce(b"same"))
             .is_err());
+        // A matching key with changed bytes reaches the storage check.
+        let changed = br#"{"from":"b","to":"a","body":"changed","send_id":"same"}"#;
+        assert!(matches!(
+            kernel.write(path, &b, changed, WriteMode::StreamOnce(b"same")),
+            Err(KernelError::NotCommitted(why)) if why.contains("reused with different data")
+        ));
         let next = alice.next("b", 0).unwrap().unwrap();
         assert_eq!(next.offset(), 2);
         assert_eq!(next.data(), THREE);
@@ -1077,21 +1083,40 @@ fn retransmission_outside_the_legacy_512_entry_window_is_counted_once() {
 fn mismatched_keyed_content_or_an_extra_tail_refuses_before_any_cursor_moves() {
     let source = [ONE, TWO, ONE, THREE];
     let import = Import::prepare(wal(&source), sides()).unwrap();
-    with_wal(|kernel, path| {
+    with_storage(|kernel| {
         let (a, b) = (actor("a"), actor("b"));
-        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
-        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        // Only a pre-upgrade writer can produce a key and send ID mismatch.
+        a2a::ensure_durable_conversation(kernel.as_ref(), &a, "a", "b").unwrap();
+        let path = &conversation_transcript_path(&conversation_id("a", "b"));
         kernel
             .write(path, &b, THREE, WriteMode::StreamOnce(b"same"))
             .unwrap();
-        assert!(import.restore([&alice, &bob]).is_err());
+        install(kernel);
+        let alice = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let bob = Receiver::claim(kernel, &b, 60).unwrap().unwrap();
+        assert_eq!(
+            kernel.stream_append_offset(path, &b, b"same").unwrap(),
+            Some(0)
+        );
+        assert!(matches!(
+            kernel.write(path, &b, THREE, WriteMode::StreamOnce(b"same")),
+            Err(KernelError::PermissionDenied(why)) if why.contains("peer send ID differs")
+        ));
+        assert!(matches!(
+            import.restore([&alice, &bob]),
+            Err(KernelError::NotCommitted(why)) if why.contains("not the exact keyed prefix")
+        ));
         let empty = Import::prepare(wal(&[]), [side("a", None), side("b", None)]).unwrap();
-        assert!(empty.restore([&alice, &bob]).is_err());
+        assert!(matches!(
+            empty.restore([&alice, &bob]),
+            Err(KernelError::NotCommitted(why)) if why.contains("unexpected trailing records")
+        ));
         assert_eq!(kernel.stream_tail(path).unwrap(), 1);
         assert_eq!(alice.next("b", 0).unwrap().unwrap().offset(), 0);
         assert_eq!(bob.next("a", 0).unwrap().unwrap().offset(), 0);
         alice.release().unwrap();
         bob.release().unwrap();
+        assert_no_sidecars(kernel, &conversation_id("a", "b"));
     });
 }
 
