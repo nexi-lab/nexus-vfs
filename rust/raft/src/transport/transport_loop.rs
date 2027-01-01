@@ -168,6 +168,16 @@ impl Payload {
         self.msg_type == MessageType::MsgAppend && self.last != 0
     }
 
+    /// Whether a message carrying this payload delivers `other` as well: the
+    /// same payload, or an append whose entries include all of `other`'s.
+    fn covers(&self, other: &Self) -> bool {
+        self == other
+            || (self.carries_entries()
+                && other.carries_entries()
+                && self.index <= other.index
+                && other.last <= self.last)
+    }
+
     #[cfg(test)]
     fn reaches(&self) -> u64 {
         self.last.max(self.index)
@@ -210,6 +220,28 @@ struct QueuedAppend {
     deadline: StdDuration,
 }
 
+/// The size of an append's entries, as raft-rs counts them against
+/// `max_size_per_msg`.
+fn entry_bytes(append: &raft::eraftpb::Message) -> u64 {
+    append
+        .get_entries()
+        .iter()
+        .map(|entry| u64::from(entry.compute_size()))
+        .sum()
+}
+
+/// Whether `next` starts at the entry `append` ends with, under the same
+/// leadership, so that one append can say what the two say.
+fn follows_on(append: &raft::eraftpb::Message, next: &raft::eraftpb::Message) -> bool {
+    let (index, log_term) = append
+        .get_entries()
+        .last()
+        .map_or((append.index, append.log_term), |entry| {
+            (entry.index, entry.term)
+        });
+    next.term == append.term && next.index == index && next.log_term == log_term
+}
+
 /// How appends are admitted to one peer. Calls that share a link share its
 /// rate, and every one of them has to finish inside its own deadline.
 ///
@@ -217,14 +249,16 @@ struct QueuedAppend {
 ///   tens of times a second — while the first copy may need seconds to cross
 ///   a slow link. A payload already in flight to the peer, or queued for it,
 ///   is not taken again, and nothing is reported for the copy: the call that
-///   carries the payload reports for it.
+///   carries the payload, alone or joined with others, reports for it.
 /// * A peer is pipelined — sent appends as fast as raft-rs generates them,
 ///   up to its in-flight window — only once it has been seen to hold the
 ///   whole log, which is when its link is known to carry what the zone
 ///   writes. Until then, and again once an append with entries fails to
 ///   reach it, the peer is fed one append at a time: while one is in flight
 ///   the others wait here, in the order raft-rs generated them, and each
-///   delivery sends the next. So a backlog — after an election, a restart,
+///   delivery sends the next. raft-rs generates an append per write, so
+///   those that follow on from one another are joined into one when their
+///   turn comes, up to `max_size_per_msg` of entries. So a backlog — after an election, a restart,
 ///   a snapshot, an outage — is never sent as a burst.
 ///   raft-rs is told nothing about the wait, so the peer stays in
 ///   `Replicate` and what is queued is read from the log once. An append
@@ -282,8 +316,38 @@ impl AppendsToPeer {
 
     /// Whether a call carrying `payload` is in flight or queued.
     fn holds(&self, payload: &Payload) -> bool {
-        self.in_flight.contains_key(payload)
+        self.in_flight.keys().any(|sent| sent.covers(payload))
             || self.queue.iter().any(|queued| queued.payload == *payload)
+    }
+
+    /// Take the next append off the queue, joined with those behind it that
+    /// follow on from it while their entries fit `max_entry_bytes` together.
+    fn next_queued(&mut self, max_entry_bytes: u64) -> Option<QueuedAppend> {
+        let mut next = self.queue.pop_front()?;
+        let mut bytes = entry_bytes(&next.message);
+        let mut joined = false;
+        while let Some(following) = self.queue.pop_front() {
+            let added = entry_bytes(&following.message);
+            if !follows_on(&next.message, &following.message)
+                || (added > 0 && bytes + added > max_entry_bytes)
+            {
+                self.queue.push_front(following);
+                break;
+            }
+            let QueuedAppend {
+                addr, mut message, ..
+            } = following;
+            next.addr = addr;
+            next.message.commit = next.message.commit.max(message.commit);
+            next.message.mut_entries().extend(message.take_entries());
+            bytes += added;
+            joined = true;
+        }
+        if joined {
+            next.payload = Payload::of(&next.message);
+            next.deadline = send_deadline(next.message.compute_size() as usize);
+        }
+        Some(next)
     }
 }
 
@@ -1039,6 +1103,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
     /// Send a peer's next queued append if none is in flight to it — see
     /// [`AppendsToPeer`].
     fn feed_next_append(&mut self, peer_id: u64, now: Instant) {
+        let max_entry_bytes = self.driver.config().max_size_per_msg;
         let Some(appends) = self.appends.get_mut(&peer_id) else {
             return;
         };
@@ -1046,7 +1111,7 @@ impl<S: StateMachine + Send + Sync + 'static> TransportLoop<S> {
         if !appends.in_flight.is_empty() {
             return;
         }
-        match appends.queue.pop_front() {
+        match appends.next_queued(max_entry_bytes) {
             Some(next) => {
                 appends.in_flight.insert(next.payload, now + next.deadline);
                 self.spawn_send(next.addr, next.message, next.payload, next.deadline);
@@ -2843,7 +2908,7 @@ pub(super) mod tests {
     /// A peer seen caught up is sent appends as fast as raft-rs generates
     /// them. Once an append with entries fails, the peer is fed
     /// one append at a time: the others wait in order, each delivery sends
-    /// the next, a failure empties the queue, and the peer is pipelined
+    /// what waits as one append, a failure empties the queue, and the peer is pipelined
     /// again once Raft acknowledges the log tip with nothing queued.
     #[tokio::test]
     async fn a_peer_that_missed_an_append_is_fed_its_backlog_one_append_at_a_time() {
@@ -2902,15 +2967,16 @@ pub(super) mod tests {
         transport.send_messages_fire_and_forget(vec![heartbeat]);
         assert_eq!(queued(&transport).len(), 3);
 
-        // Each delivery sends the next, in order.
+        // The delivery sends what waits behind it as one append, and copies
+        // of what that append carries are dropped.
         transport.apply_send_report(reported(&slices[0], Ok(())), now());
-        assert_eq!(in_flight(&transport), payloads[1..2]);
-        transport.apply_send_report(reported(&slices[1], Ok(())), now());
-        assert_eq!(in_flight(&transport), payloads[2..]);
-        transport.apply_send_report(reported(&slices[2], Ok(())), now());
-        assert_eq!(in_flight(&transport), [Payload::of(&commit_only)]);
+        let joined = append_after(last + 12, 4);
+        assert_eq!(in_flight(&transport), [Payload::of(&joined)]);
         assert!(queued(&transport).is_empty());
-        transport.apply_send_report(reported(&commit_only, Ok(())), now());
+        transport.send_messages_fire_and_forget(slices[1..].to_vec());
+        assert!(queued(&transport).is_empty(), "both are in flight");
+        transport.apply_send_report(reported(&joined, Ok(())), now());
+        assert!(in_flight(&transport).is_empty());
         assert!(!pipelined(&transport), "short of the leader's last index");
 
         // A failure empties the queue: raft-rs generates again from what the
@@ -2930,7 +2996,7 @@ pub(super) mod tests {
         transport.send_messages_fire_and_forget(long_backlog.clone());
         assert_eq!(queued(&transport).len() as u64, window);
         assert!(transport.appends[&2].turned_away);
-        for delivered in &long_backlog[..=window as usize] {
+        for delivered in [&long_backlog[0], &append_after(last + 101, window)] {
             assert_eq!(in_flight(&transport), [Payload::of(delivered)]);
             transport.apply_send_report(reported(delivered, Ok(())), now());
         }
@@ -2979,6 +3045,93 @@ pub(super) mod tests {
             !transport.appends.contains_key(&2),
             "a late RPC completion cannot recreate the previous leader's send state"
         );
+    }
+
+    /// What is joined says exactly what its parts said: every entry once and
+    /// in order after the first part's previous entry, and the newest commit
+    /// index. Parts join only while they follow on from one another under one
+    /// leadership and fit one call's entries; the rest keep their turn.
+    #[test]
+    fn queued_appends_join_only_what_follows_on_and_fits() {
+        const LIMIT: u64 = 1000;
+        let part = |index: u64, log_term: u64, entry_term: u64, bytes: &[usize], commit: u64| {
+            let mut message = append_after(index, bytes.len() as u64);
+            message.term = 5;
+            message.log_term = log_term;
+            message.commit = commit;
+            for (entry, bytes) in message.mut_entries().iter_mut().zip(bytes) {
+                entry.term = entry_term;
+                entry.data = vec![7; *bytes].into();
+            }
+            message
+        };
+        let join = |parts: &[Message]| {
+            let mut appends = AppendsToPeer::default();
+            for message in parts {
+                appends.queue.push_back(QueuedAppend {
+                    payload: Payload::of(message),
+                    addr: NodeAddress::new(2, "http://127.0.0.1:1".to_owned()),
+                    message: message.clone(),
+                    deadline: send_deadline(message.compute_size() as usize),
+                });
+            }
+            let mut calls = Vec::new();
+            while let Some(call) = appends.next_queued(LIMIT) {
+                assert_eq!(call.payload, Payload::of(&call.message));
+                assert_eq!(
+                    call.deadline,
+                    send_deadline(call.message.compute_size() as usize)
+                );
+                calls.push(call.message);
+            }
+            calls
+        };
+
+        // Entries of an older term, this term's, and a commit-only append.
+        let parts = [
+            part(10, 3, 4, &[10, 10], 10),
+            part(12, 4, 5, &[10], 12),
+            part(13, 5, 5, &[], 13),
+        ];
+        let calls = join(&parts);
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!((call.index, call.log_term, call.term), (10, 3, 5));
+        assert_eq!(call.commit, 13);
+        let entries: Vec<_> = parts
+            .iter()
+            .flat_map(|part| part.get_entries().to_vec())
+            .collect();
+        assert_eq!(call.get_entries(), entries);
+
+        let separate = |parts: &[Message], why: &str| assert_eq!(join(parts), parts, "{why}");
+        separate(
+            &[part(10, 5, 5, &[10], 0), part(12, 5, 5, &[10], 0)],
+            "a gap between them",
+        );
+        separate(
+            &[part(10, 5, 5, &[10], 0), part(10, 5, 5, &[10], 0)],
+            "the second starts over",
+        );
+        separate(
+            &[part(10, 4, 4, &[10], 0), part(11, 5, 5, &[10], 0)],
+            "another term at the seam",
+        );
+        let mut later_leadership = part(11, 5, 5, &[10], 0);
+        later_leadership.term = 6;
+        separate(
+            &[part(10, 5, 5, &[10], 0), later_leadership],
+            "generated under another leadership",
+        );
+        separate(
+            &[part(10, 5, 5, &[600], 0), part(11, 5, 5, &[600], 0)],
+            "more entries than one call carries",
+        );
+        let lone = [
+            part(10, 5, 5, &[2 * LIMIT as usize], 0),
+            part(11, 5, 5, &[], 11),
+        ];
+        assert_eq!(join(&lone).len(), 1, "a commit index adds no entries");
     }
 
     /// A rejection rewinds Raft to a probe of the missing predecessor. Appends
@@ -3145,10 +3298,11 @@ pub(super) mod tests {
             transport.driver.last_log_index()
         );
         assert!(pipelined(&transport), "the peer holds the whole log");
-        // Once each, give or take an append without entries: generating the
-        // remainder again after every acknowledgement would be hundreds.
+        // Once each, give or take an append without entries, and two to a
+        // call: generating the remainder again after every acknowledgement
+        // would be hundreds.
         assert!(
-            generated <= slices + 4 && sent.len() <= slices + 4,
+            generated <= slices + 4 && sent.len() <= slices / 2 + 4,
             "raft-rs generated {generated} appends and {} were sent for a backlog of {slices}",
             sent.len()
         );
