@@ -1639,6 +1639,16 @@ fn join_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("bootstrap join runtime: {e}"))
 }
 
+/// The members that serve content to this node: not itself, and no witness,
+/// which only votes.
+fn content_endpoints(roster: Vec<(u64, String, String, bool)>, local_id: u64) -> Vec<String> {
+    roster
+        .into_iter()
+        .filter(|(id, _, _, is_witness)| !is_witness && *id != local_id)
+        .map(|(_, _, endpoint, _)| endpoint)
+        .collect()
+}
+
 impl DistributedCoordinator for RaftDistributedCoordinator {
     fn release_mount(
         &self,
@@ -1681,10 +1691,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
 
     fn zone_peers(&self, _kernel: &Kernel, zone_id: &str) -> Vec<String> {
         // SSOT — `ZoneManager::zone_peers` enumerates the ConfState
-        // roster.  Filter out:
-        //   * The local node — it's already the caller of the
-        //     fan-out, no point fanning back to ourselves.
-        //   * Witnesses — vote-only nodes that never serve content.
+        // roster, as far as its members have a route.
         let Some(zm) = self.zm() else {
             tracing::debug!(zone = %zone_id, "zone_peers: zm not available, returning empty");
             return Vec::new();
@@ -1692,11 +1699,7 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
         let local_id = zm.node_id();
         let raw = zm.zone_peers(zone_id);
         let raw_len = raw.len();
-        let filtered: Vec<String> = raw
-            .into_iter()
-            .filter(|(id, _, _, is_witness)| !is_witness && *id != local_id)
-            .map(|(_, _, endpoint, _)| endpoint)
-            .collect();
+        let filtered = content_endpoints(raw, local_id);
         tracing::debug!(
             zone = %zone_id,
             local_id,
@@ -1706,6 +1709,23 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
             "zone_peers: result"
         );
         filtered
+    }
+
+    fn complete_zone_peers(
+        &self,
+        _kernel: &Kernel,
+        zone_id: &str,
+    ) -> CoordinatorResult<Vec<String>> {
+        let manager = self.zm().ok_or("federation not active")?;
+        let node = manager
+            .try_get_node(zone_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("zone membership is unavailable")?;
+        let roster = manager.zone_peers(zone_id);
+        if !node.covers_membership(roster.iter().map(|entry| entry.0)) {
+            return Err("zone routes do not cover the current membership".into());
+        }
+        Ok(content_endpoints(roster, node.id()))
     }
 
     fn metastore_for_zone(

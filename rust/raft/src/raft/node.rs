@@ -1237,6 +1237,18 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
                 .is_ok()
     }
 
+    /// Whether `peers` and this node are exactly the zone's members, voters,
+    /// learners and witnesses alike. A list of routes cannot show by itself
+    /// that a member has none.
+    #[cfg(all(feature = "grpc", has_protos))]
+    pub(crate) fn covers_membership(&self, peers: impl Iterator<Item = u64>) -> bool {
+        let mut named: Vec<_> = peers.chain(std::iter::once(self.id())).collect();
+        named.sort_unstable();
+        named.dedup();
+        let membership = self.cached_membership.read();
+        !self.msg_tx.is_closed() && membership.initialized && membership.members == named
+    }
+
     /// Whether this replica's configuration names this node and no other
     /// member, voter or learner: no other node holds a replica of the zone.
     #[cfg(all(feature = "grpc", has_protos))]
@@ -4093,6 +4105,20 @@ mod tests {
              saw {:?} on last read",
             handle.voters()
         );
+
+        #[cfg(all(feature = "grpc", has_protos))]
+        {
+            assert!(
+                !handle.covers_membership(std::iter::empty()),
+                "2 is missing"
+            );
+            assert!(handle.covers_membership(std::iter::once(2)));
+            assert!(handle.covers_membership([1, 2].into_iter()), "itself named");
+            assert!(
+                !handle.covers_membership([2, 3].into_iter()),
+                "3 is no member"
+            );
+        }
 
         // SSOT mirror invariant: handle-side cache and driver-side
         // live read of raw_node's ProgressTracker must agree, or

@@ -157,16 +157,21 @@ independent of fact availability (`fresh`, `stale`, `unsupported` or
 facts. An expired observation never implies idle work or a confirmed exit.
 Neither transcript contents nor silence are an activity source.
 
-`runtime_directory.presence_v1` names the Agents of the caller's zone that
-have an online instance. Every member of the zone may read it, as it may list
-the zone's Agents; it carries names only, for every owner, and nothing about
-their work. It uses the existing authenticated Rust-service and federation
+`runtime_directory.presence_v2` gives each Agent of the caller's zone that has
+a registered instance one state: `waiting_for_user`, `running`, `idle`,
+`online` (attending, with no current report of its work) or `unknown`
+(attendance expired). With several instances, the first of these that holds
+for any of them is the Agent's state. Every member of the zone may read it, as
+it may list the zone's Agents; it covers every owner and carries nothing else
+about their work. It uses the existing authenticated Rust-service and federation
 client to query coordinator-known peers. The host supplies its canonical
 discovery namespace; the existing VFS mount table selects that namespace's
 peer-routing zone, since each node's root is local while its mailbox namespace
 can route through a shared zone. Queries use node mTLS rather than forwarding
-caller credentials and share one bounded deadline. A peer that does not answer
-contributes no names: an Agent absent from the list was not seen online. Each
+caller credentials and share one bounded deadline. `complete` says that every
+member of the zone answered and that the membership held meanwhile. An Agent
+absent from a complete answer is offline; absent from an incomplete one, its
+state is not known, and the node's log names the peer that was missed. Each
 registry remains authoritative for its own instances; this directory does not
 replicate activity or grant process control.
 

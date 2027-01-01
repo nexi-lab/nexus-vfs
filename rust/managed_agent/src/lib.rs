@@ -589,7 +589,7 @@ pub(crate) trait PreparedRawSpawn: Send {
 pub(crate) struct ManagedAgentService<K: KernelSyscall> {
     control_requests: runtime_control::Requests,
     control_grants: Option<Arc<dyn ControlGrants>>,
-    runtime_directory: Option<kernel::core::agents::registry::OnlineAgentsLookup>,
+    runtime_directory: Option<kernel::core::agents::registry::ZonePresenceLookup>,
     /// Shared kernel handle for `start_session` to stamp the per-pid
     /// procfs subtree (`/proc/{pid}/`, `/proc/{pid}/workspace/`,
     /// workspace shortcut DT_LINK, per-repo alias DT_LINKs) and for
@@ -1472,7 +1472,7 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
         let raw_spawn: Option<Arc<dyn RawSpawn>> = None;
 
         let weak_kernel = Arc::downgrade(kernel);
-        let runtime_directory: kernel::core::agents::registry::OnlineAgentsLookup =
+        let runtime_directory: kernel::core::agents::registry::ZonePresenceLookup =
             Arc::new(move |owner, zone| {
                 let kernel = weak_kernel.upgrade().ok_or("runtime host retired")?;
                 let ctx = contracts::OperationContext::new(owner, zone, false, None, false);
@@ -1480,7 +1480,7 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
                     serde_json::to_vec(&contracts::runtime_status::PresenceRequest::default())
                         .map_err(|error| error.to_string())?;
                 let result = kernel
-                    .dispatch_rust_call_ctx(&ctx, "runtime_directory", "presence_v1", &payload)
+                    .dispatch_rust_call_ctx(&ctx, "runtime_directory", "presence_v2", &payload)
                     .ok_or("runtime directory is unavailable")?
                     .map_err(|error| error.to_string())?;
                 serde_json::from_slice(&result).map_err(|error| error.to_string())

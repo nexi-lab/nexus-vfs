@@ -3,7 +3,7 @@
 use super::*;
 use auth::ApiKeyAuthProvider;
 use contracts::lock_state::Locks;
-use contracts::runtime_status::OnlineAgents;
+use contracts::runtime_status::{AgentPresenceState, ZonePresence};
 use kernel::abc::meta_store::MetaStore;
 use kernel::hal::distributed_coordinator::*;
 use nexus_raft::transport::{
@@ -15,7 +15,37 @@ use transport::federation::{runtime_directory, FederationClient};
 const PEER_NAMESPACE: &str = "/runtime-observation-peers";
 const PEER_ZONE: &str = "runtime-collaboration";
 
-struct Membership(Vec<String>);
+/// The peers each reading of the membership finds; the last one stays.
+struct Membership(Mutex<Vec<Roster>>);
+
+#[derive(Clone)]
+struct Roster {
+    peers: Vec<String>,
+    complete: bool,
+}
+
+impl Membership {
+    fn of(peers: &[&str]) -> Arc<Self> {
+        Self::readings(&[(peers, true)])
+    }
+
+    fn readings(readings: &[(&[&str], bool)]) -> Arc<Self> {
+        let rosters = readings.iter().rev().map(|(peers, complete)| Roster {
+            peers: peers.iter().map(|peer| (*peer).to_owned()).collect(),
+            complete: *complete,
+        });
+        Arc::new(Self(Mutex::new(rosters.collect())))
+    }
+
+    fn read(&self) -> Roster {
+        let mut readings = self.0.lock().unwrap();
+        if readings.len() > 1 {
+            readings.pop().unwrap()
+        } else {
+            readings[0].clone()
+        }
+    }
+}
 
 // Membership is an input fixture. Production dispatch, authorization, TLS,
 // peer pool, scope filters and registries are exercised without substitution.
@@ -25,9 +55,17 @@ impl DistributedCoordinator for Membership {
     }
     fn zone_peers(&self, _: &Kernel, zone: &str) -> Vec<String> {
         if zone == PEER_ZONE {
-            self.0.clone()
+            self.read().peers
         } else {
             Vec::new()
+        }
+    }
+    fn complete_zone_peers(&self, _: &Kernel, zone: &str) -> CoordinatorResult<Vec<String>> {
+        let complete = zone == PEER_ZONE && self.0.lock().unwrap().last().unwrap().complete;
+        if complete {
+            Ok(self.read().peers)
+        } else {
+            Err("a member has no route".into())
         }
     }
     fn cluster_info(&self, _: &Kernel, _: &str) -> CoordinatorResult<ClusterInfo> {
@@ -146,10 +184,19 @@ impl TlsNode {
         }
     }
 
-    async fn presence(&mut self, payload: Value) -> OnlineAgents {
+    async fn ok(&mut self, method: &str, payload: Value) {
+        let response = self.node.call("", method, payload).await;
+        assert!(
+            !response.is_error,
+            "{method}: {}",
+            String::from_utf8_lossy(&response.payload)
+        );
+    }
+
+    async fn presence(&mut self, payload: Value) -> ZonePresence {
         let response = self
             .node
-            .call("", "runtime_directory.presence_v1", payload)
+            .call("", "runtime_directory.presence_v2", payload)
             .await;
         assert!(
             !response.is_error,
@@ -160,8 +207,20 @@ impl TlsNode {
     }
 }
 
+/// The states of an answer, and whether it is complete.
+fn states(presence: &ZonePresence) -> (Vec<(&str, AgentPresenceState)>, bool) {
+    let agents = presence.agents.iter();
+    (
+        agents
+            .map(|agent| (agent.name.as_str(), agent.state))
+            .collect(),
+        presence.complete,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zone_presence_names_every_owners_online_agents_only() {
+async fn zone_presence_gives_every_owners_agents_one_state() {
+    use AgentPresenceState::{Online, Running, Unknown, WaitingForUser};
     let (ca, key) = generate_zone_ca("root").expect("CA");
     let mut first = TlsNode::start(&ca, &key, 1, "alice", "agent-a").await;
     let mut second = TlsNode::start(&ca, &key, 2, "bob", "agent-b").await;
@@ -178,33 +237,49 @@ async fn zone_presence_names_every_owners_online_agents_only() {
         .node
         .register_as("agent-c", &uuid::Uuid::new_v4().to_string())
         .await;
-    assert!(
-        !third
-            .node
-            .call("", "agent_runtime_unregister_v1", json!({"instance": gone}))
-            .await
-            .is_error
-    );
-    first
-        .node
-        .kernel
-        .set_distributed_coordinator(Arc::new(Membership(vec![
-            second.endpoint.clone(),
-            third.endpoint.clone(),
-        ])));
-    // Every member of the zone sees every owner's online Agents, by name only.
+    third
+        .ok("agent_runtime_unregister_v1", json!({"instance": gone}))
+        .await;
+    let coordinator = Membership::of(&[&second.endpoint, &third.endpoint]);
+    first.node.kernel.set_distributed_coordinator(coordinator);
+
+    // Every member of the zone sees every owner's Agents, and no more of
+    // them than a word. An Agent that left is absent from a complete answer.
+    second
+        .ok(
+            "agent_runtime_publish_v1",
+            json!({"instance": two, "update": update(1, ForegroundState::Running)}),
+        )
+        .await;
     assert_eq!(
-        first.presence(json!({})).await,
-        OnlineAgents {
-            version: 1,
-            zone_id: "root".into(),
-            online: vec!["agent-a".into(), "agent-b".into()],
-        }
+        serde_json::to_value(first.presence(json!({})).await).unwrap(),
+        json!({
+            "version": 2,
+            "zone_id": "root",
+            "complete": true,
+            "agents": [
+                {"name": "agent-a", "state": "online"},
+                {"name": "agent-b", "state": "running"},
+            ],
+        })
+    );
+    second
+        .ok(
+            "agent_runtime_publish_v1",
+            json!({
+                "instance": two,
+                "update": update(2, ForegroundState::AwaitingInput(InputReason::Permission)),
+            }),
+        )
+        .await;
+    assert_eq!(
+        states(&first.presence(json!({})).await).0,
+        [("agent-a", Online), ("agent-b", WaitingForUser)]
     );
     for refused in [
-        ("runtime_directory.presence_v1", json!({"zone_id": "other"})),
+        ("runtime_directory.presence_v2", json!({"zone_id": "other"})),
         (
-            "runtime_directory.presence_v1",
+            "runtime_directory.presence_v2",
             json!({"peers": [third.endpoint]}),
         ),
         ("runtime_directory.list_v1", json!({})),
@@ -218,43 +293,82 @@ async fn zone_presence_names_every_owners_online_agents_only() {
             "{refused:?}"
         );
     }
-    // A bound socket that never serves HTTP/2 holds the whole connection
-    // deadline; its Agents are simply not seen online.
+
+    // What was heard stands when the membership is not fully known, changes
+    // while it is asked, or names one node twice; only `complete` goes.
+    let both = [second.endpoint.as_str(), third.endpoint.as_str()];
+    let only_second = [second.endpoint.as_str()];
+    let itself = [second.endpoint.as_str(), first.endpoint.as_str()];
+    let twice = [second.endpoint.as_str(), second.endpoint.as_str()];
+    let unnamed = [second.endpoint.as_str(), ""];
+    for (readings, why) in [
+        (vec![(&both[..], false)], "a member without a route"),
+        (
+            vec![(&only_second[..], true), (&both[..], true)],
+            "a member that joined meanwhile",
+        ),
+        (vec![(&itself[..], true)], "one registry, two members"),
+        (vec![(&twice[..], true)], "one address, two members"),
+        (vec![(&unnamed[..], true)], "a member without an address"),
+    ] {
+        first
+            .node
+            .kernel
+            .set_distributed_coordinator(Membership::readings(&readings));
+        let presence = first.presence(json!({})).await;
+        let (agents, complete) = states(&presence);
+        assert!(!complete, "{why}");
+        let names: Vec<_> = agents.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["agent-a", "agent-b"], "{why}");
+    }
+
+    // A bound socket that never serves HTTP/2 holds the whole deadline. The
+    // peer that answers is heard all the same.
     let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("silent peer");
-    let silent_endpoint = format!(
+    let silent = format!(
         "https://{}",
         silent_listener.local_addr().expect("silent address")
     );
     first
         .node
         .kernel
-        .set_distributed_coordinator(Arc::new(Membership(vec![
-            silent_endpoint,
-            second.endpoint.clone(),
-        ])));
-    for (node, instance) in [(&mut first, &one), (&mut second, &two)] {
-        assert!(
-            !node
-                .node
-                .call(
-                    "",
-                    "agent_runtime_heartbeat_v1",
-                    json!({"instance": instance})
-                )
-                .await
-                .is_error
-        );
-    }
+        .set_distributed_coordinator(Membership::of(&[&silent, &second.endpoint]));
+    first
+        .ok("agent_runtime_heartbeat_v1", json!({"instance": one}))
+        .await;
+    second
+        .ok(
+            "agent_runtime_publish_v1",
+            json!({"instance": two, "update": update(3, ForegroundState::Running)}),
+        )
+        .await;
     let started = std::time::Instant::now();
     let partial = first.presence(json!({})).await;
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(5),
         "one bounded deadline includes connection and queue time"
     );
-    assert_eq!(partial.online, vec!["agent-a", "agent-b"]);
-    // A pool without node identity reads this node alone.
+    assert_eq!(
+        states(&partial),
+        (vec![("agent-a", Online), ("agent-b", Running)], false)
+    );
+
+    // Nobody has reported for longer than an attendance lasts.
+    first
+        .node
+        .kernel
+        .set_distributed_coordinator(Membership::of(&[&second.endpoint, &third.endpoint]));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        states(&first.presence(json!({})).await),
+        (vec![("agent-a", Unknown), ("agent-b", Unknown)], true),
+        "silence is not an exit"
+    );
+
+    // A pool without node identity reads this node alone, which is the whole
+    // zone only when it has no other member.
     let no_identity = Arc::new(FederationClient::new(
         first.node.kernel.runtime().handle().clone(),
         None,
@@ -262,5 +376,19 @@ async fn zone_presence_names_every_owners_online_agents_only() {
     assert!(first.node.kernel.unregister_service("runtime_directory"));
     runtime_directory::install(&first.node.kernel, no_identity, PEER_NAMESPACE)
         .expect("replace service");
-    assert_eq!(first.presence(json!({})).await.online, vec!["agent-a"]);
+    first
+        .ok("agent_runtime_heartbeat_v1", json!({"instance": one}))
+        .await;
+    assert_eq!(
+        states(&first.presence(json!({})).await),
+        (vec![("agent-a", Online)], false)
+    );
+    first
+        .node
+        .kernel
+        .set_distributed_coordinator(Membership::of(&[]));
+    assert_eq!(
+        states(&first.presence(json!({})).await),
+        (vec![("agent-a", Online)], true)
+    );
 }

@@ -9,20 +9,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use contracts::runtime_status::RuntimeStatusSource;
-use contracts::runtime_status::{
-    online_agent_names, OnlineAgents, RuntimeInstanceId, RuntimeObservationHost,
-};
+use contracts::runtime_status::{RuntimeInstanceId, RuntimeObservationHost, ZonePresence};
 
-/// The zone's online Agents for a caller `(owner, zone)`. Installed at the
+/// The zone's Agent states for a caller `(owner, zone)`. Installed at the
 /// concrete host boundary, never a raw-registry syscall escape.
-pub type OnlineAgentsLookup = Arc<dyn Fn(&str, &str) -> Result<OnlineAgents, String> + Send + Sync>;
+pub type ZonePresenceLookup = Arc<dyn Fn(&str, &str) -> Result<ZonePresence, String> + Send + Sync>;
 
 pub struct RuntimeRegistryHost {
     registry: Arc<AgentRegistry>,
     instance: AgentInstance,
     owner: String,
     zone: String,
-    lookup: Option<OnlineAgentsLookup>,
+    lookup: Option<ZonePresenceLookup>,
 }
 
 impl std::fmt::Debug for RuntimeRegistryHost {
@@ -38,7 +36,7 @@ impl RuntimeRegistryHost {
     pub fn new(
         registry: Arc<AgentRegistry>,
         instance: AgentInstance,
-        lookup: Option<OnlineAgentsLookup>,
+        lookup: Option<ZonePresenceLookup>,
     ) -> Option<Self> {
         let descriptor = registry.get_instance_descriptor(&instance)?;
         Some(Self {
@@ -81,15 +79,16 @@ impl RuntimeObservationHost for RuntimeRegistryHost {
         self.registry.runtime_instance_id(&self.instance)
     }
 
-    fn online_agents(&self) -> Result<OnlineAgents, String> {
+    fn zone_presence(&self) -> Result<ZonePresence, String> {
         self.instance().ok_or("runtime host retired")?;
         match &self.lookup {
             Some(lookup) => lookup(&self.owner, &self.zone),
-            None => Ok(OnlineAgents {
-                version: 1,
-                zone_id: self.zone.clone(),
-                online: online_agent_names([&self.registry.runtime_inventory(None, &self.zone)]),
-            }),
+            // One registry cannot vouch for the zone's other nodes.
+            None => Ok(ZonePresence::merge(
+                self.zone.clone(),
+                false,
+                [&self.registry.runtime_inventory(None, &self.zone)],
+            )),
         }
     }
 }
