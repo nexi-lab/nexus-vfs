@@ -237,10 +237,11 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Paus
     };
     let back = async {
         let (on_its_way, mut arriving) = mpsc::unbounded_channel();
+        let delay_ms = &shared.reply_delay_ms;
         let take = async move {
             let mut buffer = [0u8; 8192];
             while let Ok(read @ 1..) = from_target.read(&mut buffer).await {
-                let delay = Duration::from_millis(shared.reply_delay_ms.load(Ordering::SeqCst));
+                let delay = Duration::from_millis(delay_ms.load(Ordering::SeqCst));
                 let arrives_at = tokio::time::Instant::now() + delay;
                 if on_its_way
                     .send((arrives_at, buffer[..read].to_vec()))
@@ -250,7 +251,7 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Paus
                 }
             }
         };
-        let deliver = async {
+        let deliver = async move {
             while let Some((arrives_at, piece)) = arriving.recv().await {
                 tokio::time::sleep_until(arrives_at).await;
                 if to_dialer.write_all(&piece).await.is_err() {
