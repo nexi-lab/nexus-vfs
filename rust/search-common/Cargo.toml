@@ -2,6 +2,7 @@
 name = "nexus-search-common"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Reusable search primitives shared by nexus-http-api, nexus-search-plugin, and the future federated-dispatcher crate: hit type, RRF/weighted fusion, federated-response envelope, degraded-signal helpers."
 
 [lib]

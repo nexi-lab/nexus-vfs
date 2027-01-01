@@ -1,5 +1,5 @@
 use super::{
-    common, image, json, json_output,
+    assert_refused, common, image, json, json_output,
     separate::{file_version, recovery_command, run, stage},
     transfer_leadership,
 };
@@ -128,15 +128,12 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     };
     assert_ne!(image(&older, "library"), target);
     let unrelated = run(&a, "publish-file-backup", &bodies, &older, id);
-    assert!(!unrelated.status.success() && unrelated.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&unrelated.stderr).contains("no committed target enrollment"));
+    assert_refused(&unrelated, "no committed target enrollment");
     let wrong = publish(Uuid::now_v7());
-    assert!(!wrong.status.success() && wrong.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("different or retired physical target"));
+    assert_refused(&wrong, "different or retired physical target");
     fs::write(home.path().join("saved-body"), b"wrong body").unwrap();
     let corrupt = publish(id);
-    assert!(!corrupt.status.success() && corrupt.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256"));
+    assert_refused(&corrupt, "SHA-256");
     // A same-length replacement can have its own valid backup checksum.
     // Only the independently retained receipt identifies the approved versions.
     let before = image(&a.data, "library");
@@ -153,8 +150,7 @@ async fn surviving_voters_serve_the_recovered_nested_file_without_its_original_w
     ));
     assert_ne!(other_proof["manifest_sha256"], digest);
     let refused = publish(id);
-    assert!(!refused.status.success() && refused.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("expected manifest SHA-256"));
+    assert_refused(&refused, "expected manifest SHA-256");
     assert_eq!(image(&a.data, "library"), before);
     fs::write(home.path().join("saved-body"), &original).unwrap();
     fs::write(&bodies, serde_json::to_vec(&backup).unwrap()).unwrap();

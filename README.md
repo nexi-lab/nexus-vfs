@@ -220,3 +220,9 @@ recovery; a provider-less daemon or unsupported provider refuses it. Recovery
 never silently falls back to a fresh session. `SpawnTask::spawn_with_options`
 defaults to ordinary `spawn` when no recovery was requested and rejects
 unsupported recovery otherwise.
+
+## License
+
+Nexus VFS is licensed under the [Apache License 2.0](LICENSE). The
+[Node client](clients/node) is licensed under the MIT license declared in its
+`package.json`.

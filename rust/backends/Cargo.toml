@@ -2,6 +2,7 @@
 name = "backends"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "ObjectStore driver impls — connector backends, CAS local, path local, blob-pack local. Implements kernel::core::traits::ObjectStore. Driver-layer crate."
 
 [lib]

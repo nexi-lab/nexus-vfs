@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::session_transport::{HostSessionIo, SessionTransport};
+use super::session_transport::{BorrowedControl, HostSessionIo, SessionTransport};
 use a2a::session::{SessionEndpoint, SessionPayload, MAX_SESSION_FRAME_BYTES};
 use kernel::core::agents::registry::{AgentDescriptor, AgentInstance, AgentRegistry, AgentState};
 use kernel::kernel::{Kernel, OperationContext};
@@ -288,6 +288,7 @@ struct Attachment {
 }
 
 struct HostControl {
+    borrowed: Option<Arc<BorrowedControl>>,
     durable: Arc<SessionBinding>,
     observer: StateObserver,
     registry: Arc<AgentRegistry>,
@@ -463,7 +464,15 @@ impl KernelRawSpawn {
         let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<String>();
         let stopped = Arc::new(AtomicBool::new(false));
         let is_local = host_closed.is_some();
+        let release = transport.borrowed.as_ref().map(|_| {
+            (
+                Arc::clone(&self.spawn_handles),
+                desc.pid.clone(),
+                endpoint.channel_id.clone(),
+            )
+        });
         let control = HostControl {
+            borrowed: transport.borrowed.clone(),
             durable: Arc::clone(&durable),
             observer,
             registry: Arc::clone(&self.agent_registry),
@@ -624,8 +633,12 @@ impl KernelRawSpawn {
                     None => "host control closed; OS exit is unobserved".into(),
                 });
                 let _ = send_payload(&mailbox, SessionPayload::Closed { reason }).await;
-                let _ =
-                    registry.kill_instance(&instance, exit.map_or(-1, |exit| exit.as_reap_code()));
+                if let Some((hosts, pid, channel)) = release {
+                    super::runtime_control::release(&hosts, &pid, &instance, &channel);
+                } else {
+                    let _ = registry
+                        .kill_instance(&instance, exit.map_or(-1, |exit| exit.as_reap_code()));
+                }
             }),
         );
         Ok(())
@@ -729,6 +742,14 @@ async fn forward_line(
             .as_str()
             .filter(|id| super::valid_durable_id(id))
             .ok_or("terminal runtime did not report a valid durable session ID")?;
+        if let Some(grant) = &control.borrowed {
+            if !ready {
+                return Err("runtime changed the approved conversation".into());
+            }
+            // The borrowed host's identity is immutable. Keep the one readiness
+            // receipt on its grant, without copying the SID on every read.
+            return grant.mark_ready(id);
+        }
         control.durable.native_session(ready, id)?;
         if ready {
             control.bind_ready()?;

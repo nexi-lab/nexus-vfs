@@ -38,7 +38,7 @@ runs:
           cp "$BINARY_DIR/$binary" "dist/$PACKAGE_DIR/$binary"
           if [[ "$RUNNER_OS" != Windows ]]; then chmod +x "dist/$PACKAGE_DIR/$binary"; fi
         done
-        git -c core.autocrlf=false archive --format=tar HEAD -- README.md docs/operator-agent-enrollment.md \
+        git -c core.autocrlf=false archive --format=tar HEAD -- LICENSE README.md docs/operator-agent-enrollment.md \
           proto scripts/cluster/README.md 'scripts/cluster/start-*.sh' \
           scripts/cluster/publish-node-record.py scripts/cluster/node_record_windows.py scripts/cluster/test_node_record.py \
           | tar -xf - -C "dist/$PACKAGE_DIR"

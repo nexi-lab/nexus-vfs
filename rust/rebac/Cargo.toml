@@ -2,6 +2,7 @@
 name = "nexus-rebac"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Relationship-based authorization with replicated tuples and cached permission graphs"
 authors = ["Nexus Team"]
 publish = false

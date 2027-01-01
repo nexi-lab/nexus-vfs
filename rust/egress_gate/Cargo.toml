@@ -2,6 +2,7 @@
 name = "egress-gate"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Egress content gate — classifies and enforces on data leaving the node, on the kernel write seam"
 authors = ["Nexus Team"]
 publish = false

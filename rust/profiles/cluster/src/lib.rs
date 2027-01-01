@@ -1142,34 +1142,65 @@ pub struct CredentialPlaneBootCtx {
 type BoxedServiceDeclsBuilder =
     Box<dyn FnOnce(&ServiceBootCtx) -> Vec<kernel::kernel::ServiceDecl> + Send>;
 
+// Only consent belongs in the credential authority's control store.
+// Requests, channels and replay buffers remain node-local.
+struct RuntimeControlGrants(nexus_raft::control_state_store::ControlStateStore);
+
+impl managed_agent::ControlGrants for RuntimeControlGrants {
+    fn granted(&self, key: &str) -> Result<bool, String> {
+        let values = self.0.get_many_linearizable(&[key.to_owned()])?;
+        Ok(values.first().and_then(Option::as_deref) == Some(b"allow".as_slice()))
+    }
+
+    fn set(&self, key: &str, allow: bool) -> Result<(), String> {
+        if allow {
+            self.0.put(key, b"allow")
+        } else {
+            self.0.delete(key).map(|_| ())
+        }
+    }
+}
+
 /// The nexus-vfs-native service set this daemon boots with: the A2A messaging
 /// substrate plus the managed-agent control plane (spawn/get/cancel + procfs /
 /// workspace hooks + the raw ACP-subprocess spawner), the LLM-mount driver in
 /// a `driver-ai` build, and the egress content gate in an `egress-gate` build.
 ///
-/// Public because a co-host build needs THIS set with one entry replaced — the
-/// managed-agent decl carrying a `SpawnTask` provider, so a spawn becomes an
-/// in-process runtime body (that link lives at a binary edge that can depend on
-/// both this crate and the runtime crate). Re-listing it there would be a copy of
-/// this list, and a copy drifts the moment a service is added here: the co-host
-/// would keep booting the old set while every test stayed green. Asking for the
-/// set and swapping a named entry keeps "the co-host is this daemon plus a runtime
-/// body" true in code instead of true by maintenance.
-///
-/// Ordered: `bring_up_services` installs in list order.
+/// Services are installed in list order.
 #[must_use]
 pub fn default_service_decls(ctx: &ServiceBootCtx) -> Vec<kernel::kernel::ServiceDecl> {
-    let managed_agent = match std::env::var_os("NEXUS_MANAGED_CHILD_PROFILE") {
-        Some(path) if ctx.auth_armed && ctx.credential_plane.is_some() => {
-            managed_agent::service_decl_with_child_profile(path.into())
-        }
-        Some(_) => kernel::kernel::ServiceDecl {
+    service_decls(ctx, None)
+}
+
+/// A cohost contributes its runtime body at this boundary. The cluster owns
+/// service order, the credential authority, child policy and all other hosts.
+#[must_use]
+pub fn service_decls(
+    ctx: &ServiceBootCtx,
+    provider: Option<managed_agent::RuntimeProvider>,
+) -> Vec<kernel::kernel::ServiceDecl> {
+    let profile = std::env::var_os("NEXUS_MANAGED_CHILD_PROFILE").map(std::path::PathBuf::from);
+    let grants = ctx
+        .credential_plane
+        .as_ref()
+        .filter(|_| ctx.auth_armed)
+        .map(|plane| {
+            let store = nexus_raft::control_state_store::ControlStateStore::new(
+                plane.consensus.clone(),
+                plane.runtime.clone(),
+                contracts::constants::CONTROL_NS_RUNTIME_CONTROL,
+            );
+            Arc::new(RuntimeControlGrants(store)) as Arc<dyn managed_agent::ControlGrants>
+        });
+    let managed_agent = if profile.is_some() && grants.is_none() {
+        kernel::kernel::ServiceDecl {
             name: managed_agent::SERVICE_NAME.to_string(),
             install: Box::new(|_| {
                 Err("managed child profiles require an authenticated cluster".into())
             }),
-        },
-        None => managed_agent::service_decl(),
+        }
+    } else {
+        managed_agent::service_decl_configured(provider, profile, grants)
     };
     let services = vec![a2a::service_decl(ctx.auth_armed), managed_agent];
     // Present only in a `driver-ai` build. Without it an LLM mount can be

@@ -2,6 +2,7 @@
 name = "permission"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Authorization policy — provider trait + zone_perms impl, wired into the kernel's PermissionProvider slot at composition root"
 
 [lib]

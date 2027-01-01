@@ -1,6 +1,6 @@
 //! A parent can select a member with the file metadata while another member has the bytes.
 use super::separate::run;
-use crate::backup::{inspect, json_output, sha256};
+use crate::backup::{assert_refused, inspect, json_output, sha256};
 use crate::{
     common,
     raft_member::{provision_agent_auth, Member},
@@ -243,8 +243,7 @@ fn publish_archive(
             "editions",
             &["--verify-file-backup", wrong.to_str().unwrap()],
         );
-        assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("original external file volume"));
+        assert_refused(&rejected, "original external file volume");
     }
     let receipt = json_output(run(
         member,

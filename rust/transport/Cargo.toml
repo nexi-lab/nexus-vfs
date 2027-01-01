@@ -2,6 +2,7 @@
 name = "transport"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Network surface tier — VFS gRPC server (port 2028) + IPC envelope helpers (in-bound) plus VFS / peer-blob / federation clients (driver-outgoing). Depends on `kernel`, `lib` (transport_primitives module), and `raft` (proto stubs for the federation client)."
 
 [lib]

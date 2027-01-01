@@ -1,4 +1,4 @@
-use super::{common, image, json, json_output};
+use super::{assert_refused, common, image, json, json_output};
 use crate::backup::BUDGET;
 use crate::raft_member::Member;
 use lib::transport_primitives::SharedTlsConfig;
@@ -127,10 +127,7 @@ async fn exercise_recovery(expose_catalog: bool) {
     let id = Uuid::now_v7();
     let recover = |id| run(&a, "recover-mounts", &manifest, &parent_custody, id);
     let before = recover(id);
-    assert!(
-        !before.status.success()
-            && String::from_utf8_lossy(&before.stderr).contains("matching committed enrollment")
-    );
+    assert_refused(&before, "matching committed enrollment");
     assert_eq!(image(&parent_custody, "catalog"), parent);
 
     let mut founder = a.spawn(common::bin(), ("NEXUS_CLUSTER_INIT", "discovery"));
@@ -178,20 +175,14 @@ async fn exercise_recovery(expose_catalog: bool) {
     }
     founder.stop().await;
     let wrong = recover(Uuid::now_v7());
-    assert!(
-        !wrong.status.success()
-            && String::from_utf8_lossy(&wrong.stderr).contains("matching committed enrollment")
-    );
+    assert_refused(&wrong, "matching committed enrollment");
     let grant = json_output(run(&a, "recover-mounts", &manifest, &parent_custody, None));
     assert!(grant["grants"]["/archive"].as_u64().unwrap() > 0);
     // A known enrollment cannot authorize a mismatched target image supplied on this node.
     let wrong_cut = parent_custody.join("library");
     common::copy_stopped_data(&parent_custody.join("catalog"), &wrong_cut);
     let refused = recover(id);
-    assert!(
-        !refused.status.success()
-            && String::from_utf8_lossy(&refused.stderr).contains("differs from its backup SHA-256")
-    );
+    assert_refused(&refused, "differs from its backup SHA-256");
     fs::rename(wrong_cut, home.path().join("unrelated-cut")).unwrap();
     assert_eq!(json_output(recover(id)), grant);
     assert_eq!(image(&parent_custody, "catalog"), parent);

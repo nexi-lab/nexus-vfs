@@ -2,6 +2,7 @@
 name = "nexus-full"
 version = "0.1.1"
 edition = "2021"
+license.workspace = true
 description = "Nexus full-profile runtime — cluster (Raft + IPC + federation) plus the S3/R2 object-store driver"
 authors = ["Nexus Team"]
 publish = false

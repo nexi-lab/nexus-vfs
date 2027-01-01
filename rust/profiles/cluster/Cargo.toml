@@ -2,6 +2,7 @@
 name = "nexus-cluster"
 version = "0.1.1"
 edition = "2021"
+license.workspace = true
 description = "Nexus cluster-profile runtime — pure Rust binary for Raft + IPC + federation"
 authors = ["Nexus Team"]
 publish = false

@@ -69,6 +69,7 @@ pub mod bootstrap;
 mod child_profile;
 pub mod credential_binding;
 pub(crate) mod proc_entry;
+mod runtime_control;
 mod runtime_discovery;
 pub(crate) mod session;
 pub(crate) mod workspace_boundary_hook;
@@ -101,62 +102,43 @@ pub fn install_managed_agent(kernel: &Arc<kernel::kernel::Kernel>) -> Result<(),
 /// This service's canonical name, as it appears in a `ServiceDecl` and in the
 /// boot log.
 ///
-/// Exported because an assembly that REPLACES this service — a co-host swapping
-/// the bodiless decl for one carrying a spawn provider — has to find it in the
-/// default list by name, and a name matched as a literal in another repository is
-/// a rename waiting to go unnoticed.
+/// Shared across service installation, dispatch and boot diagnostics.
 pub const SERVICE_NAME: &str = "managed_agent";
 
-/// The managed-agent service as a boot declaration for
-/// [`kernel::kernel::Kernel::bring_up_services`] — the uniform path by
-/// which the assembly hands services to the kernel. Wraps
-/// [`install_managed_agent`], which wires the session lifecycle, the
-/// workspace/procfs hooks, and the subprocess session adapter via `install_returning`.
-///
-/// No runtime body: `spawn` registers the agent and stamps its procfs subtree,
-/// and nothing turns that into a running loop. For a build that hosts one
-/// in-process, see [`service_decl_with_spawn`].
+/// Declare the managed service with the default process host.
 pub fn service_decl() -> kernel::kernel::ServiceDecl {
-    kernel::kernel::ServiceDecl {
-        name: SERVICE_NAME.to_string(),
-        install: Box::new(install_managed_agent),
-    }
+    service_decl_configured(None, None, None)
 }
 
-/// Install the raw process host with an operator-owned managed child profile.
-/// With a profile, only its fixed program may be launched as a daemon subprocess.
-pub fn service_decl_with_child_profile(path: std::path::PathBuf) -> kernel::kernel::ServiceDecl {
+/// An optional runtime body supplied by the binary hosting this service.
+pub type RuntimeProvider = Arc<dyn SpawnTask<kernel::kernel::Kernel>>;
+
+/// Install one service with all the host's execution and consent providers.
+pub fn service_decl_configured(
+    spawn_provider: Option<RuntimeProvider>,
+    child_profile: Option<std::path::PathBuf>,
+    grants: Option<Arc<dyn ControlGrants>>,
+) -> kernel::kernel::ServiceDecl {
     kernel::kernel::ServiceDecl {
         name: SERVICE_NAME.to_string(),
         install: Box::new(move |kernel| {
             ManagedAgentService::<kernel::kernel::Kernel>::install_configured(
                 kernel,
-                None,
-                Some(&path),
+                spawn_provider,
+                child_profile.as_deref(),
+                grants,
             )
             .map(|_| ())
         }),
     }
 }
 
-/// The same service, installed WITH an in-process runtime body.
-///
-/// The sibling of [`service_decl`], here rather than at the call site because the
-/// pairing of this service's name with this service's install is the service's own
-/// knowledge: an assembly that hand-rolled the `ServiceDecl` would be spelling
-/// both, and a rename here would leave that copy compiling and wrong.
-///
-/// `spawn_provider` is what turns a `start_session` into a running agent —
-/// typically a thin adapter over a runtime crate (`sudocode`'s
-/// `SudoCodeSpawnAdapter`). It cannot live in this repo: the runtime crate depends
-/// on the kernel, so linking it here would be a cycle.
-pub fn service_decl_with_spawn(
-    spawn_provider: Arc<dyn SpawnTask<kernel::kernel::Kernel>>,
-) -> kernel::kernel::ServiceDecl {
-    kernel::kernel::ServiceDecl {
-        name: SERVICE_NAME.to_string(),
-        install: Box::new(move |kernel| install_managed_agent_with_spawn(kernel, spawn_provider)),
-    }
+pub use runtime_control::ControlGrants;
+
+/// Standalone assemblies can provide an in-process runtime without a
+/// persistent control authority. Cluster binaries inject it via service_decls.
+pub fn service_decl_with_spawn(spawn_provider: RuntimeProvider) -> kernel::kernel::ServiceDecl {
+    service_decl_configured(Some(spawn_provider), None, None)
 }
 
 /// Label key used to stash the LLM model id on the descriptor so
@@ -570,6 +552,22 @@ pub(crate) trait RawSpawn: Send + Sync {
     ) -> Result<Box<dyn PreparedRawSpawn>, String>;
 }
 
+fn session_endpoint(
+    agent: &str,
+    controller: &str,
+    protocol: &str,
+    channel: String,
+) -> Result<a2a::session::SessionEndpoint, String> {
+    let mut endpoint =
+        a2a::session::SessionEndpoint::new(agent.to_owned(), controller.to_owned(), channel);
+    if protocol == a2a::session::LIVE_SESSION_PROTOCOL {
+        endpoint.protocol = protocol.into();
+        endpoint.transcript.clear();
+    }
+    endpoint.validate()?;
+    Ok(endpoint)
+}
+
 /// Shared lexical contract for a runtime transcript, never an alias or path.
 fn valid_durable_id(id: &str) -> bool {
     !id.is_empty()
@@ -596,6 +594,8 @@ pub(crate) trait PreparedRawSpawn: Send {
 }
 
 pub(crate) struct ManagedAgentService<K: KernelSyscall> {
+    control_requests: runtime_control::Requests,
+    control_grants: Option<Arc<dyn ControlGrants>>,
     runtime_directory: Option<kernel::core::agents::registry::OnlineAgentsLookup>,
     /// Shared kernel handle for `start_session` to stamp the per-pid
     /// procfs subtree (`/proc/{pid}/`, `/proc/{pid}/workspace/`,
@@ -635,6 +635,8 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
     /// land in the same metastore the assertion helpers read back.
     pub(crate) fn new(kernel: Arc<K>, agent_registry: Arc<AgentRegistry>) -> Self {
         Self {
+            control_requests: Default::default(),
+            control_grants: None,
             runtime_directory: None,
             kernel,
             agent_registry,
@@ -657,6 +659,8 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
         spawn_provider: Arc<dyn SpawnTask<K>>,
     ) -> Self {
         Self {
+            control_requests: Default::default(),
+            control_grants: None,
             runtime_directory: None,
             kernel,
             agent_registry,
@@ -814,18 +818,13 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
                     "hosted sessions require an authenticated controller agent".into(),
                 )
             })?;
-            let mut endpoint = a2a::session::SessionEndpoint::new(
-                req.agent_id.clone(),
-                controller.to_string(),
+            let endpoint = session_endpoint(
+                &req.agent_id,
+                controller,
+                protocol,
                 uuid::Uuid::new_v4().to_string(),
-            );
-            if protocol == a2a::session::LIVE_SESSION_PROTOCOL {
-                endpoint.protocol = protocol.into();
-                endpoint.transcript.clear();
-            }
-            endpoint
-                .validate()
-                .map_err(ManagedAgentError::InvalidArgument)?;
+            )
+            .map_err(ManagedAgentError::InvalidArgument)?;
             Some(endpoint)
         } else {
             None
@@ -1168,7 +1167,12 @@ impl<K: KernelSyscall> ManagedAgentService<K> {
             .and_then(|host| {
                 let transport = host.transport.as_ref()?;
                 if transport.endpoint().channel_id != channel_id
-                    || (writing && !self.agent_registry.is_current_instance(&host.instance))
+                    || transport
+                        .borrowed
+                        .as_ref()
+                        .is_some_and(|g| !g.ready() || ctx.trust_domain.is_some())
+                    || ((writing || transport.borrowed.is_some())
+                        && !self.agent_registry.is_current_instance(&host.instance))
                 {
                     return None;
                 }
@@ -1329,13 +1333,14 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
         kernel: &Arc<kernel::kernel::Kernel>,
         spawn_provider: Option<Arc<dyn SpawnTask<kernel::kernel::Kernel>>>,
     ) -> Result<Arc<Self>, String> {
-        Self::install_configured(kernel, spawn_provider, None)
+        Self::install_configured(kernel, spawn_provider, None, None)
     }
 
     fn install_configured(
         kernel: &Arc<kernel::kernel::Kernel>,
         spawn_provider: Option<Arc<dyn SpawnTask<kernel::kernel::Kernel>>>,
         child_profile: Option<&std::path::Path>,
+        control_grants: Option<Arc<dyn ControlGrants>>,
     ) -> Result<Arc<Self>, String> {
         #[cfg(not(feature = "subprocess-host"))]
         if child_profile.is_some() {
@@ -1457,6 +1462,8 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
                 serde_json::from_slice(&result).map_err(|error| error.to_string())
             });
         let svc = Arc::new(ManagedAgentService {
+            control_requests: Default::default(),
+            control_grants,
             runtime_directory: Some(runtime_directory),
             kernel: Arc::clone(kernel),
             agent_registry,
@@ -1499,14 +1506,20 @@ impl ManagedAgentService<kernel::kernel::Kernel> {
                         // Publish the final delivery while readers are still fenced by
                         // this slot. They must find either the host or its retired receipt.
                         if let Some(transport) = &host.transport {
-                            retired_for_cb.retire(transport);
+                            if desc.kind == AgentKind::Managed {
+                                retired_for_cb.retire(transport);
+                            } else if let Some(live) = transport.live() {
+                                live.retire();
+                            }
                         }
                         true
                     }) {
                         // Abort may reenter the registry; the slot guard is gone.
                         host.handle.abort();
                     }
-                    unregister_proc_entry(kernel_for_cb.as_ref(), &desc);
+                    if desc.kind == AgentKind::Managed {
+                        unregister_proc_entry(kernel_for_cb.as_ref(), &desc);
+                    }
                 }
             }),
         );
@@ -1655,6 +1668,10 @@ impl<K: KernelSyscall> RustService for ManagedAgentService<K> {
         payload: &[u8],
     ) -> Result<Vec<u8>, RustCallError> {
         match method {
+            "request_control_v1" | "control_status_v1" | "respond_control_v1"
+            | "revoke_control_v1" | "detach_control_v1" | "publish_runtime_v1" => {
+                self.runtime_control(ctx, method, payload)
+            }
             "session_read_v1" => {
                 let req: a2a::session_live::ReadSessionRequest = serde_json::from_slice(payload)
                     .map_err(|error| RustCallError::InvalidArgument(error.to_string()))?;
