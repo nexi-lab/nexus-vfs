@@ -3137,30 +3137,38 @@ pub(crate) mod tests {
         })
         .unwrap()
         .into_inbox();
-        assert!(!held.commit("alice", 2).unwrap());
-        assert_eq!(held.head("alice", 0).unwrap(), (3, None));
-        let body = held.head("alice", 0).unwrap().1.unwrap().to_vec();
+        assert!(!held.commit("alice", 2..3).unwrap());
+        let idle = held.head("alice", 0).unwrap();
+        assert_eq!(idle, (3..3, None));
+        let empty = idle.0;
+        let (offered, data) = held.head("alice", 0).unwrap();
+        let body = data.unwrap().to_vec();
         held.renew().unwrap();
-        assert_eq!(held.head("alice", 0).unwrap(), (3, Some(body.as_slice())));
+        let data = Some(body.as_slice());
+        assert_eq!(held.head("alice", 0).unwrap(), (3..4, data));
         assert_eq!(reads.load(Ordering::SeqCst), 2);
-        assert!(!held.commit("alice", 4).unwrap());
-        assert_eq!(held.commit("alice", 3), Err(ReceiveError::Unknown));
-        assert_eq!(held.head("carol", 0).unwrap().0, 1);
-        assert!(held.commit("carol", 1).unwrap());
-        assert_eq!(held.head("alice", 0).unwrap(), (4, Some(body.as_slice())));
+        // A preceding empty scan, a widened interval with either bound
+        // correct and a future record must all leave this proof intact.
+        assert!(!held.commit("alice", empty).unwrap());
+        assert!(!held.commit("alice", 3..5).unwrap());
+        assert!(!held.commit("alice", 2..4).unwrap());
+        assert!(!held.commit("alice", 4..5).unwrap());
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert_eq!(held.commit("alice", offered), Err(ReceiveError::Unknown));
+        let other = held.head("carol", 0).unwrap().0;
+        assert_eq!(other, 1..2);
+        assert!(held.commit("carol", other).unwrap());
+        assert_eq!(held.head("alice", 0).unwrap(), (4..5, data));
         assert_eq!(commits.load(Ordering::SeqCst), 4);
-        assert!(!held.commit("alice", 3).unwrap());
-        assert_eq!(held.head("alice", 0).unwrap(), (4, Some(body.as_slice())));
+        assert!(!held.commit("alice", 3..4).unwrap());
+        assert_eq!(held.head("alice", 0).unwrap(), (4..5, data));
         assert_eq!(reads.load(Ordering::SeqCst), 4);
         held.release().unwrap();
         let mut replacement = RemoteReceiver::claim(&b).unwrap().into_inbox();
-        assert!(!replacement.commit("alice", 4).unwrap());
-        assert_eq!(
-            replacement.head("alice", 0).unwrap(),
-            (4, Some(body.as_slice()))
-        );
-        assert!(replacement.commit("alice", 4).unwrap());
-        assert_eq!(replacement.head("alice", 0).unwrap(), (5, None));
+        assert!(!replacement.commit("alice", 4..5).unwrap());
+        assert_eq!(replacement.head("alice", 0).unwrap(), (4..5, data));
+        assert!(replacement.commit("alice", 4..5).unwrap());
+        assert_eq!(replacement.head("alice", 0).unwrap(), (5..5, None));
 
         // A refused append cannot obstruct the next legitimate delivery.
         assert!(matches!(
@@ -3180,15 +3188,16 @@ pub(crate) mod tests {
             Err(ConditionalContentError::Failed(_))
         ));
         for (sender, position) in [("alice", 5), ("carol", 2)] {
-            assert_eq!(replacement.head(sender, 0).unwrap(), (position, None));
-            assert!(!replacement.commit(sender, position).unwrap());
+            let empty = (position..position, None);
+            assert_eq!(replacement.head(sender, 0).unwrap(), empty);
+            assert!(!replacement.commit(sender, position..position + 1).unwrap());
         }
         for sender in historical {
             assert_eq!(
                 replacement.head(sender, 0),
                 Err(ReceiveError::IncompatibleFrame)
             );
-            assert!(!replacement.commit(sender, 0).unwrap());
+            assert!(!replacement.commit(sender, 0..1).unwrap());
         }
         // A newly indexed contact and invalid frames in other conversations
         // do not invalidate the receiver or hold up a valid third peer.
@@ -3205,7 +3214,7 @@ pub(crate) mod tests {
             0
         );
         assert!(replacement.head("dave", 0).unwrap().1.is_some());
-        assert!(replacement.commit("dave", 0).unwrap());
+        assert!(replacement.commit("dave", 0..1).unwrap());
         replacement.release().unwrap();
 
         let remote = RemoteReceiver::claim(&b).unwrap();
@@ -3250,11 +3259,12 @@ pub(crate) mod tests {
         };
         let mut uncertain = claim_without_renewal_reply().into_inbox();
         let (before, frame) = uncertain.head("bob", 0).unwrap();
-        assert_eq!(before, 2);
+        assert_eq!(before, 2..3);
         assert!(frame.is_some());
         assert_eq!(uncertain.renew(), Err(ReceiveError::Unknown));
         assert_eq!(uncertain.head("bob", 0), Err(ReceiveError::Lost));
-        assert_eq!(uncertain.commit("bob", before), Err(ReceiveError::Lost));
+        let attempt = uncertain.commit("bob", before.clone());
+        assert_eq!(attempt, Err(ReceiveError::Lost));
         assert_eq!(offered.load(Ordering::SeqCst), 3);
         uncertain.release().unwrap();
         assert_eq!(offered.load(Ordering::SeqCst), 4);
@@ -3264,7 +3274,7 @@ pub(crate) mod tests {
         // would still accept the proof. Cleanup can release the old handle.
         let mut uncertain = claim_without_renewal_reply();
         let original = uncertain.next("bob", 0).unwrap().unwrap();
-        assert_eq!(original.offset(), before);
+        assert_eq!(original.offset(), before.start);
         assert_eq!(uncertain.renew(), Err(ReceiveError::Unknown));
         assert_eq!(original.commit(), Err(ReceiveError::Lost));
         assert!(matches!(uncertain.next("bob", 0), Err(ReceiveError::Lost)));
@@ -3277,17 +3287,18 @@ pub(crate) mod tests {
         // its inbox retires the earlier raw proof before the first rescan.
         let successor = RemoteReceiver::claim(&a2).unwrap();
         let raw = successor.next("bob", 0).unwrap().unwrap();
-        assert_eq!(raw.offset(), before);
+        assert_eq!(raw.offset(), before.start);
         assert_eq!(raw.data(), original.data());
         let mut retry = successor.into_inbox();
         assert_eq!(raw.commit(), Err(ReceiveError::Lost));
-        assert!(!retry.commit("bob", before).unwrap());
+        assert!(!retry.commit("bob", before.clone()).unwrap());
         assert_eq!(retry.head("bob", 0).unwrap().0, before);
         assert_eq!(retry.head("bob", 0).unwrap().1, Some(original.data()));
+        let end = before.end;
         assert!(retry.commit("bob", before).unwrap());
         retry.release().unwrap();
         let observer = RemoteReceiver::claim(&a1).unwrap();
-        assert_eq!(observer.next_with_position("bob", 0).unwrap().0, before + 1);
+        assert_eq!(observer.next_with_position("bob", 0).unwrap().0, end);
         observer.release().unwrap();
     }
 

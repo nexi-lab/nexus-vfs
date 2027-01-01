@@ -10,6 +10,7 @@ use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::rpc_transport::RpcTransport;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -701,7 +702,9 @@ impl<'a> RemoteReceiver<'a> {
                 Some(RemoteFrame {
                     authority: Arc::downgrade(&self.authority),
                     receipt,
-                    offset,
+                    // receive_v1 grants one complete record. Decode its
+                    // interval once, after checking the wire offset above.
+                    interval: offset..offset + 1,
                     body,
                 }),
             )),
@@ -719,7 +722,7 @@ pub struct RemoteFrame<'a> {
     // self-reference. Keeping evidence never keeps the seat alive.
     authority: Weak<Authority<'a>>,
     receipt: String,
-    offset: u64,
+    interval: Range<u64>,
     body: String,
 }
 
@@ -728,7 +731,7 @@ impl RemoteFrame<'_> {
         self.body.as_bytes()
     }
     pub fn offset(&self) -> u64 {
-        self.offset
+        self.interval.start
     }
 
     /// Only call after durable, complete input acceptance at the destination.
@@ -933,16 +936,15 @@ impl<'a> RemoteInbox<'a> {
         Ok(())
     }
 
-    /// Confirm only a previously returned, complete head. A mismatch has
-    /// no side effect, including when a caller names the next unread offset.
-    /// The offset correlates the offer locally. The server receives only
-    /// the original opaque proof, never a host-supplied cursor.
-    pub fn commit(&mut self, peer: &str, position: u64) -> Result<bool, ReceiveError> {
+    /// Confirm the complete interval returned by head. Both bounds must
+    /// match the pending offer. Only the original opaque proof goes to the
+    /// server. An empty observation cannot authorize progress.
+    pub fn commit(&mut self, peer: &str, interval: Range<u64>) -> Result<bool, ReceiveError> {
         self.live()?;
         if self
             .pending
             .get(peer)
-            .is_none_or(|h| h.proof.offset() != position)
+            .is_none_or(|h| h.proof.interval != interval)
         {
             return Ok(false);
         }
@@ -950,14 +952,14 @@ impl<'a> RemoteInbox<'a> {
         Ok(true)
     }
 
-    /// Present at most one complete inbound record. Return the position even
-    /// on an empty scan. Consume one outbound frame per step so the dispatcher
-    /// can yield to renewals and other peers during continuous outbound traffic.
+    /// Present at most one complete inbound record and its half-open interval.
+    /// With no input the empty interval marks the observed position. Consume
+    /// one outbound frame per step to yield to renewals and other peers.
     pub fn head(
         &mut self,
         peer: &str,
         timeout_ms: u64,
-    ) -> Result<(u64, Option<&[u8]>), ReceiveError> {
+    ) -> Result<(Range<u64>, Option<&[u8]>), ReceiveError> {
         check_wait(self.live()?, timeout_ms)?;
         if self.pending.get(peer).is_some_and(|head| head.committing) {
             self.finish(peer)?;
@@ -974,11 +976,12 @@ impl<'a> RemoteInbox<'a> {
             let (position, proof) = self.observed(result)?;
             self.live()?;
             let Some(proof) = proof else {
-                return Ok((position, None));
+                return Ok((position..position, None));
             };
             let (writer, _) =
                 super::receiver::ordinary_record([self.seat.actor(), peer], proof.data())
                     .map_err(|_| ReceiveError::IncompatibleFrame)?;
+            let end = proof.interval.end;
             self.pending.insert(
                 peer.to_owned(),
                 Head {
@@ -988,12 +991,12 @@ impl<'a> RemoteInbox<'a> {
             );
             if writer == 0 {
                 self.finish(peer)?;
-                return Ok((position + 1, None));
+                return Ok((end..end, None));
             }
         }
         self.live()?;
         let head = self.pending.get(peer).ok_or(ReceiveError::Lost)?;
-        Ok((head.proof.offset(), Some(head.proof.data())))
+        Ok((head.proof.interval.clone(), Some(head.proof.data())))
     }
 }
 
@@ -1160,10 +1163,10 @@ mod tests {
         assert_eq!(inbox.peers(&[], u64::MAX), Err(ReceiveError::Refused));
         assert_eq!(prior.commit(), Err(ReceiveError::Lost));
         drop(delayed);
-        assert!(!inbox.commit("bob", 0).unwrap());
-        assert_eq!(inbox.head("bob", 0).unwrap(), (0, Some(prior.data())));
+        assert!(!inbox.commit("bob", 0..1).unwrap());
+        assert_eq!(inbox.head("bob", 0).unwrap(), (0..1, Some(prior.data())));
         inbox.renew().unwrap();
-        assert!(inbox.commit("bob", 0).unwrap());
+        assert!(inbox.commit("bob", 0..1).unwrap());
         assert_eq!(prior.commit(), Err(ReceiveError::Lost));
         inbox.release().unwrap();
         assert_eq!(
@@ -1299,7 +1302,7 @@ mod tests {
         assert!(inbox.has_capacity_for("full"));
         assert_eq!(inbox.head("full", 0), Err(ReceiveError::Lost));
         assert_eq!(inbox.head("bob", 0), Err(ReceiveError::Lost));
-        assert_eq!(inbox.commit("bob", 0), Err(ReceiveError::Lost));
+        assert_eq!(inbox.commit("bob", 0..1), Err(ReceiveError::Lost));
         assert_eq!(inbox.renew(), Err(ReceiveError::Lost));
         assert_eq!(calls.load(Ordering::SeqCst), 5);
         inbox.release().unwrap();
@@ -1309,7 +1312,7 @@ mod tests {
     fn locally_full_dispatcher_defers_only_new_contacts() {
         let calls = Mutex::new(Vec::new());
         let mut inbox = recorded(&calls, || Ok(())).into_inbox();
-        let (_, bytes) = inbox.head("bob", 0).unwrap();
+        let (interval, bytes) = inbox.head("bob", 0).unwrap();
         let bytes = bytes.unwrap().to_vec();
         for n in 1..MAX_PENDING {
             assert!(inbox.head(&format!("peer{n}"), 0).unwrap().1.is_some());
@@ -1317,8 +1320,12 @@ mod tests {
         assert!(inbox.has_capacity_for("bob"));
         assert!(!inbox.has_capacity_for("carol"));
         assert_eq!(inbox.head("carol", 0), Err(ReceiveError::Busy));
-        assert_eq!(inbox.head("bob", 0).unwrap(), (0, Some(bytes.as_slice())));
-        assert!(inbox.commit("bob", 0).unwrap());
+        let same = (0..1, Some(bytes.as_slice()));
+        assert_eq!(inbox.head("bob", 0).unwrap(), same);
+        assert!(!inbox.commit("bob", 0..0).unwrap());
+        assert!(!inbox.commit("bob", 0..2).unwrap());
+        assert!(!inbox.has_capacity_for("carol"));
+        assert!(inbox.commit("bob", interval).unwrap());
         assert!(inbox.has_capacity_for("carol"));
         inbox.release().unwrap();
         let calls = calls.lock().unwrap();
