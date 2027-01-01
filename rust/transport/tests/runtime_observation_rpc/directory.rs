@@ -296,11 +296,13 @@ async fn zone_presence_gives_every_owners_agents_one_state() {
 
     // What was heard stands when the membership is not fully known, changes
     // while it is asked, or names one node twice; only `complete` goes.
-    let both = [second.endpoint.as_str(), third.endpoint.as_str()];
-    let only_second = [second.endpoint.as_str()];
-    let itself = [second.endpoint.as_str(), first.endpoint.as_str()];
-    let twice = [second.endpoint.as_str(), second.endpoint.as_str()];
-    let unnamed = [second.endpoint.as_str(), ""];
+    let addresses = [&first, &second, &third].map(|node| node.endpoint.clone());
+    let [own, other, last] = addresses.each_ref().map(String::as_str);
+    let both = [other, last];
+    let only_second = [other];
+    let itself = [other, own];
+    let twice = [other, other];
+    let unnamed = [other, ""];
     for (readings, why) in [
         (vec![(&both[..], false)], "a member without a route"),
         (
