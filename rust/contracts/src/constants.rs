@@ -95,6 +95,8 @@ pub const USER_RUNTIME_MAX_VALIDITY_SECS: u64 = 300;
 /// `zone-registry`      — zone deletion epochs/tombstone registry (`raft::zone_deletion_registry`).
 /// `member-address`     — zone member id → dial address (`raft::raft::member_address`).
 pub const CONTROL_NS_AUTH: &str = "auth";
+/// Terminal control grants scoped to the cluster credential authority.
+pub const CONTROL_NS_RUNTIME_CONTROL: &str = "runtime-control";
 /// Key prefix for a permanent certificate agent name in the auth namespace.
 pub const REGISTERED_AGENT_KEY_PREFIX: &str = "agent:";
 /// See [`CONTROL_NS_AUTH`].

@@ -111,6 +111,18 @@ fn age_millis(age: Duration) -> u64 {
 }
 
 impl AgentRegistry {
+    /// Verify private admission intent without disclosing it in an observation.
+    /// Knowing a public instance ID, even under another connection with the
+    /// same agent certificate, does not identify the original publisher.
+    pub fn owns_runtime_registration(&self, instance: &AgentInstance, registration: &str) -> bool {
+        self.agents.get(&instance.pid).is_some_and(|entry| {
+            !entry.removing
+                && !entry.state.is_terminal()
+                && entry.matches(instance)
+                && entry.runtime_registration.as_deref() == Some(registration)
+        })
+    }
+
     /// Retry only this authenticated admission intent. A caller cannot adopt
     /// another registration merely because it now owns the same logical PID.
     pub fn register_runtime_instance(
