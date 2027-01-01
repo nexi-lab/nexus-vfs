@@ -168,13 +168,14 @@ mod tests {
     }
 
     fn check_stream_control_admission(path: &Path) {
+        use crate::ManagedAgentService;
         use kernel::kernel::Kernel;
         use kernel::service_registry::{RustCallError, RustService};
         use std::sync::Arc;
 
         let kernel = Arc::new(Kernel::new());
         let service =
-            crate::ManagedAgentService::install_configured(&kernel, None, Some(path)).unwrap();
+            ManagedAgentService::install_configured(&kernel, None, Some(path), None).unwrap();
         let mut controller = OperationContext::new("owner", "root", false, Some("control"), false);
         controller.subject_type = "agent".into();
         controller.subject_id = controller.agent_id.clone();
