@@ -777,6 +777,7 @@ fn receiver_requires_write_on_its_own_seat_even_after_reading_a_frame() {
 
     struct SeatPolicy {
         writable: bool,
+        revoked_source: Option<String>,
     }
     impl PermissionProvider for SeatPolicy {
         fn check(
@@ -786,6 +787,9 @@ fn receiver_requires_write_on_its_own_seat_even_after_reading_a_frame() {
             permission: Permission,
             ctx: &OperationContext,
         ) -> Result<(), KernelError> {
+            if permission == Permission::Read && self.revoked_source.as_deref() == Some(path) {
+                return Err(KernelError::PermissionDenied("log read revoked".into()));
+            }
             if permission == Permission::Write {
                 assert_eq!(ctx.agent_id.as_deref(), Some("a"));
                 assert_eq!(route.unwrap().zone_id, "root");
@@ -809,7 +813,10 @@ fn receiver_requires_write_on_its_own_seat_even_after_reading_a_frame() {
         let (a, b) = (actor("a"), actor("b"));
         kernel.write_stream_once(path, &b, ONE, b"same").unwrap();
         let allow_seat = |writable| {
-            kernel.set_permission_provider(Arc::new(Box::new(SeatPolicy { writable })));
+            kernel.set_permission_provider(Arc::new(Box::new(SeatPolicy {
+                writable,
+                revoked_source: None,
+            })));
         };
         allow_seat(false);
         denied(Receiver::claim(kernel, &a, 60));
@@ -825,6 +832,19 @@ fn receiver_requires_write_on_its_own_seat_even_after_reading_a_frame() {
 
         allow_seat(true);
         let replacement = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let pending = replacement.next("b", 0).unwrap().unwrap();
+        assert_eq!((pending.offset(), pending.data()), (0, ONE));
+        // A live lease cannot stand in for continued access to the source.
+        kernel.set_permission_provider(Arc::new(Box::new(SeatPolicy {
+            writable: true,
+            revoked_source: Some(path.to_owned()),
+        })));
+        assert!(replacement.renew(60).unwrap());
+        assert!(matches!(
+            pending.commit(),
+            Err(KernelError::PermissionDenied(reason)) if reason == "log read revoked"
+        ));
+        allow_seat(true);
         let pending = replacement.next("b", 0).unwrap().unwrap();
         assert_eq!((pending.offset(), pending.data()), (0, ONE));
         pending.commit().unwrap();
