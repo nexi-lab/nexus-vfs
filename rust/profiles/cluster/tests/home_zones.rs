@@ -369,6 +369,15 @@ async fn refused(client: &mut Vfs, path: &str, why: &str) {
     assert!(error.contains(why), "{path}: {error}");
 }
 
+/// The refusal to create a stream at `path`, which has to say `why`.
+async fn not_created(client: &mut Vfs, path: &str, why: &str) {
+    let error = client
+        .create_stream(path, "")
+        .await
+        .expect_err("the stream is refused");
+    assert!(error.contains(why), "{path}: {error}");
+}
+
 /// The frames of the stream at `path` as the node of `reader` holds them.
 async fn frames(reader: &mut Vfs, path: &str) -> Result<Vec<Vec<u8>>, String> {
     let mut frames = Vec::new();
@@ -1260,21 +1269,12 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
         assert!(error.contains("write"), "{path}: {error}");
     }
     refused(&mut bob_elsewhere, &own, "takes writes to its home zone").await;
-    for (client, path, why) in [
-        (&mut bob_elsewhere, log(&founder, 1), "writes through node"),
-        (&mut bob, log(&second, 2), "/agents/bob/generation-1"),
-        (
-            &mut bob,
-            format!("{}/agents/stray", contracts::home_path(second.id())),
-            "only in its own directory",
-        ),
-    ] {
-        let error = client
-            .create_stream(&path, "")
-            .await
-            .expect_err("the stream is refused");
-        assert!(error.contains(why), "{path}: {error}");
-    }
+    let unmoved = log(&founder, 1);
+    not_created(&mut bob_elsewhere, &unmoved, "writes through node").await;
+    let ahead = log(&second, 2);
+    not_created(&mut bob, &ahead, "/agents/bob/generation-1").await;
+    let stray = format!("{}/agents/stray", contracts::home_path(second.id()));
+    not_created(&mut bob, &stray, "only in its own directory").await;
     // The rest of a home zone is not the agents' and stays as it was.
     let notes = format!("{}/notes", contracts::home_path(second.id()));
     alice
