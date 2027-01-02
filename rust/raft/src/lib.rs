@@ -186,6 +186,8 @@ pub mod distributed_coordinator;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod foreign_ca_store;
 #[cfg(all(feature = "grpc", has_protos))]
+pub mod removed_node_store;
+#[cfg(all(feature = "grpc", has_protos))]
 pub mod replica_binding_store;
 pub mod session_mint_admin;
 #[cfg(all(feature = "grpc", has_protos))]

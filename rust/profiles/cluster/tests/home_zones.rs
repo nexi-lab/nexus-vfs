@@ -10,7 +10,8 @@
 //! as another node with another zone, leave the id of a zone whose store
 //! alone was lost as it is, whoever asks for it, and take another member's
 //! zone again after losing its replica of it, and take what an agent writes
-//! only from that agent at the node its name is bound to. Four journeys run the
+//! only from that agent at the node its name is bound to, and shut out a member
+//! that was taken out of the cluster. Four journeys run the
 //! released daemon: one moves a cluster to this build one node at a time, one
 //! opens a root whose mounts wait for their operator, and two meet what a node
 //! that went back to it brings forward, home zones it remembers and a second
@@ -1312,4 +1313,101 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
     })
     .await;
     refused(&mut bob_back, &own, "/agents/bob/generation-3").await;
+}
+
+/// Whether `caller`, on a connection of its own, gets an answer from `asked`.
+async fn is_answered(caller: &Node, asked: &Node) -> bool {
+    let config = ClientConfig {
+        tls: SharedTlsConfig::new(Some(caller.tls())),
+        ..Default::default()
+    };
+    match RaftApiClient::connect(&format!("https://{}", asked.address), config).await {
+        Ok(client) => client
+            .with_zone_id(contracts::CONTROL_ZONE_ID.into())
+            .get_cluster_info()
+            .await
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_is_shut_out_by_every_member_and_hears_nothing_more() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    let stolen = Node::joiner(tmp.path(), "stolen", &founder, &token);
+    let mut t = stolen.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s), (&stolen, &mut t)]).await;
+
+    // The machine holds open connections to both members, as an administrator.
+    let log = format!("{}/log", contracts::home_path(second.id()));
+    let mut owner = second.vfs().await;
+    when_led("create the stream", async || {
+        owner.create_stream(&log, "").await
+    })
+    .await;
+    let before: &[u8] = b"before the removal";
+    when_led("append", async || {
+        owner.stream_write(&log, before, "").await
+    })
+    .await;
+    await_frames(&mut stolen.vfs().await, &log, &[before]).await;
+    let tls = stolen.tls();
+    let mut held = Vec::new();
+    for member in [&founder, &second] {
+        assert!(is_answered(&stolen, member).await);
+        let (ca, cert, key) = (&tls.ca_pem, &tls.cert_pem, &tls.key_pem);
+        let mut client = Vfs::connect_mtls(member.port, ca, cert, key, BUDGET).await;
+        assert!(client.stat_found(&log, "").await, "a member is served");
+        held.push((member, client));
+    }
+
+    // No node takes itself out, and a learner can take out another.
+    let remove = |at: &Node, target: u64| {
+        let id = target.to_string();
+        let args = [at.storage, &at.data, "remove-node", "--node-id", &id];
+        cli_with_binary(common::bin(), &at.env(), &args)
+    };
+    let (ok, _, error) = remove(&second, second.id());
+    assert!(!ok && error.contains("does not remove itself"), "{error}");
+    let (ok, out, error) = remove(&second, stolen.id());
+    assert!(ok && out.contains("is removed"), "{out}{error}");
+    assert!(!error.contains("no member"), "{error}");
+
+    // Both members refuse it, on the connections it holds and on new ones.
+    let deadline = Instant::now() + BUDGET;
+    for (member, client) in &mut held {
+        while client.stat_found(&log, "").await || is_answered(&stolen, member).await {
+            assert!(
+                Instant::now() < deadline,
+                "the node at {} still serves the removed one",
+                member.address
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let answer = client.stat(&log, "").await.expect("the connection holds");
+        let refusal = String::from_utf8_lossy(&answer.error_payload);
+        assert!(answer.is_error && refusal.contains("removed"), "{refusal}");
+    }
+
+    // It leaves the zones they lead, and what is written next does not reach it.
+    await_members(&second, &second.home(), second.id(), &[founder.id()]).await;
+    await_members(&founder, &founder.home(), founder.id(), &[second.id()]).await;
+    let control = contracts::CONTROL_ZONE_ID;
+    await_members(&founder, control, founder.id(), &[second.id()]).await;
+    let after: &[u8] = b"after the removal";
+    owner
+        .stream_write(&log, after, "")
+        .await
+        .expect("the members go on");
+    await_frames(&mut founder.vfs().await, &log, &[before, after]).await;
+    await_frames(&mut stolen.vfs().await, &log, &[before]).await;
+
+    // A member that restarts has not forgotten.
+    drop(f);
+    let _f = founder.serve().await;
+    assert!(is_answered(&second, &founder).await);
+    assert!(!is_answered(&stolen, &founder).await);
 }

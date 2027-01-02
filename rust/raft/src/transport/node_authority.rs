@@ -201,11 +201,14 @@ fn current_local_peer_certificate(
 pub(super) struct NodeControlPolicy {
     local_ca: Option<Arc<[u8]>>,
     local_credentials: Option<(lib::transport_primitives::SharedTlsConfig, Option<Vec<u8>>)>,
+    /// Knows the nodes taken out of the cluster.
+    verifier: Option<Arc<lib::transport_primitives::FederatedClientCertVerifier>>,
 }
 impl NodeControlPolicy {
     pub(super) fn from_tls(tls: Option<&super::TlsConfig>) -> Result<Self, String> {
         Ok(Self {
             local_credentials: None,
+            verifier: None,
             local_ca: tls
                 .map(|t| {
                     lib::transport_primitives::first_certificate_der(&t.ca_pem, "local cluster CA")
@@ -223,6 +226,14 @@ impl NodeControlPolicy {
         let mut policy = Self::from_tls(tls)?;
         policy.local_credentials = Some((source, tls.map(|tls| tls.ca_pem.clone())));
         Ok(policy)
+    }
+
+    pub(super) fn with_verifier(
+        mut self,
+        verifier: Option<Arc<lib::transport_primitives::FederatedClientCertVerifier>>,
+    ) -> Self {
+        self.verifier = verifier;
+        self
     }
 
     fn check_local_credentials(&self) -> Result<(), Status> {
@@ -252,13 +263,17 @@ impl NodeControlPolicy {
         let leaf = certs
             .first()
             .ok_or_else(|| Status::permission_denied("missing Node mTLS leaf"))?;
-        current_local_peer_certificate(leaf.as_ref(), ca)
-            .map(Some)
-            .map_err(|_| {
-                Status::permission_denied(
-                    "Raft control requires a current local Node or owner replica certificate",
-                )
-            })
+        let peer = current_local_peer_certificate(leaf.as_ref(), ca).map_err(|_| {
+            Status::permission_denied(
+                "Raft control requires a current local Node or owner replica certificate",
+            )
+        })?;
+        match (&self.verifier, peer) {
+            (Some(verifier), AuthenticatedPeer::Node(id)) if verifier.is_removed_node(id) => Err(
+                Status::permission_denied(format!("node {id} was removed from the cluster")),
+            ),
+            _ => Ok(Some(peer)),
+        }
     }
 }
 

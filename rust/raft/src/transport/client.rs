@@ -14,10 +14,10 @@ use super::proto::nexus::raft::{
     ListSessionMintersRequest, MintAgentRequest, MintKeyRequest, MintSessionAgentRequest,
     PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse, ProposeRequest,
     PutMetadata, QueryRequest, RaftCommand, RaftQuery, RegisterForeignCaRequest, ReleaseLock,
-    RemoveVoterRequest, RenewLocalNodeCertificateRequest, RenewNodeCertificateRequest,
-    RenewSessionAgentRequest, ReplicateEntriesRequest, RevokeAgentCertRequest, RevokeKeyRequest,
-    SnapshotChunkRequest, SnapshotEcStateRequest, StepBoundary, StepMessageRequest,
-    StepMessageResponse, UnregisterForeignCaRequest,
+    RemoveNodeRequest, RemoveVoterRequest, RenewLocalNodeCertificateRequest,
+    RenewNodeCertificateRequest, RenewSessionAgentRequest, ReplicateEntriesRequest,
+    RevokeAgentCertRequest, RevokeKeyRequest, SnapshotChunkRequest, SnapshotEcStateRequest,
+    StepBoundary, StepMessageRequest, StepMessageResponse, UnregisterForeignCaRequest,
 };
 use super::{NodeAddress, Result, TransportError};
 use lib::transport_primitives::{SharedTlsConfig, TlsSnapshot};
@@ -2155,6 +2155,22 @@ pub async fn call_allow_session_minter_rpc(
     } else {
         Err(response.error.unwrap_or_else(|| "refused".to_string()))
     })
+}
+
+/// Take `node_id` out of the cluster for good. Returns whether it was a member
+/// of the control zone.
+pub async fn call_remove_node_rpc(
+    peer_addr: &str,
+    node_id: u64,
+    tls: Option<super::TlsConfig>,
+    timeout_secs: u64,
+) -> Result<bool> {
+    let mut client = connect_zone_api(peer_addr, tls, timeout_secs, "RemoveNode").await?;
+    let response = client
+        .remove_node(RemoveNodeRequest { node_id })
+        .await
+        .map_err(|e| TransportError::Rpc(format!("RemoveNode RPC failed: {e}")))?;
+    Ok(response.into_inner().was_member)
 }
 
 /// Bind an issued agent name to the Node whose certificate `tls` carries.
