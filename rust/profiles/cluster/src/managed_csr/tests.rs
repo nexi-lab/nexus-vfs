@@ -56,8 +56,10 @@ impl AuthKeyStore for LoseReply {
         let applied = self.inner.put_if_absent_atomic(key, value)?;
         let stage = if key.starts_with("credential-final:") {
             2
-        } else {
+        } else if key.starts_with("agent:") {
             1
+        } else {
+            return Ok(applied);
         };
         if self
             .stage
@@ -365,6 +367,7 @@ async fn real_mtls_issuance_preserves_original_key_and_reconciles_both_lost_repl
                 expires_at_ms: None,
                 zone_perms: vec![],
             },
+            1,
             false,
         )
     })
@@ -415,8 +418,8 @@ async fn real_mtls_issuance_preserves_original_key_and_reconciles_both_lost_repl
     );
     assert_eq!(
         store.list().unwrap().len(),
-        5,
-        "only two immutable I/F pairs plus the original legacy row may exist"
+        8,
+        "only two immutable I/F pairs, the original legacy row and each name's node may exist"
     );
     stop.send(()).unwrap();
     running.await.unwrap();

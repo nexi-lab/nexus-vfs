@@ -2,8 +2,9 @@
 //! generation, second issuer/store, legacy name adoption or automatic retry.
 use super::FounderCaIssuer;
 use auth::agent_issuance::{
-    agent_intent_digest, commit_agent_intent, finalize_agent_issuance, query_agent_issuance,
-    AgentIssuanceIntent, AgentIssuanceState, IssuanceAuthorizer, IssuanceBinding,
+    agent_intent_digest, commit_agent_intent, finalize_agent_issuance, node_caller_id,
+    query_agent_issuance, AgentIssuanceIntent, AgentIssuanceState, IssuanceAuthorizer,
+    IssuanceBinding,
 };
 use nexus_raft::ca_issuer::agent_csr_request_digest;
 use nexus_raft::transport::proto::{
@@ -59,7 +60,7 @@ impl IssuanceAuthorizer for CurrentNode<'_> {
         }
         let (_, ca_der) = issuer_bytes(self.issuer)?;
         let node = current_local_node_certificate(self.caller, &ca_der)?;
-        if binding.caller_id != format!("node:{}", node.node_id)
+        if binding.caller_id != node_caller_id(node.node_id)
             || binding.issuer_sha256 != hex(&Sha256::digest(ca_der))
         {
             return Err("current Node or issuer differs from issuance binding".into());
@@ -132,7 +133,7 @@ pub(super) fn execute(
         let node = current_local_node_certificate(caller, &ca_der)?;
         let binding = IssuanceBinding {
             issuer_sha256: hex(&request.issuer_sha256),
-            caller_id: format!("node:{}", node.node_id),
+            caller_id: node_caller_id(node.node_id),
             owner_id: request.owner_id.clone(),
             agent_name: request.agent_name.clone(),
             operation_id: request.operation_id.clone(),

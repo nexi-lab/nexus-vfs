@@ -400,7 +400,11 @@ async fn actual_mtls_owner_uses_existing_issuer_and_recovers_applied_i_and_f_wit
     assert_eq!(std::fs::read(&pending).unwrap(), original_key_request);
     use kernel::hal::auth_key_store::AuthKeyStore;
     let records = store.list().unwrap();
-    assert_eq!(records.len(), 4, "exactly two original immutable I/F pairs");
+    assert_eq!(
+        records.len(),
+        6,
+        "exactly two original immutable I/F pairs and each name's node"
+    );
     assert_eq!(
         records
             .iter()

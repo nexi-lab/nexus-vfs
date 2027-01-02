@@ -5639,7 +5639,7 @@ impl nexus_raft::ca_issuer::CaIssuer for FounderCaIssuer {
     ) -> std::result::Result<nexus_raft::ca_issuer::AgentBundle, String> {
         // Gate: node-only. An agent cert carries no authorization, so a valid
         // agent cert must never be leverageable into minting more agents.
-        gate_node_caller(caller_cert_der, &self.peer_verifier, "MintAgent")?;
+        let node = gate_node_caller(caller_cert_der, &self.peer_verifier, "MintAgent")?;
 
         let ca_pem = std::fs::read(self.tls_dir.join("ca.pem"))
             .map_err(|e| format!("read {}/ca.pem: {e}", self.tls_dir.display()))?;
@@ -5663,7 +5663,7 @@ impl nexus_raft::ca_issuer::CaIssuer for FounderCaIssuer {
             expires_at_ms: None,
             zone_perms: Vec::new(),
         };
-        auth::mint_agent_authz(&self.store, record, allow_existing)
+        auth::mint_agent_authz(&self.store, record, node.node_id, allow_existing)
             .map_err(|e| format!("record agent: {e}"))?;
 
         Ok(nexus_raft::ca_issuer::AgentBundle {
@@ -6970,7 +6970,10 @@ fn run_auth_action(
                 let (cert_pem, key_pem) =
                     nexus_raft::transport::generate_agent_cert(&name_id, &ca_pem, &ca_key_pem)
                         .map_err(|e| anyhow::anyhow!("generate agent cert: {e}"))?;
-                auth::mint_agent_authz(store, record, allow_existing)
+                let node_id = nexus_raft::node_storage::read_node_id(data_dir)
+                    .map_err(anyhow::Error::msg)?
+                    .context("this data directory has no node identity")?;
+                auth::mint_agent_authz(store, record, node_id, allow_existing)
                     .map_err(|e| anyhow::anyhow!("mint agent: {e}"))?;
 
                 let out_dir = write_agent_bundle(data_dir, &name_id, &cert_pem, &key_pem, &ca_pem)?;

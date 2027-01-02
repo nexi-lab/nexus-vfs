@@ -187,6 +187,23 @@ async fn auth_mint_agent_just_works_on_a_joiner_via_the_founder() {
         "the refusal must cite the recorded active credential, got: {dup_err}"
     );
 
+    // ── 5. ONE NODE — the name belongs to the node that asked for it. Another
+    //       node cannot take it over by rotating; its own node can rotate.
+    let rotate = [
+        "auth",
+        "mint",
+        "--subject-type",
+        "agent",
+        "--subject-id",
+        agent,
+        "--allow-existing",
+    ];
+    let (taken, _, refusal) = cli(&founder_env, &rotate);
+    assert!(!taken, "the founder must not take over the joiner's agent");
+    assert!(refusal.contains("belongs to node"), "{refusal}");
+    let (renewed, _, err) = cli(&mint_env, &rotate);
+    assert!(renewed, "its own node rotates the credential: {err}");
+
     drop(joiner);
     drop(founder);
 }
