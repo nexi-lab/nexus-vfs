@@ -619,6 +619,7 @@ fn durable_admission_checks_the_stamped_pair_before_spending_the_key() {
         let shutdown = br#"{"to":"a","kind":"shutdown_request","body":"stop"}"#;
         let wrong = br#"{"to":"c","body":"wrong pair"}"#;
         let invalid = br#"{"to":"a","body":"hello","delivery":"unknown"}"#;
+        let positional = br#"["queue","b","a","hello",null,1,null,"message",null,"same"]"#;
         let batch = [ONE, b"\n", THREE].concat();
         let refuse = |target: &str, ctx: &OperationContext, bytes: &[u8]| {
             assert!(matches!(
@@ -635,6 +636,11 @@ fn durable_admission_checks_the_stamped_pair_before_spending_the_key() {
                 shutdown,
                 wrong,
                 invalid,
+                positional,
+                br#"{"to":"a","body":"hello","summary":5}"#,
+                br#"{"to":"a","body":"hello","timestamp":-1}"#,
+                br#"{"to":"a","body":"hello","color":false}"#,
+                br#"{"to":"a","body":"hello","request_id":{}}"#,
                 &batch,
                 b"not JSON",
                 THREE,
@@ -658,8 +664,39 @@ fn durable_admission_checks_the_stamped_pair_before_spending_the_key() {
         assert_eq!(actual["body"], "shutdown_request");
         frame.commit().unwrap();
         assert!(reader.next("b", 0).unwrap().is_none());
+        check_peer_wire(kernel, path, &b, &reader);
         reader.release().unwrap();
     });
+}
+
+fn check_peer_wire(kernel: &Kernel, path: &str, writer: &OperationContext, reader: &Receiver<'_>) {
+    // Old three-field and full SudoCode encodings both have stable bytes.
+    let old = a2a::PeerEnvelope::from_bytes(OLD).unwrap();
+    assert!(old.delivery.is_steer());
+    assert_eq!(old.to_bytes(), OLD);
+    let full = concat!(
+        r#"{"delivery":"queue","from":"b","to":"a","body":"你好","summary":"s","#,
+        r#""timestamp":12,"color":"red","kind":"message","request_id":"q","send_id":"full"}"#,
+    );
+    let message = a2a::PeerEnvelope::from_bytes(full.as_bytes()).unwrap();
+    assert_eq!(message.delivery, a2a::PeerDeliveryMode::Queue);
+    assert_eq!(message.to_bytes(), full.as_bytes());
+    let projected = a2a::MailboxEnvelope::from_bytes(full.as_bytes()).unwrap();
+    assert_eq!(projected.body, message.body);
+    // Incoming bytes with an unknown extension must survive admission and
+    // replay verbatim, even though the typed projection omits that field.
+    let extended = full.replacen('{', " {\"extension\":true,", 1);
+    for _ in 0..2 {
+        let offset = kernel
+            .write_stream_once(path, writer, extended.as_bytes(), b"full")
+            .unwrap();
+        assert_eq!(offset, 1);
+    }
+    let frame = reader.next("b", 0).unwrap().unwrap();
+    assert_eq!(frame.data(), extended.as_bytes());
+    assert_eq!(a2a::PeerEnvelope::from_bytes(frame.data()), Some(message));
+    frame.commit().unwrap();
+    assert!(reader.next("b", 0).unwrap().is_none());
 }
 
 #[test]

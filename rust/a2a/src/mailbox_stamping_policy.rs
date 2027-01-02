@@ -41,19 +41,15 @@ use crate::addresses::{is_conversation_transcript_path, TRANSCRIPT_LEAF};
 /// supported consumer writes it.
 pub const MAILBOX_WRITE_SUFFIXES: &[&str] = &[TRANSCRIPT_LEAF];
 
-/// The canonical A2A mailbox message schema — the content format written to
-/// (and read from) any A2A message log. This is the SSOT for the
-/// envelope shape; every consumer (co-hosted sudocode agents, hydra, the
-/// kickoff client) serialises/parses through this one definition rather than
-/// hand-rolling the field names.
+/// Minimal three-field projection for existing readers and simple writers.
+/// Use [`crate::PeerEnvelope`] for the complete peer wire format. A projection
+/// discards extensions and must never be used to reissue a stored send.
 ///
-/// **Only `from` is enforced by the substrate.** [`maybe_stamp_chat_envelope`]
+/// [`maybe_stamp_chat_envelope`]
 /// overwrites `from` with the authenticated caller's `agent_id` at the kernel
 /// write hook, so a receiver sees who actually wrote the message, not who
-/// claimed to. `to` and `body` are the application convention (documented
-/// here) and are deliberately NOT policed by the kernel — a malformed or
-/// partial payload is forwarded untouched and the receiver decides. Parsing
-/// is therefore lenient (missing fields default to empty), and an empty
+/// claimed to. Durable peer admission separately validates the stamped
+/// pair and message. Here missing fields default to empty, and an empty
 /// `from` is omitted on the wire so a writer may send `{to, body}` and let
 /// the substrate stamp the sender.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

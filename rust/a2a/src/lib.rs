@@ -30,8 +30,10 @@
 //! only the daemon calls [`install_a2a_stamp_hook`].
 
 pub mod addresses;
+mod envelope;
 mod receiver;
 mod receiver_service;
+pub use envelope::{PeerDeliveryMode, PeerEnvelope};
 pub use receiver::{is_peer_message, migration, Receiver};
 pub use receiver_service::{
     ReceiveError, RemoteFrame, RemoteInbox, RemoteReceiver, RemoteWait, WaitCancellation,

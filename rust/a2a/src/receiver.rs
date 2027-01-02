@@ -6,41 +6,11 @@ use crate::addresses::{
     conversation_id, conversation_index, conversation_transcript_path, receiver_resource,
     valid_agent_segment,
 };
+use crate::PeerEnvelope;
 use kernel::kernel::stream_delivery::{ConsumerFrame, StreamLease};
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 
-use serde::Deserialize;
-
 pub mod migration;
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-enum DeliveryMode {
-    #[default]
-    Steer,
-    Queue,
-}
-
-/// A projection only. Keep the original wire bytes, including
-/// delivery intent, timestamps and optional fields, without reserialization.
-#[derive(Deserialize)]
-struct PeerEnvelope {
-    #[serde(flatten)]
-    message: crate::MailboxEnvelope,
-    #[serde(default)]
-    kind: String,
-    send_id: Option<String>,
-    #[serde(rename = "delivery", default)]
-    _delivery: DeliveryMode,
-    #[serde(rename = "timestamp", default)]
-    _timestamp: u64,
-    #[serde(rename = "summary")]
-    _summary: Option<String>,
-    #[serde(rename = "color")]
-    _color: Option<String>,
-    #[serde(rename = "request_id")]
-    _request_id: Option<String>,
-}
 
 /// Ordinary traffic between two distinct agents. Check the authenticated
 /// identity and the conversation binding separately. Only the empty legacy
@@ -55,14 +25,8 @@ pub fn is_peer_message(from: &str, to: &str, kind: &str, body: &str) -> bool {
 
 /// Admission, import and delivery share one definition of an ordinary frame.
 fn ordinary_envelope(bytes: &[u8]) -> Result<PeerEnvelope, &'static str> {
-    let env: PeerEnvelope =
-        serde_json::from_slice(bytes).map_err(|_| "expected one complete envelope per frame")?;
-    if !is_peer_message(
-        &env.message.from,
-        &env.message.to,
-        &env.kind,
-        &env.message.body,
-    ) {
+    let env = PeerEnvelope::from_bytes(bytes).ok_or("expected one complete envelope per frame")?;
+    if !is_peer_message(&env.from, &env.to, &env.kind, &env.body) {
         return Err("expected an ordinary peer message");
     }
     Ok(env)
@@ -84,8 +48,8 @@ pub(super) fn check_append(
         .request_id
         .ok_or("stream requires an idempotent append")?;
     let env = ordinary_envelope(append.data)?;
-    let sender = env.message.from.as_str();
-    if append.agent != Some(sender) || conversation_id(sender, &env.message.to) != cid {
+    let sender = env.from.as_str();
+    if append.agent != Some(sender) || conversation_id(sender, &env.to) != cid {
         return Err("peer identities do not match this transcript");
     }
     if env
@@ -106,9 +70,9 @@ pub(super) fn ordinary_record(
     let env = ordinary_envelope(bytes)?;
     let writer = actors
         .iter()
-        .position(|actor| *actor == env.message.from)
+        .position(|actor| *actor == env.from)
         .ok_or("unexpected sender")?;
-    if env.message.to != actors[1 - writer] {
+    if env.to != actors[1 - writer] {
         return Err("not an ordinary message for this pair");
     }
     Ok((writer, env.send_id.filter(|id| !id.is_empty())))
