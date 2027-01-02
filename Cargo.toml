@@ -227,6 +227,11 @@ opt-level = "s"
 [profile.release.package.transport]
 opt-level = "s"
 
+# Keep the mailbox service and its wire codecs small in the release daemon.
+# Storage, transport and consensus retain their own optimization settings.
+[profile.release.package.a2a]
+opt-level = "z"
+
 # Size-optimize the Nexus Raft integration linked into the release daemons.
 # The registry's consensus engine is a separate package.
 [profile.release.package."raft@0.1.0"]
