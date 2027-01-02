@@ -47,13 +47,16 @@ pub const MAILBOX_STREAM_CAPACITY: usize = 65_536;
 /// (`--cluster-init-mount /agents=<zone>`) must agree on.
 pub const A2A_INBOX_BASE: &str = "/agents";
 
+const GENERATION_PREFIX: &str = "generation-";
+
 /// Where the agent `agent_name` keeps what it writes: in the home zone of its
 /// node, one directory per generation of the name's node binding. A name that
-/// moves starts a new directory, and the one it left takes no more writes.
+/// moves starts a new directory, and the one it left takes no more writes. The
+/// directory says what its number counts, for a reader who knows only the path.
 #[must_use]
 pub fn agent_home_path(node_id: u64, agent_name: &str, generation: u64) -> String {
     format!(
-        "{}{A2A_INBOX_BASE}/{agent_name}/{generation}",
+        "{}{A2A_INBOX_BASE}/{agent_name}/{GENERATION_PREFIX}{generation}",
         contracts::home_path(node_id)
     )
 }
@@ -82,7 +85,7 @@ pub fn agent_home_of(zone_path: &str) -> Option<AgentHome<'_>> {
         Some(_) => {}
     }
     let home = segments.next().and_then(|agent_name| {
-        let written = segments.next()?;
+        let written = segments.next()?.strip_prefix(GENERATION_PREFIX)?;
         let generation: u64 = written.parse().ok()?;
         (generation.to_string() == written).then_some(AgentHome::Of {
             agent_name,
@@ -351,19 +354,22 @@ mod tests {
             generation: 2,
         });
         assert_eq!(agent_home_of(stored), bob);
-        assert_eq!(agent_home_of("/agents/bob/2/conversations/x"), bob);
+        assert_eq!(
+            agent_home_of("/agents/bob/generation-2/conversations/x"),
+            bob
+        );
         // Another spelling of the same place is the same place.
-        assert_eq!(agent_home_of("//agents/./bob//2/"), bob);
+        assert_eq!(agent_home_of("//agents/./bob//generation-2/"), bob);
         for shared in [
             "/",
             "/agents",
             "/agents/bob",
-            "/agents/bob/02",
-            "/agents/bob/x",
+            "/agents/bob/generation-02",
+            "/agents/bob/2",
         ] {
             assert_eq!(agent_home_of(shared), Some(AgentHome::Shared), "{shared}");
         }
-        for outside in ["/notes.txt", "/agentsfoo/bob/2"] {
+        for outside in ["/notes.txt", "/agentsfoo/bob/generation-2"] {
             assert_eq!(agent_home_of(outside), None, "{outside}");
         }
     }

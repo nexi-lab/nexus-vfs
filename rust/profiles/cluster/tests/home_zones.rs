@@ -1261,8 +1261,8 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
     }
     refused(&mut bob_elsewhere, &own, "takes writes to its home zone").await;
     for (client, path, why) in [
-        (&mut bob_elsewhere, log(&founder, 1), "writes at node"),
-        (&mut bob, log(&second, 2), "in generation 1"),
+        (&mut bob_elsewhere, log(&founder, 1), "writes through node"),
+        (&mut bob, log(&second, 2), "/agents/bob/generation-1"),
         (
             &mut bob,
             format!("{}/agents/stray", contracts::home_path(second.id())),
@@ -1303,7 +1303,7 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    refused(&mut bob_left, &own, "in generation 2").await;
+    refused(&mut bob_left, &own, "/agents/bob/generation-2").await;
     let kept = frames(&mut reader, &own).await.expect("the log bob left");
     assert_eq!(kept.first().map(Vec::as_slice), Some(first));
 
@@ -1314,5 +1314,5 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
         bob_back.create_stream(&log(&second, 3), "").await
     })
     .await;
-    refused(&mut bob_back, &own, "in generation 3").await;
+    refused(&mut bob_back, &own, "/agents/bob/generation-3").await;
 }

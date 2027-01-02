@@ -60,10 +60,14 @@ impl AgentHomeWrites {
                 Ok(())
             }
             Some(bound) => refused(format!(
-                "the agent {agent_name} writes at node {} in generation {}",
-                bound.node_id, bound.generation
+                "the agent {agent_name} writes through node {} under {}",
+                bound.node_id,
+                a2a::agent_home_path(bound.node_id, agent_name, bound.generation)
             )),
-            None => refused(format!("the agent {agent_name} is bound to no node")),
+            None => refused(format!(
+                "the agent {agent_name} is bound to no node; run `auth bind-agent \
+                 --subject-id {agent_name}` on the node it runs on"
+            )),
         }
     }
 }
