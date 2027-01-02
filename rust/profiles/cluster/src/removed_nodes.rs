@@ -61,7 +61,10 @@ impl RemovedNodes {
             if !node.is_leader() {
                 continue;
             }
-            for &member in removed.iter().filter(|id| node.is_replication_member(**id)) {
+            let members = removed
+                .iter()
+                .filter(|id| **id != self.zm.node_id() && node.is_replication_member(**id));
+            for &member in members {
                 match tokio::time::timeout(DROP_WAIT, node.remove_member(member)).await {
                     Ok(Ok(_)) => tracing::info!(%zone, member, "dropped a removed node"),
                     Ok(Err(error)) => {
