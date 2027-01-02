@@ -96,6 +96,10 @@ async fn auth_mint_agent_just_works_on_a_joiner_via_the_founder() {
         .wait_for_log(&zone_registered, BUDGET)
         .await
         .expect("the enrolled joiner joins sharedzone over mTLS");
+    joiner
+        .wait_for_log("VFS data plane ready", BUDGET)
+        .await
+        .expect("the joiner serves requests");
 
     // Precondition for the whole point of this test: the joiner has the CA cert
     // but NOT the CA private key, so it cannot sign an agent cert locally.

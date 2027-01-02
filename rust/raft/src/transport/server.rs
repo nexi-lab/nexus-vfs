@@ -2724,7 +2724,10 @@ impl ZoneApiService for ZoneApiServiceImpl {
             .and_then(|slot| slot.read().as_ref().cloned());
         let outcome = match admin {
             Some(admin) => admin.bind(caller_cert_der, &req.agent_name).await,
-            None => Err("this node has no agent identity plane (auth-off)".to_string()),
+            None => Err(
+                "this node is still starting, or runs without TLS and has no agent names"
+                    .to_string(),
+            ),
         };
         Ok(Response::new(match outcome {
             Ok(bound) => BindAgentNodeResponse {
