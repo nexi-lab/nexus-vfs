@@ -266,6 +266,25 @@ where Linux measured 5,264 bytes less than on `5d8f09b50`. The candidate source
 is `5e657da6a` ([run 51843576781](https://github.com/nexi-lab/nexus-vfs/actions/runs/51843576781)).
 Caps are fixed at 103% of these observations, rounded up to 64 KiB. The
 workflow limits above remain the SSOT.
+
+### Growth since the Vault use service
+
+What has merged since the Vault use candidate, the home zones and the placement
+of agents among it, added 332–539 KB (2.2–2.4%) and left 149,552–174,544 bytes
+(0.7–1.1%) under the caps. All four are refreshed and replace those of the
+section above.
+
+| Target | Vault use candidate bytes | Measured bytes | Increase | Refreshed cap bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64 | 18,491,048 | 18,897,072 | 406,024 | 19,464,192 |
+| macOS ARM64 | 14,960,080 | 15,291,952 | 331,872 | 15,794,176 |
+| macOS x86_64 | 16,905,032 | 17,283,024 | 377,992 | 17,825,792 |
+| Windows x86_64 | 22,503,936 | 23,042,560 | 538,624 | 23,789,568 |
+
+The measured tree is `2fd1a580f` ([run 53305557479](https://github.com/nexi-lab/nexus-vfs/actions/runs/53305557479)).
+Caps are fixed at 103% of these observations, rounded up to 64 KiB. The
+workflow limits above remain the SSOT.
+
 ## Adding a new dependency
 
 Add it to **`profiles/cluster/Cargo.toml`** only. It flows to every binary
