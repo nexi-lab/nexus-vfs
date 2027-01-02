@@ -204,6 +204,34 @@ async fn auth_mint_agent_just_works_on_a_joiner_via_the_founder() {
     let (renewed, _, err) = cli(&mint_env, &rotate);
     assert!(renewed, "its own node rotates the credential: {err}");
 
+    // ── 6. MOVE — run on the destination, it binds the name there. The old
+    //       node can no longer rotate the credential; the new one can.
+    let bind = ["auth", "bind-agent", "--subject-id", agent];
+    let (moved, out, err) = cli(&founder_env, &bind);
+    assert!(moved, "the founder takes the name over explicitly: {err}");
+    assert!(out.contains("generation 2"), "{out}");
+    let (again, out, err) = cli(&founder_env, &bind);
+    assert!(again && out.contains("generation 2"), "{out}{err}");
+    let (stale, _, refusal) = cli(&mint_env, &rotate);
+    assert!(!stale && refusal.contains("belongs to node"), "{refusal}");
+    let (issued, _, err) = cli(&founder_env, &rotate);
+    assert!(issued, "the new node issues its own credential: {err}");
+
+    // A learner's daemon serves the move as well: the write goes to the leader.
+    let joiner_daemon = vec![
+        ("NEXUS_DATA_DIR", jdata.as_str()),
+        ("NEXUS_IDENTITY_DIR", jid.as_str()),
+        ("NEXUS_ADVERTISE_ADDR", jadv.as_str()),
+    ];
+    let (back, out, err) = cli(&joiner_daemon, &bind);
+    assert!(back && out.contains("generation 3"), "{out}{err}");
+    let unknown = ["auth", "bind-agent", "--subject-id", "nobody"];
+    let (bound, _, refusal) = cli(&joiner_daemon, &unknown);
+    assert!(
+        !bound && refusal.contains("no agent of this name"),
+        "{refusal}"
+    );
+
     drop(joiner);
     drop(founder);
 }

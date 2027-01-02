@@ -244,7 +244,7 @@ pub fn commit_agent_intent(
     claim_agent_node(store, &candidate.binding.agent_name, node_id).map_err(
         |error| match error {
             AgentNodeError::OtherNode(_) => IssuanceError::NotAuthorized,
-            AgentNodeError::Unbound => {
+            AgentNodeError::Unbound | AgentNodeError::NotIssued => {
                 IssuanceError::Conflict(IssuanceConflict::LegacyNameOccupied)
             }
             AgentNodeError::Store(error) => unknown(error),

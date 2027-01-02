@@ -140,3 +140,42 @@ fn the_highest_generation_is_the_binding() {
     assert!(agent_node(&store, "bob").is_err());
     assert!(claim_agent_node(&store, "bob", 1).is_err());
 }
+
+#[test]
+fn binding_moves_an_issued_name_and_repeating_it_changes_nothing() {
+    let store = memory();
+    assert!(matches!(
+        bind_agent_node(&store, "bob", 1),
+        Err(AgentNodeError::NotIssued)
+    ));
+    assert!(store.list().unwrap().is_empty());
+
+    mint_agent_authz(&store, record("bob"), 1, false).unwrap();
+    for (node_id, generation) in [(1, 1), (2, 2), (2, 2), (1, 3)] {
+        assert_eq!(
+            bind_agent_node(&store, "bob", node_id).unwrap(),
+            AgentNode {
+                node_id,
+                generation
+            }
+        );
+    }
+    assert!(mint_agent_authz(&store, record("bob"), 2, true).is_err());
+    mint_agent_authz(&store, record("bob"), 1, true).unwrap();
+}
+
+#[test]
+fn binding_gives_an_unbound_name_its_first_node() {
+    let store = memory();
+    store
+        .put(&agent_store_key("bob"), &record("bob").encode().unwrap())
+        .unwrap();
+    assert_eq!(
+        bind_agent_node(&store, "bob", 4).unwrap(),
+        AgentNode {
+            node_id: 4,
+            generation: 1
+        }
+    );
+    mint_agent_authz(&store, record("bob"), 4, true).unwrap();
+}

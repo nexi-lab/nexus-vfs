@@ -167,6 +167,7 @@ pub mod transport;
 // / pipe backends live in `kernel::core::stream::wal` / `kernel::core::pipe::wal`
 // — kernel primitives that compose whatever distributed `MetaStore` impl
 // the coordinator DI's (typically `ZoneMetaStore` below).
+pub mod agent_node_admin;
 #[cfg(all(feature = "grpc", has_protos))]
 pub mod auth_key_store;
 #[cfg(all(feature = "grpc", has_protos))]

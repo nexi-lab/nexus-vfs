@@ -681,6 +681,12 @@ enum AuthCmd {
         #[arg(long, conflicts_with_all = ["key", "key_hash"])]
         agent: Option<String>,
     },
+    /// Make this node the one an issued agent name belongs to. Moves the name if
+    /// another node had it. Goes through this node's running daemon.
+    BindAgent {
+        #[arg(long)]
+        subject_id: String,
+    },
     /// List every credential: hash, subject, zones, expiry.
     List,
 }
@@ -3461,6 +3467,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         // only TLS carries, so a `--no-tls` daemon leaves the slot empty and
         // both RPCs return success=false.
         if !common.no_tls {
+            *zm.agent_node_admin_slot().write() = Some(Arc::new(DaemonAgentNodeAdmin {
+                store: Arc::clone(&store),
+                peer_verifier: Arc::clone(&fca_verifier_slot),
+            }));
             if let Some(secret) = api_key_secret.as_deref() {
                 let minter: Arc<dyn nexus_raft::key_minter::KeyMinter> =
                     Arc::new(DaemonKeyMinter {
@@ -5943,6 +5953,36 @@ impl nexus_raft::session_mint_admin::SessionMintAdmin for DaemonSessionMintAdmin
     }
 }
 
+/// Daemon-side [`nexus_raft::agent_node_admin::AgentNodeAdmin`]: the caller's
+/// Node certificate says where the name goes, and `auth` owns the record.
+struct DaemonAgentNodeAdmin {
+    store: Arc<dyn kernel::hal::auth_key_store::AuthKeyStore>,
+    peer_verifier: transport::grpc::ForeignCaVerifierSlot,
+}
+
+#[tonic::async_trait]
+impl nexus_raft::agent_node_admin::AgentNodeAdmin for DaemonAgentNodeAdmin {
+    async fn bind(
+        &self,
+        caller_cert_der: Option<Vec<u8>>,
+        agent_name: &str,
+    ) -> std::result::Result<nexus_raft::agent_node_admin::BoundAgent, String> {
+        let node = gate_node_caller(caller_cert_der, &self.peer_verifier, "BindAgentNode")?;
+        let bound = auth::bind_agent_node(&self.store, agent_name, node.node_id)
+            .map_err(|e| format!("agent {agent_name}: {e}"))?;
+        tracing::info!(
+            agent_name,
+            node_id = bound.node_id,
+            generation = bound.generation,
+            "bound an agent name to a node"
+        );
+        Ok(nexus_raft::agent_node_admin::BoundAgent {
+            node_id: bound.node_id,
+            generation: bound.generation,
+        })
+    }
+}
+
 /// Gate a control-plane mint RPC to a cluster NODE caller: the mTLS client leaf
 /// must parse to a node identity. Minting a credential (agent cert or sk- key)
 /// is a node/admin operation, so a bare agent cert — a pure identity — must
@@ -6633,6 +6673,7 @@ async fn sk_via_daemon(common: &CommonArgs, action: &AuthCmd) -> Result<DaemonOu
                 Err(e) => Ok(DaemonOutcome::Unreachable(format!("{endpoint}: {e}"))),
             }
         }
+        AuthCmd::BindAgent { .. } => anyhow::bail!("an agent name is no sk- key"),
         AuthCmd::List => {
             match nexus_raft::transport::call_list_keys_rpc(&endpoint, Some(tls), 15).await {
                 Ok(Ok(records)) => {
@@ -6646,7 +6687,25 @@ async fn sk_via_daemon(common: &CommonArgs, action: &AuthCmd) -> Result<DaemonOu
     }
 }
 
+/// `auth bind-agent`: this node's own certificate names the destination.
+async fn bind_agent(common: &CommonArgs, agent_name: &str) -> Result<()> {
+    let (endpoint, tls) = local_daemon_target(common)?;
+    let bound =
+        nexus_raft::transport::call_bind_agent_node_rpc(&endpoint, agent_name, Some(tls), 15)
+            .await
+            .with_context(|| format!("ask the local daemon at {endpoint}"))?
+            .map_err(|refusal| anyhow::anyhow!("{endpoint} refused BindAgentNode: {refusal}"))?;
+    println!(
+        "agent {agent_name} belongs to node {} (generation {})",
+        bound.node_id, bound.generation
+    );
+    Ok(())
+}
+
 async fn run_auth(common: CommonArgs, action: AuthCmd) -> Result<()> {
+    if let AuthCmd::BindAgent { subject_id } = &action {
+        return bind_agent(&common, subject_id).await;
+    }
     #[cfg(feature = "experimental-managed-agent-csr")]
     let action = match action {
         AuthCmd::Csr { action } => return csr_cli::run(common, action).await,
@@ -7049,6 +7108,7 @@ fn run_auth_action(
             }
             Ok(())
         }
+        AuthCmd::BindAgent { .. } => anyhow::bail!("binding an agent needs the running daemon"),
         AuthCmd::List => {
             let records = store.list().map_err(|e| anyhow::anyhow!("list: {e}"))?;
             print_key_records(records);

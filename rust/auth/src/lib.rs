@@ -70,7 +70,7 @@ pub mod provider;
 pub mod record;
 pub mod slot_store;
 
-pub use agent_node::{agent_node, claim_agent_node, AgentNode, AgentNodeError};
+pub use agent_node::{agent_node, bind_agent_node, claim_agent_node, AgentNode, AgentNodeError};
 pub use mint::{
     agent_store_key, mint_agent_authz, mint_key, revoke_key, revoke_key_hash, MintedKey,
 };

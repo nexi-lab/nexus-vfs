@@ -34,6 +34,7 @@ pub enum AgentNodeError {
     OtherNode(AgentNode),
     /// The name was issued without a record of its node.
     Unbound,
+    NotIssued,
     Store(AuthKeyStoreError),
 }
 
@@ -46,6 +47,7 @@ impl fmt::Display for AgentNodeError {
                 bound.node_id, bound.generation
             ),
             Self::Unbound => f.write_str("this agent name is issued but bound to no node"),
+            Self::NotIssued => f.write_str("no agent of this name is issued"),
             Self::Store(error) => error.fmt(f),
         }
     }
@@ -95,47 +97,91 @@ pub fn agent_node(
     latest(&|key| store.get(key), name)
 }
 
-/// Bind `name` to `node_id` unless it is bound already. The bound node may
-/// claim again; every other node is refused.
+/// Create one generation, or learn who created it first.
+fn insert(
+    store: &Arc<dyn AuthKeyStore>,
+    name: &str,
+    bound: AgentNode,
+) -> Result<AgentNode, AgentNodeError> {
+    let row = serde_json::to_vec(&Row {
+        version: 1,
+        node_id: bound.node_id,
+    })
+    .map_err(|error| AuthKeyStoreError::Backend(format!("encode agent node: {error}")))?;
+    store.put_if_absent_atomic(&key(name, bound.generation), &row)?;
+    match latest(&|key| store.get_linearizable(key), name)? {
+        Some(found) if found.node_id == bound.node_id => Ok(found),
+        Some(found) => Err(AgentNodeError::OtherNode(found)),
+        None => Err(
+            AuthKeyStoreError::Backend("agent node not observed after its insert".into()).into(),
+        ),
+    }
+}
+
+/// The binding at a consensus read, and whether the name is issued at all.
+/// A managed claim without a row yet is bound to the node it was issued to.
+fn resolve(
+    store: &Arc<dyn AuthKeyStore>,
+    name: &str,
+) -> Result<(Option<AgentNode>, bool), AgentNodeError> {
+    if let Some(bound) = latest(&|key| store.get_linearizable(key), name)? {
+        return Ok((Some(bound), true));
+    }
+    let Some(claim) = store.get_linearizable(&agent_store_key(name))? else {
+        return Ok((None, false));
+    };
+    let bound = agent_issuance::issuing_node(&claim).map(|node_id| AgentNode {
+        node_id,
+        generation: 1,
+    });
+    Ok((bound, true))
+}
+
+/// Bind a new `name` to `node_id`. The bound node may claim again; every other
+/// node is refused.
 pub fn claim_agent_node(
     store: &Arc<dyn AuthKeyStore>,
     name: &str,
     node_id: u64,
 ) -> Result<AgentNode, AgentNodeError> {
-    let read = |key: &str| store.get_linearizable(key);
-    let accept = |bound: AgentNode| {
-        if bound.node_id == node_id {
-            Ok(bound)
-        } else {
-            Err(AgentNodeError::OtherNode(bound))
-        }
+    match resolve(store, name)? {
+        (Some(bound), _) if bound.node_id != node_id => Err(AgentNodeError::OtherNode(bound)),
+        (Some(bound), _) => insert(store, name, bound),
+        (None, true) => Err(AgentNodeError::Unbound),
+        (None, false) => insert(
+            store,
+            name,
+            AgentNode {
+                node_id,
+                generation: 1,
+            },
+        ),
+    }
+}
+
+/// Bind an issued `name` to `node_id`, whichever node had it before.
+pub fn bind_agent_node(
+    store: &Arc<dyn AuthKeyStore>,
+    name: &str,
+    node_id: u64,
+) -> Result<AgentNode, AgentNodeError> {
+    let (bound, issued) = resolve(store, name)?;
+    if !issued {
+        return Err(AgentNodeError::NotIssued);
+    }
+    let generation = match bound {
+        Some(bound) if bound.node_id == node_id => return insert(store, name, bound),
+        Some(bound) => insert(store, name, bound)?.generation + 1,
+        None => 1,
     };
-    if let Some(bound) = latest(&read, name)? {
-        return accept(bound);
-    }
-    if let Some(issued) = read(&agent_store_key(name))? {
-        match agent_issuance::issuing_node(&issued) {
-            Some(issuer) if issuer == node_id => {}
-            Some(issuer) => {
-                return Err(AgentNodeError::OtherNode(AgentNode {
-                    node_id: issuer,
-                    generation: 1,
-                }))
-            }
-            None => return Err(AgentNodeError::Unbound),
-        }
-    }
-    let row = serde_json::to_vec(&Row {
-        version: 1,
-        node_id,
-    })
-    .map_err(|error| AuthKeyStoreError::Backend(format!("encode agent node: {error}")))?;
-    store.put_if_absent_atomic(&key(name, 1), &row)?;
-    // Whoever won the insert, the stored row decides.
-    latest(&read, name)?
-        .ok_or_else(|| AuthKeyStoreError::Backend("agent node not observed after claim".into()))
-        .map_err(AgentNodeError::from)
-        .and_then(accept)
+    insert(
+        store,
+        name,
+        AgentNode {
+            node_id,
+            generation,
+        },
+    )
 }
 
 #[cfg(test)]
