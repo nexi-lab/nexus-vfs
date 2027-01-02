@@ -329,7 +329,7 @@ impl Kernel {
     }
 
     #[inline]
-    fn with_permission_provider(
+    pub(super) fn with_permission_provider(
         &self,
         path: &str,
         ctx: &OperationContext,

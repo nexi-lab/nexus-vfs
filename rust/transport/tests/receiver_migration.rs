@@ -771,6 +771,69 @@ fn detached_receipt_commits_only_its_original_read_across_tail_growth_and_handof
 }
 
 #[test]
+fn receiver_requires_write_on_its_own_seat_even_after_reading_a_frame() {
+    use kernel::vfs_router::RouteResult;
+    use kernel::{Permission, PermissionProvider};
+
+    struct SeatPolicy {
+        writable: bool,
+    }
+    impl PermissionProvider for SeatPolicy {
+        fn check(
+            &self,
+            path: &str,
+            route: Option<&RouteResult>,
+            permission: Permission,
+            ctx: &OperationContext,
+        ) -> Result<(), KernelError> {
+            if permission == Permission::Write {
+                assert_eq!(ctx.agent_id.as_deref(), Some("a"));
+                assert_eq!(route.unwrap().zone_id, "root");
+                assert_eq!(path, a2a::receiver_resource("a"));
+                if !self.writable {
+                    return Err(KernelError::PermissionDenied("seat write revoked".into()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn denied<T>(result: Result<T, KernelError>) {
+        let Err(KernelError::PermissionDenied(reason)) = result else {
+            panic!("expected the seat write policy to refuse the operation");
+        };
+        assert_eq!(reason, "seat write revoked");
+    }
+
+    with_wal(|kernel, path| {
+        let (a, b) = (actor("a"), actor("b"));
+        kernel.write_stream_once(path, &b, ONE, b"same").unwrap();
+        let allow_seat = |writable| {
+            kernel.set_permission_provider(Arc::new(Box::new(SeatPolicy { writable })));
+        };
+        allow_seat(false);
+        denied(Receiver::claim(kernel, &a, 60));
+        allow_seat(true);
+        let reader = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let frame = reader.next("b", 0).unwrap().unwrap();
+        assert_eq!((frame.offset(), frame.data()), (0, ONE));
+        allow_seat(false);
+        denied(reader.renew(60));
+        denied(reader.next("b", 0));
+        denied(frame.commit());
+        assert!(reader.release().unwrap());
+
+        allow_seat(true);
+        let replacement = Receiver::claim(kernel, &a, 60).unwrap().unwrap();
+        let pending = replacement.next("b", 0).unwrap().unwrap();
+        assert_eq!((pending.offset(), pending.data()), (0, ONE));
+        pending.commit().unwrap();
+        assert!(replacement.next("b", 0).unwrap().is_none());
+        assert!(replacement.release().unwrap());
+    });
+}
+
+#[test]
 fn frozen_capture_requires_both_readers_and_the_exact_original_tail() {
     use kernel::vfs_router::RouteResult;
     use kernel::{Permission, PermissionProvider};

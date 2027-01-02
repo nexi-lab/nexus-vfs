@@ -234,7 +234,12 @@ impl Kernel {
             .try_route(path, &ctx.zone_id)
             .map_err(|e| KernelError::from_metastore(&e, e.to_string()))?
             .ok_or_else(|| KernelError::NotCommitted("consumer resource is not mounted".into()))?;
-        self.check_permission_with_route(path, Some(&route), Permission::Read, ctx)?;
+        // The lease and cursor mutate the consumer's authority, never the
+        // source log. Check both rights on one route and one policy snapshot.
+        self.with_permission_provider(path, ctx, |provider| {
+            provider.check(path, Some(&route), Permission::Read, ctx)?;
+            provider.check(path, Some(&route), Permission::Write, ctx)
+        })?;
         let (backend, key) = self.advisory_lock_target(path, &ctx.zone_id, Some(&route))?;
         Ok(LeaseTarget {
             backend,

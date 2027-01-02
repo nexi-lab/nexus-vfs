@@ -290,8 +290,10 @@ cannot advance the cursor. A consumer behind retention needs recovery. The
 kernel never skips missing history. A timeout does not establish ownership.
 
 A claim normalizes the named resource before routing and permission checks.
-Before renewing, reading or committing, the kernel checks the authenticated
-principal and read access to that resource again. It requires the original
+The consumer must be able to read and write its own lease resource. It
+only needs read access to the source transcript. Before renewing, reading
+or committing, the kernel rechecks the principal and both resource rights
+against one captured route and permission provider. It requires the original
 zone, routed lock key and underlying lock table. A new coordinator wrapper
 over the same table is valid. Changing the mount to another subtree or
 replacing the table invalidates the handle. A release always targets the
