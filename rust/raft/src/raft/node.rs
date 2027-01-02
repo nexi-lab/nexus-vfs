@@ -2238,6 +2238,12 @@ impl<S: StateMachine + 'static> ZoneConsensus<S> {
             .await
     }
 
+    /// Drop `node_id`, voter or learner, from this group. Leader only.
+    pub async fn remove_member(&self, node_id: u64) -> Result<ConfState> {
+        self.propose_conf_change(ConfChangeType::RemoveNode, node_id, Vec::new())
+            .await
+    }
+
     /// Propose a configuration change that was decided from `view`, a read
     /// of this replica's [`Self::membership`].
     ///

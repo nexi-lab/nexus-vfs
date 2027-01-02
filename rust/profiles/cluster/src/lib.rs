@@ -46,6 +46,7 @@ mod file_zone;
 mod founder_mounts;
 mod home_zones;
 mod mount_recovery;
+mod removed_nodes;
 mod replica_recovery;
 mod zone_inspection;
 use founder_mounts::{
@@ -985,6 +986,19 @@ enum Cmd {
         #[arg(long)]
         target: u64,
     },
+    /// Take a machine out of the cluster for good: a lost or stolen one, or one
+    /// that is retired. Run on any other member, through its running daemon.
+    ///
+    /// Every member refuses the machine's certificate as soon as it has heard,
+    /// and each zone's leader drops it from the zone. A zone that needs the
+    /// machine's vote for a majority keeps waiting for it. There is no undo: a
+    /// machine that returns enrolls again, as a new node.
+    RemoveNode {
+        /// The machine's node id, from `GetClusterInfo` or its home path
+        /// `/home/<node id>`.
+        #[arg(long)]
+        node_id: u64,
+    },
     /// Run a loopback-only daemon: a trusted local backend.
     ///
     /// Shorthand for `--bind-addr 127.0.0.1:<port> --no-tls`. Binding
@@ -1530,6 +1544,7 @@ where
                     zone_id,
                     target,
                 }) => run_remove_voter(&peer_addr, &zone_id, target).await,
+                Some(Cmd::RemoveNode { node_id }) => remove_node(&args.common, node_id).await,
                 Some(Cmd::EnrollToken {}) => run_enroll_token(&args.common),
                 Some(Cmd::EndorseEnrollmentHandoff(approval)) => {
                     approval.run(&args.common.data_dir, std::io::stdin().lock())
@@ -3417,6 +3432,8 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         home.settle_own().await;
     }
 
+    let mut removed_nodes = None;
+
     // Auth-key store (Control-Plane HAL §3.B.3) + the cache eviction that
     // makes a revocation take effect without waiting out a TTL.
     //
@@ -3459,6 +3476,19 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
             cred_zone.runtime_handle(),
         );
         kernel.set_auth_key_store(Arc::clone(&store));
+
+        if !common.no_tls {
+            let removed = removed_nodes::RemovedNodes::new(
+                Arc::clone(&zm),
+                nexus_raft::removed_node_store::RemovedNodeStore::new(
+                    consensus.clone(),
+                    cred_zone.runtime_handle(),
+                ),
+            );
+            // Before this node serves anyone.
+            removed.pass().await;
+            removed_nodes = Some(removed);
+        }
 
         // Arm the sk- MintKey/RevokeKey RPC on every TLS node that holds the
         // plane's secret: the CLI dials the LOCAL daemon and the store write
@@ -4031,6 +4061,7 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     });
 
     let home_zones_handle = home_zones.map(|home| tokio::spawn(home.run()));
+    let removed_nodes_handle = removed_nodes.map(|removed| tokio::spawn(removed.run()));
 
     // R12 runtime self-heal: re-run the deletion purge on a timer. The
     // boot sweep only sees the LOCAL control-zone replica; a node whose
@@ -4064,7 +4095,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
     if let Some(handle) = renewal_handle {
         handle.abort();
     }
-    if let Some(handle) = home_zones_handle {
+    for handle in [home_zones_handle, removed_nodes_handle]
+        .into_iter()
+        .flatten()
+    {
         handle.abort();
     }
 
@@ -5999,8 +6033,16 @@ fn gate_node_caller(
     let verifier = verifier
         .get()
         .ok_or_else(|| format!("{op} node-only authority is not ready"))?;
-    nexus_raft::transport::current_local_node_certificate(&der, verifier.cluster_ca_der())
-        .map_err(|e| format!("{op} is a node-only operation: {e}"))
+    let node =
+        nexus_raft::transport::current_local_node_certificate(&der, verifier.cluster_ca_der())
+            .map_err(|e| format!("{op} is a node-only operation: {e}"))?;
+    if verifier.is_removed_node(node.node_id) {
+        return Err(format!(
+            "{op}: node {} was removed from the cluster",
+            node.node_id
+        ));
+    }
+    Ok(node)
 }
 
 /// Validate + build an `sk-` (user/service) auth record from the raw mint
@@ -6686,6 +6728,19 @@ async fn sk_via_daemon(common: &CommonArgs, action: &AuthCmd) -> Result<DaemonOu
             }
         }
     }
+}
+
+/// `remove-node`: ask this machine's running daemon, which records it.
+async fn remove_node(common: &CommonArgs, node_id: u64) -> Result<()> {
+    let (endpoint, tls) = local_daemon_target(common)?;
+    let was_member = nexus_raft::transport::call_remove_node_rpc(&endpoint, node_id, Some(tls), 15)
+        .await
+        .with_context(|| format!("ask the local daemon at {endpoint}"))?;
+    println!("node {node_id} is removed from the cluster");
+    if !was_member {
+        eprintln!("note: {node_id} was no member of this cluster at this time; check the id");
+    }
+    Ok(())
 }
 
 /// `auth bind-agent`: this node's own certificate names the destination.

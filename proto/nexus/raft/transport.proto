@@ -283,6 +283,12 @@ service ZoneApiService {
   rpc DenySessionMinter(DenySessionMinterRequest) returns (DenySessionMinterResponse);
   rpc ListSessionMinters(ListSessionMintersRequest) returns (ListSessionMintersResponse);
 
+  // RemoveNode takes a Node out of the cluster for good: every member refuses
+  // its certificate once its control-zone replica has the record, and each
+  // zone's leader drops it from the zone. NODE-gated, and not for the caller
+  // itself. A machine that returns enrolls as a new Node.
+  rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse);
+
   // BindAgentNode makes the calling Node the one an issued agent name belongs
   // to, which moves the name if another Node had it. The Node is the one the
   // caller's certificate names; the request cannot name one. NODE-gated, served
@@ -831,6 +837,15 @@ message ListSessionMintersResponse {
   bool success = 1;
   optional string error = 2;
   repeated string agent_ids = 3;
+}
+
+message RemoveNodeRequest {
+  uint64 node_id = 1;
+}
+
+message RemoveNodeResponse {
+  // Whether the Node was a member of the control zone when it was removed.
+  bool was_member = 1;
 }
 
 message BindAgentNodeRequest {

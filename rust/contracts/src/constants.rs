@@ -117,6 +117,10 @@ pub const CONTROL_NS_ZONE_REGISTRY: &str = "zone-registry";
 /// crates" guideline at the top of this file — same trade-off as
 /// `CONTROL_NS_ZONE_OPS`/`CONTROL_NS_ZONE_REGISTRY`.
 pub const CONTROL_NS_MEMBER_ADDRESS: &str = "member-address";
+/// Every node taken out of the cluster, keyed by its decimal node id
+/// (`raft::removed_node_store`). Single-crate owner, admitted as
+/// `CONTROL_NS_MEMBER_ADDRESS` is.
+pub const CONTROL_NS_REMOVED_NODE: &str = "removed-node";
 
 /// Zone IDs that can never be deleted — the replicated-control substrate
 /// itself. Deletion guards (`ZoneManager::remove_zone`, the registry's

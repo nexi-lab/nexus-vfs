@@ -379,7 +379,8 @@ fn request_peer(
             extensions,
             v.cluster_ca_der(),
             &v.foreign_anchors(),
-        ),
+        )
+        .filter(|peer| !peer.node_id.is_some_and(|id| v.is_removed_node(id))),
         None => peer_identity::from_extensions(extensions),
     }
 }
