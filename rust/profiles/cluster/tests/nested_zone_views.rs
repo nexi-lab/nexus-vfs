@@ -62,7 +62,20 @@ in_each_store_format!(
     hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts,
     attaching_a_disk_at_a_cross_zone_mount_reaches_the_declared_backend,
     a_log_in_a_home_zone_is_found_once_the_zone_is_mounted,
+    a_home_log_keeps_its_offsets_when_its_inode_is_recreated,
+    first_contact_wakes_a_replica_after_its_last_empty_read,
 );
+
+fn home_kernel(manager: &Arc<ZoneManager>, addr: &str, dir: &Path) -> Arc<Kernel> {
+    let kernel = build_kernel(manager, addr);
+    // As in the daemon, where the zones mounted below the root use its storage.
+    let disk = backends::storage::path_local::PathLocalBackend::new(&dir.join("files"), false);
+    let root_key = kernel::core::vfs_router::canonicalize_mount_path("/", "root");
+    let router = kernel.vfs_router_arc();
+    router.add_mount("/", "root", Some(Arc::new(disk.unwrap())), false);
+    router.install_metastore(&root_key, Arc::new(store(manager, "root")));
+    kernel
+}
 
 fn a_log_in_a_home_zone_is_found_once_the_zone_is_mounted(storage_upgrade: bool) {
     let dir = tempfile::tempdir().unwrap();
@@ -71,14 +84,7 @@ fn a_log_in_a_home_zone_is_found_once_the_zone_is_mounted(storage_upgrade: bool)
     let home = contracts::home_zone_id(41);
     manager.create_zone("root").unwrap();
     manager.found_federation_zone(&home).unwrap();
-    let kernel = build_kernel(&manager, &addr);
-    // As in the daemon, where the zones mounted below the root use its storage.
-    let disk =
-        backends::storage::path_local::PathLocalBackend::new(&dir.path().join("files"), false);
-    let root_key = kernel::core::vfs_router::canonicalize_mount_path("/", "root");
-    let router = kernel.vfs_router_arc();
-    router.add_mount("/", "root", Some(Arc::new(disk.unwrap())), false);
-    router.install_metastore(&root_key, Arc::new(store(&manager, "root")));
+    let kernel = home_kernel(&manager, &addr, dir.path());
     let alice = kernel::kernel::OperationContext::new("alice", "root", false, Some("alice"), false);
     let look = || a2a::received_logs(&kernel, &alice, "alice").unwrap();
 
@@ -105,6 +111,88 @@ fn a_log_in_a_home_zone_is_found_once_the_zone_is_mounted(storage_upgrade: bool)
         ("bob", 1, 41)
     );
     assert_eq!(log.path, path);
+}
+
+fn a_home_log_keeps_its_offsets_when_its_inode_is_recreated(storage_upgrade: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = address();
+    let manager = node(41, dir.path(), &addr, storage_upgrade);
+    let home = contracts::home_zone_id(41);
+    manager.create_zone("root").unwrap();
+    manager.found_federation_zone(&home).unwrap();
+    let kernel = home_kernel(&manager, &addr, dir.path());
+    manager
+        .mount("root", &contracts::home_path(41), &home, true)
+        .unwrap();
+    let bob = kernel::kernel::OperationContext::new("bob", "root", true, Some("bob"), true);
+    let path = a2a::sent_log_path(41, "bob", 1, "alice");
+    let create = |path| a2a::ensure_mailbox_stream(kernel.as_ref(), &bob, path).unwrap();
+    let append = |path, data| kernel.stream_write_nowait(path, data, &bob).unwrap();
+    create(&path);
+    assert_eq!(append(&path, b"before"), 0);
+    kernel.destroy_stream(&path).unwrap();
+    assert!(kernel.sys_stat(&path, "root").is_none());
+    create(&path);
+    assert_eq!(append(&path, b"after"), 1);
+    let other = a2a::sent_log_path(41, "bob", 2, "alice");
+    create(&other);
+    assert_eq!(append(&other, b"moved"), 0);
+    let read = |path, at| kernel.sys_stream_read_at(path, at, 0, &bob).unwrap().unwrap();
+    assert_eq!(read(&path, 0), (b"before".to_vec(), 1));
+    assert_eq!(read(&path, 1), (b"after".to_vec(), 2));
+    assert_eq!(read(&other, 0), (b"moved".to_vec(), 1));
+}
+
+fn first_contact_wakes_a_replica_after_its_last_empty_read(storage_upgrade: bool) {
+    let source_dir = tempfile::tempdir().unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let source = address();
+    let target = address();
+    let owner = node(41, source_dir.path(), &source, storage_upgrade);
+    let replica = node(42, target_dir.path(), &target, storage_upgrade);
+    let home = contracts::home_zone_id(41);
+    owner.create_zone("root").unwrap();
+    replica.create_zone("root").unwrap();
+    owner.found_federation_zone(&home).unwrap();
+    join(&replica, &home, 42, &target, &source);
+    let writer = home_kernel(&owner, &source, source_dir.path());
+    let reader = home_kernel(&replica, &target, target_dir.path());
+    let mount = contracts::home_path(41);
+    for manager in [&owner, &replica] {
+        manager.mount("root", &mount, &home, false).unwrap();
+    }
+    nexus_raft::stream_wakeup::install_stream_wakeup_observer(
+        &replica.get_zone(&home).unwrap().consensus_node(),
+        Arc::downgrade(&reader),
+        &home,
+    );
+    let alice = kernel::kernel::OperationContext::new("alice", "root", false, Some("alice"), false);
+    let bob = kernel::kernel::OperationContext::new("bob", "root", true, Some("bob"), true);
+    let path = a2a::sent_log_path(41, "bob", 1, "alice");
+    let pattern = a2a::sent_logs_pattern("alice");
+    let look = || a2a::received_logs(&reader, &alice, "alice").unwrap();
+    let event = reader
+        .watch_with_recheck(&pattern, 10_000, || {
+            assert_eq!(look(), a2a::ReceivedLogs::default());
+            // Publish after the last empty read, before the waiter parks.
+            a2a::ensure_mailbox_stream(writer.as_ref(), &bob, &path).unwrap();
+            let offset = writer.stream_write_nowait(&path, b"first", &bob).unwrap();
+            assert_eq!(offset, 0);
+            None::<()>
+        })
+        .continue_value()
+        .flatten()
+        .expect("the replicated append must wake the first-contact watch");
+    assert_eq!(event.zone_id.as_deref(), Some(home.as_str()));
+    assert_eq!(event.path(), path.strip_prefix(&mount).unwrap());
+    let found = look();
+    assert!(found.unsettled.is_empty(), "{found:?}");
+    assert_eq!(found.logs.len(), 1);
+    assert_eq!(found.logs[0].path, path);
+    let frame = reader.sys_stream_read_at(&path, 0, 0, &alice).unwrap();
+    assert_eq!(frame, Some((b"first".to_vec(), 1)));
+    replica.shutdown();
+    owner.shutdown();
 }
 
 fn stream_aliases_share_content_and_offsets(storage_upgrade: bool) {

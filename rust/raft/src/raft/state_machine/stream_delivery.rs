@@ -415,6 +415,36 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_holder_fences_a_commit_even_when_the_position_did_not_change() {
+        let store = RedbStore::open_temporary().unwrap();
+        let mut sm = FullStateMachine::new(&store).unwrap();
+        let prefix = wal_stream_prefix("/log");
+        let who = [12; 32];
+        let seat = "/agents/a";
+        fresh(sm.apply(1, &keyed("/log", 1, b"first")).unwrap(), 0);
+        sm.apply(2, &claim(seat, "old", &who, 1, 100)).unwrap();
+        let p = sm.stream_cursor(&prefix, &who, seat, "old", 101).unwrap();
+        assert_eq!(p, 0);
+        let release = Command::ReleaseLock {
+            path: seat.into(),
+            lock_id: "old".into(),
+        };
+        sm.apply(3, &release).unwrap();
+        sm.apply(4, &claim(seat, "new", &who, 1, 102)).unwrap();
+        // Even the original TTL has not elapsed. Only the holder changed.
+        let stale = commit(seat, "old", who, p, 103);
+        let rejected = sm.apply(5, &stale).unwrap();
+        assert!(matches!(rejected, CommandResult::Error(_)));
+        let current = sm.stream_cursor(&prefix, &who, seat, "new", 103).unwrap();
+        assert_eq!(current, p);
+        let valid = commit(seat, "new", who, p, 103);
+        let accepted = sm.apply(6, &valid).unwrap();
+        assert!(matches!(accepted, CommandResult::Success));
+        let next = sm.stream_cursor(&prefix, &who, seat, "new", 104).unwrap();
+        assert_eq!(next, 1);
+    }
+
+    #[test]
     fn consumer_progress_survives_replay_and_refuses_stale_or_unrelated_authority() {
         use CommandResult::{Error, Success};
         let store = RedbStore::open_temporary().unwrap();
