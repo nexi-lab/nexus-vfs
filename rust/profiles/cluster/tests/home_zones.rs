@@ -1360,7 +1360,7 @@ async fn a_removed_node_is_shut_out_by_every_member_and_hears_nothing_more() {
         assert!(is_answered(&stolen, member).await);
         let (ca, cert, key) = (&tls.ca_pem, &tls.cert_pem, &tls.key_pem);
         let mut client = Vfs::connect_mtls(member.port, ca, cert, key, BUDGET).await;
-        client.stat(&log, "").await.expect("a member is served");
+        assert!(client.stat_found(&log, "").await, "a member is served");
         held.push((member, client));
     }
 
@@ -1379,7 +1379,7 @@ async fn a_removed_node_is_shut_out_by_every_member_and_hears_nothing_more() {
     // Both members refuse it, on the connections it holds and on new ones.
     let deadline = Instant::now() + BUDGET;
     for (member, client) in &mut held {
-        while client.stat(&log, "").await.is_ok() || is_answered(&stolen, member).await {
+        while client.stat_found(&log, "").await || is_answered(&stolen, member).await {
             assert!(
                 Instant::now() < deadline,
                 "the node at {} still serves the removed one",
@@ -1387,6 +1387,9 @@ async fn a_removed_node_is_shut_out_by_every_member_and_hears_nothing_more() {
             );
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        let answer = client.stat(&log, "").await.expect("the connection holds");
+        let refusal = String::from_utf8_lossy(&answer.error_payload);
+        assert!(answer.is_error && refusal.contains("removed"), "{refusal}");
     }
 
     // It leaves the zones they lead, and what is written next does not reach it.
