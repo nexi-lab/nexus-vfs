@@ -72,7 +72,7 @@ impl DistributedCoordinator for HomesOf {
         unreachable!()
     }
     fn locks_for_zone(&self, _: &Kernel, _: &str) -> CoordinatorResult<Arc<dyn Locks>> {
-        unreachable!()
+        Err("nobody locks here".into())
     }
 }
 

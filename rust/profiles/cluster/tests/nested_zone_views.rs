@@ -72,6 +72,13 @@ fn a_log_in_a_home_zone_is_found_once_the_zone_is_mounted(storage_upgrade: bool)
     manager.create_zone("root").unwrap();
     manager.found_federation_zone(&home).unwrap();
     let kernel = build_kernel(&manager, &addr);
+    // As in the daemon, where the zones mounted below the root use its storage.
+    let disk =
+        backends::storage::path_local::PathLocalBackend::new(&dir.path().join("files"), false);
+    let root_key = kernel::core::vfs_router::canonicalize_mount_path("/", "root");
+    let router = kernel.vfs_router_arc();
+    router.add_mount("/", "root", Some(Arc::new(disk.unwrap())), false);
+    router.install_metastore(&root_key, Arc::new(store(&manager, "root")));
     let alice = kernel::kernel::OperationContext::new("alice", "root", false, Some("alice"), false);
     let look = || a2a::received_logs(&kernel, &alice, "alice").unwrap();
 
