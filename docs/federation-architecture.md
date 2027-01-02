@@ -169,6 +169,8 @@ Which home zones a node holds follows from its node id and the control zone's me
 
 From its replica of an absent owner's home zone a member reads what a zone replicates, metadata and stream entries. A regular file's contents follow the zone's file format ([7f](#7f-federation-content-crud-implementation--caveats)). Each node runs one Raft group per member, so a cluster of n nodes holds n² home-zone replicas.
 
+**The agents' part of a home zone.** An agent keeps what it writes under `/home/<node id>/agents/<agent>/generation-<n>`, where `n` counts the nodes its name has been bound to ([`BindAgentNode`](node-control-authorization.md)). What it sends to one recipient is the stream `sent/<recipient>/transcript` in that directory. `rust/a2a/src/addresses.rs` defines these paths and how a name is spelled in one. A write below the zone's `agents` directory is accepted from that agent alone, at the node its name is bound to, in the directory of the current generation; the refusal names the node and the directory to write in. The node answers from its own replica of the control zone, so an agent keeps writing while its node is cut off. Until a node hears that a name has moved it still takes that agent's writes, and they stay in the directory of the generation they belong to. Callers with a Node certificate and a `--no-tls` daemon are outside this rule, as they are outside the permission check it is part of.
+
 ### 6.2 Mount = Create New Zone, Operator-Chosen Membership Role
 
 **NFS-style UX:**
