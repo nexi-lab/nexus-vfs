@@ -7,17 +7,17 @@ use super::proto::nexus::raft::{
     raft_command::Command as ProtoCommandVariant, raft_query::Query as ProtoQueryVariant,
     zone_api_service_client::ZoneApiServiceClient,
     zone_transport_service_client::ZoneTransportServiceClient, AcquireLock,
-    AllowSessionMinterRequest, DeleteMetadata, DeleteZoneRequest, DenySessionMinterRequest,
-    DiscoverZonesRequest, EcReplicationEntry, ExtendLock, GetClusterInfoRequest, GetCrlRequest,
-    GetLockInfo, GetMetadata, JoinClusterRequest, JoinZoneRequest, ListForeignCasRequest,
-    ListKeysRequest, ListMetadata, ListSessionMintersRequest, MintAgentRequest, MintKeyRequest,
-    MintSessionAgentRequest, PrepareReplicaControlReaderRequest,
-    PrepareReplicaControlReaderResponse, ProposeRequest, PutMetadata, QueryRequest, RaftCommand,
-    RaftQuery, RegisterForeignCaRequest, ReleaseLock, RemoveVoterRequest,
-    RenewLocalNodeCertificateRequest, RenewNodeCertificateRequest, RenewSessionAgentRequest,
-    ReplicateEntriesRequest, RevokeAgentCertRequest, RevokeKeyRequest, SnapshotChunkRequest,
-    SnapshotEcStateRequest, StepBoundary, StepMessageRequest, StepMessageResponse,
-    UnregisterForeignCaRequest,
+    AllowSessionMinterRequest, BindAgentNodeRequest, DeleteMetadata, DeleteZoneRequest,
+    DenySessionMinterRequest, DiscoverZonesRequest, EcReplicationEntry, ExtendLock,
+    GetClusterInfoRequest, GetCrlRequest, GetLockInfo, GetMetadata, JoinClusterRequest,
+    JoinZoneRequest, ListForeignCasRequest, ListKeysRequest, ListMetadata,
+    ListSessionMintersRequest, MintAgentRequest, MintKeyRequest, MintSessionAgentRequest,
+    PrepareReplicaControlReaderRequest, PrepareReplicaControlReaderResponse, ProposeRequest,
+    PutMetadata, QueryRequest, RaftCommand, RaftQuery, RegisterForeignCaRequest, ReleaseLock,
+    RemoveVoterRequest, RenewLocalNodeCertificateRequest, RenewNodeCertificateRequest,
+    RenewSessionAgentRequest, ReplicateEntriesRequest, RevokeAgentCertRequest, RevokeKeyRequest,
+    SnapshotChunkRequest, SnapshotEcStateRequest, StepBoundary, StepMessageRequest,
+    StepMessageResponse, UnregisterForeignCaRequest,
 };
 use super::{NodeAddress, Result, TransportError};
 use lib::transport_primitives::{SharedTlsConfig, TlsSnapshot};
@@ -2152,6 +2152,31 @@ pub async fn call_allow_session_minter_rpc(
         .into_inner();
     Ok(if response.success {
         Ok(())
+    } else {
+        Err(response.error.unwrap_or_else(|| "refused".to_string()))
+    })
+}
+
+/// Bind an issued agent name to the Node whose certificate `tls` carries.
+pub async fn call_bind_agent_node_rpc(
+    peer_addr: &str,
+    agent_name: &str,
+    tls: Option<super::TlsConfig>,
+    timeout_secs: u64,
+) -> Result<std::result::Result<crate::agent_node_admin::BoundAgent, String>> {
+    let mut client = connect_zone_api(peer_addr, tls, timeout_secs, "BindAgentNode").await?;
+    let response = client
+        .bind_agent_node(BindAgentNodeRequest {
+            agent_name: agent_name.to_string(),
+        })
+        .await
+        .map_err(|e| TransportError::Rpc(format!("BindAgentNode RPC failed: {e}")))?
+        .into_inner();
+    Ok(if response.success {
+        Ok(crate::agent_node_admin::BoundAgent {
+            node_id: response.node_id,
+            generation: response.generation,
+        })
     } else {
         Err(response.error.unwrap_or_else(|| "refused".to_string()))
     })

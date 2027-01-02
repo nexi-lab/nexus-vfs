@@ -283,6 +283,12 @@ service ZoneApiService {
   rpc DenySessionMinter(DenySessionMinterRequest) returns (DenySessionMinterResponse);
   rpc ListSessionMinters(ListSessionMintersRequest) returns (ListSessionMintersResponse);
 
+  // BindAgentNode makes the calling Node the one an issued agent name belongs
+  // to, which moves the name if another Node had it. The Node is the one the
+  // caller's certificate names; the request cannot name one. NODE-gated, served
+  // by any auth-on node, and written through the control-zone leader.
+  rpc BindAgentNode(BindAgentNodeRequest) returns (BindAgentNodeResponse);
+
   // MintKey mints an `sk-` user/service credential through the live daemon, so
   // `auth mint --subject-type user|service` just-works while the daemon holds
   // the store lock (no "stop the daemon first"). The daemon HMACs the key with
@@ -827,6 +833,18 @@ message ListSessionMintersResponse {
   bool success = 1;
   optional string error = 2;
   repeated string agent_ids = 3;
+}
+
+message BindAgentNodeRequest {
+  string agent_name = 1;
+}
+
+message BindAgentNodeResponse {
+  bool success = 1;
+  optional string error = 2;
+  uint64 node_id = 3;
+  // Counts the nodes the name has been bound to, the current one included.
+  uint64 generation = 4;
 }
 
 // RevokeAgentCertRequest hands over the certificate to revoke, PEM-encoded.

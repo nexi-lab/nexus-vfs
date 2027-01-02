@@ -141,7 +141,7 @@ impl LiveTlsFixture<'_> {
             withheld(&call(owner, verb, original_pid, original_op).await, false);
         }
         assert_eq!(wrapper.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(store.list().unwrap().len(), 4);
+        assert_eq!(store.list().unwrap().len(), 6);
         let (_, caps) = raw(owner, &format!("{NAME}.capabilities_v1"), json!({})).await;
         assert_eq!(caps["issuanceVersion"], 0);
         credentials.replace(TlsPolicy::Configured(tls.clone()));
@@ -193,7 +193,7 @@ impl LiveTlsFixture<'_> {
         );
         assert_eq!(
             store.list().unwrap().len(),
-            6,
+            9,
             "the original I/F may already exist"
         );
         assert!(!bundle.exists());
@@ -211,7 +211,7 @@ impl LiveTlsFixture<'_> {
             withheld(&call(owner, verb, &pid, op).await, false);
             assert!(!bundle.exists());
             assert_eq!(std::fs::read(&pending).unwrap(), original_request);
-            assert_eq!(store.list().unwrap().len(), 6);
+            assert_eq!(store.list().unwrap().len(), 9);
         }
         assert_eq!(wrapper.calls.load(Ordering::SeqCst), 4);
         *slot.write() = Some(inner);
@@ -223,6 +223,6 @@ impl LiveTlsFixture<'_> {
             recovered["certificateSha256"]
         );
         assert_eq!(std::fs::read(&pending).unwrap(), original_request);
-        assert_eq!(store.list().unwrap().len(), 6);
+        assert_eq!(store.list().unwrap().len(), 9);
     }
 }

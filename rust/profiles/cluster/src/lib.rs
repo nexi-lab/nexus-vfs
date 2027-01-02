@@ -681,6 +681,12 @@ enum AuthCmd {
         #[arg(long, conflicts_with_all = ["key", "key_hash"])]
         agent: Option<String>,
     },
+    /// Make this node the one an issued agent name belongs to. Moves the name if
+    /// another node had it. Goes through this node's running daemon.
+    BindAgent {
+        #[arg(long)]
+        subject_id: String,
+    },
     /// List every credential: hash, subject, zones, expiry.
     List,
 }
@@ -3461,6 +3467,10 @@ async fn run_daemon(common: CommonArgs, build_decls: BoxedServiceDeclsBuilder) -
         // only TLS carries, so a `--no-tls` daemon leaves the slot empty and
         // both RPCs return success=false.
         if !common.no_tls {
+            *zm.agent_node_admin_slot().write() = Some(Arc::new(DaemonAgentNodeAdmin {
+                store: Arc::clone(&store),
+                peer_verifier: Arc::clone(&fca_verifier_slot),
+            }));
             if let Some(secret) = api_key_secret.as_deref() {
                 let minter: Arc<dyn nexus_raft::key_minter::KeyMinter> =
                     Arc::new(DaemonKeyMinter {
@@ -5639,7 +5649,7 @@ impl nexus_raft::ca_issuer::CaIssuer for FounderCaIssuer {
     ) -> std::result::Result<nexus_raft::ca_issuer::AgentBundle, String> {
         // Gate: node-only. An agent cert carries no authorization, so a valid
         // agent cert must never be leverageable into minting more agents.
-        gate_node_caller(caller_cert_der, &self.peer_verifier, "MintAgent")?;
+        let node = gate_node_caller(caller_cert_der, &self.peer_verifier, "MintAgent")?;
 
         let ca_pem = std::fs::read(self.tls_dir.join("ca.pem"))
             .map_err(|e| format!("read {}/ca.pem: {e}", self.tls_dir.display()))?;
@@ -5663,7 +5673,7 @@ impl nexus_raft::ca_issuer::CaIssuer for FounderCaIssuer {
             expires_at_ms: None,
             zone_perms: Vec::new(),
         };
-        auth::mint_agent_authz(&self.store, record, allow_existing)
+        auth::mint_agent_authz(&self.store, record, node.node_id, allow_existing)
             .map_err(|e| format!("record agent: {e}"))?;
 
         Ok(nexus_raft::ca_issuer::AgentBundle {
@@ -5940,6 +5950,36 @@ impl nexus_raft::session_mint_admin::SessionMintAdmin for DaemonSessionMintAdmin
     ) -> std::result::Result<Vec<String>, String> {
         gate_node_caller(caller_cert_der, &self.peer_verifier, "ListSessionMinters")?;
         self.store.list().map_err(|e| e.to_string())
+    }
+}
+
+/// Daemon-side [`nexus_raft::agent_node_admin::AgentNodeAdmin`]: the caller's
+/// Node certificate says where the name goes, and `auth` owns the record.
+struct DaemonAgentNodeAdmin {
+    store: Arc<dyn kernel::hal::auth_key_store::AuthKeyStore>,
+    peer_verifier: transport::grpc::ForeignCaVerifierSlot,
+}
+
+#[tonic::async_trait]
+impl nexus_raft::agent_node_admin::AgentNodeAdmin for DaemonAgentNodeAdmin {
+    async fn bind(
+        &self,
+        caller_cert_der: Option<Vec<u8>>,
+        agent_name: &str,
+    ) -> std::result::Result<nexus_raft::agent_node_admin::BoundAgent, String> {
+        let node = gate_node_caller(caller_cert_der, &self.peer_verifier, "BindAgentNode")?;
+        let bound = auth::bind_agent_node(&self.store, agent_name, node.node_id)
+            .map_err(|e| format!("agent {agent_name}: {e}"))?;
+        tracing::info!(
+            agent_name,
+            node_id = bound.node_id,
+            generation = bound.generation,
+            "bound an agent name to a node"
+        );
+        Ok(nexus_raft::agent_node_admin::BoundAgent {
+            node_id: bound.node_id,
+            generation: bound.generation,
+        })
     }
 }
 
@@ -6633,6 +6673,7 @@ async fn sk_via_daemon(common: &CommonArgs, action: &AuthCmd) -> Result<DaemonOu
                 Err(e) => Ok(DaemonOutcome::Unreachable(format!("{endpoint}: {e}"))),
             }
         }
+        AuthCmd::BindAgent { .. } => anyhow::bail!("an agent name is no sk- key"),
         AuthCmd::List => {
             match nexus_raft::transport::call_list_keys_rpc(&endpoint, Some(tls), 15).await {
                 Ok(Ok(records)) => {
@@ -6646,7 +6687,25 @@ async fn sk_via_daemon(common: &CommonArgs, action: &AuthCmd) -> Result<DaemonOu
     }
 }
 
+/// `auth bind-agent`: this node's own certificate names the destination.
+async fn bind_agent(common: &CommonArgs, agent_name: &str) -> Result<()> {
+    let (endpoint, tls) = local_daemon_target(common)?;
+    let bound =
+        nexus_raft::transport::call_bind_agent_node_rpc(&endpoint, agent_name, Some(tls), 15)
+            .await
+            .with_context(|| format!("ask the local daemon at {endpoint}"))?
+            .map_err(|refusal| anyhow::anyhow!("{endpoint} refused BindAgentNode: {refusal}"))?;
+    println!(
+        "agent {agent_name} belongs to node {} (generation {})",
+        bound.node_id, bound.generation
+    );
+    Ok(())
+}
+
 async fn run_auth(common: CommonArgs, action: AuthCmd) -> Result<()> {
+    if let AuthCmd::BindAgent { subject_id } = &action {
+        return bind_agent(&common, subject_id).await;
+    }
     #[cfg(feature = "experimental-managed-agent-csr")]
     let action = match action {
         AuthCmd::Csr { action } => return csr_cli::run(common, action).await,
@@ -6970,7 +7029,10 @@ fn run_auth_action(
                 let (cert_pem, key_pem) =
                     nexus_raft::transport::generate_agent_cert(&name_id, &ca_pem, &ca_key_pem)
                         .map_err(|e| anyhow::anyhow!("generate agent cert: {e}"))?;
-                auth::mint_agent_authz(store, record, allow_existing)
+                let node_id = nexus_raft::node_storage::read_node_id(data_dir)
+                    .map_err(anyhow::Error::msg)?
+                    .context("this data directory has no node identity")?;
+                auth::mint_agent_authz(store, record, node_id, allow_existing)
                     .map_err(|e| anyhow::anyhow!("mint agent: {e}"))?;
 
                 let out_dir = write_agent_bundle(data_dir, &name_id, &cert_pem, &key_pem, &ca_pem)?;
@@ -7046,6 +7108,7 @@ fn run_auth_action(
             }
             Ok(())
         }
+        AuthCmd::BindAgent { .. } => anyhow::bail!("binding an agent needs the running daemon"),
         AuthCmd::List => {
             let records = store.list().map_err(|e| anyhow::anyhow!("list: {e}"))?;
             print_key_records(records);
@@ -7571,6 +7634,9 @@ mod tests {
     impl AuthKeyStore for MemStore {
         fn get(&self, k: &str) -> Result<Option<Vec<u8>>, AuthKeyStoreError> {
             Ok(self.records.lock().unwrap().get(k).cloned())
+        }
+        fn get_linearizable(&self, k: &str) -> Result<Option<Vec<u8>>, AuthKeyStoreError> {
+            self.get(k)
         }
         fn put(&self, k: &str, r: &[u8]) -> Result<(), AuthKeyStoreError> {
             self.records

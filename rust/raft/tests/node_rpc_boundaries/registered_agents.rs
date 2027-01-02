@@ -64,6 +64,18 @@ async fn registrations_require_a_current_control_zone_snapshot() {
         tonic::Code::PermissionDenied
     );
 
+    // The binding is a control operation too: an agent cannot move its own name.
+    assert_eq!(
+        agent
+            .bind_agent_node(nexus_raft::transport::proto::BindAgentNodeRequest {
+                agent_name: "alpha".into(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+
     // The original voter retains both local records but can no longer form a quorum.
     control
         .propose_conf_change(raft::eraftpb::ConfChangeType::AddNode, 8, Vec::new())

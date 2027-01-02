@@ -3,7 +3,7 @@
 //! second database. The minter authenticates/authorizes every call and verifies
 //! CSR possession before preparing an intent through the trusted crypto adapter.
 
-use crate::{agent_store_key, AuthKeyRecord, SubjectType};
+use crate::{agent_store_key, claim_agent_node, AgentNodeError, AuthKeyRecord, SubjectType};
 use contracts::{AgentCertificateIntent, SignedAgentCertificate};
 use kernel::hal::auth_key_store::{AuthKeyStore, AuthKeyStoreError};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt, sync::Arc};
 
 const MARKER: &str = "credential_lifecycle";
+const NODE_CALLER_PREFIX: &str = "node:";
 /// All present and future lifecycle keys use this non-token namespace.
 pub const CREDENTIAL_LIFECYCLE_KEY_PREFIX: &str = "credential-";
 pub const FINAL_CERTIFICATE_KEY_PREFIX: &str = "credential-final:";
@@ -134,6 +135,21 @@ pub enum AgentIssuanceState {
     },
 }
 
+/// How a node appears as the caller of an issuance.
+pub fn node_caller_id(node_id: u64) -> String {
+    format!("{NODE_CALLER_PREFIX}{node_id}")
+}
+
+fn caller_node(caller_id: &str) -> Option<u64> {
+    caller_id.strip_prefix(NODE_CALLER_PREFIX)?.parse().ok()
+}
+
+/// The node a managed claim was issued to; `None` for a record without one.
+pub(crate) fn issuing_node(record: &[u8]) -> Option<u64> {
+    let row: ManagedAgentRecord = serde_json::from_slice(record).ok()?;
+    caller_node(&row.credential_lifecycle.binding.caller_id)
+}
+
 impl IssuanceBinding {
     fn validate(&self) -> Result<(), IssuanceError> {
         contracts::validate_operation_id(&self.operation_id)
@@ -223,6 +239,17 @@ pub fn commit_agent_intent(
             "issuance requires a pure agent identity record".into(),
         ));
     }
+    let node_id = caller_node(&candidate.binding.caller_id)
+        .ok_or_else(|| IssuanceError::Invalid("issuance caller is not a node".into()))?;
+    claim_agent_node(store, &candidate.binding.agent_name, node_id).map_err(
+        |error| match error {
+            AgentNodeError::OtherNode(_) => IssuanceError::NotAuthorized,
+            AgentNodeError::Unbound | AgentNodeError::NotIssued => {
+                IssuanceError::Conflict(IssuanceConflict::LegacyNameOccupied)
+            }
+            AgentNodeError::Store(error) => unknown(error),
+        },
+    )?;
     // Legacy auth readers see an expired, non-authenticating record even while
     // finalization is incomplete. Keep revoked=false so legacy name dedup still
     // treats it as a permanent binding. Managed completion is read from F.

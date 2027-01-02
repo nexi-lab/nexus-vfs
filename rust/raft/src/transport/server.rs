@@ -18,10 +18,11 @@ use super::proto::nexus::raft::{
     raft_response::Result as ProtoResponseResultVariant,
     zone_api_service_server::{ZoneApiService, ZoneApiServiceServer},
     zone_transport_service_server::{ZoneTransportService, ZoneTransportServiceServer},
-    AllowSessionMinterRequest, AllowSessionMinterResponse, ClusterConfig as ProtoClusterConfig,
-    DeleteZoneRequest, DeleteZoneResponse, DenySessionMinterRequest, DenySessionMinterResponse,
-    DiscoverZonesRequest, DiscoverZonesResponse, EcReplicationEntry, FederationZoneInfo,
-    ForeignCaEntry, GetClusterInfoRequest, GetClusterInfoResponse, GetCrlRequest, GetCrlResponse,
+    AllowSessionMinterRequest, AllowSessionMinterResponse, BindAgentNodeRequest,
+    BindAgentNodeResponse, ClusterConfig as ProtoClusterConfig, DeleteZoneRequest,
+    DeleteZoneResponse, DenySessionMinterRequest, DenySessionMinterResponse, DiscoverZonesRequest,
+    DiscoverZonesResponse, EcReplicationEntry, FederationZoneInfo, ForeignCaEntry,
+    GetClusterInfoRequest, GetClusterInfoResponse, GetCrlRequest, GetCrlResponse,
     GetMetadataResult, GetSearchCapabilitiesRequest, JoinClusterRequest, JoinClusterResponse,
     JoinZoneRequest, JoinZoneResponse, ListForeignCasRequest, ListForeignCasResponse,
     ListKeysRequest, ListKeysResponse, ListMetadataResult, ListRegisteredAgentsRequest,
@@ -150,6 +151,7 @@ pub struct RaftGrpcServer {
     /// return success=false there (no cross-org trust plane).
     foreign_ca_registrar_slot: Option<ForeignCaRegistrarSlot>,
     session_mint_admin_slot: Option<crate::session_mint_admin::SessionMintAdminSlot>,
+    agent_node_admin_slot: Option<crate::agent_node_admin::AgentNodeAdminSlot>,
     local_node_renewer_slot: Option<LocalNodeRenewerSlot>,
     /// Federated mTLS client-cert verifier — the client-auth trust roots as a
     /// hot-swappable set (cluster CA + any runtime-registered foreign CAs), so a
@@ -232,6 +234,7 @@ impl RaftGrpcServer {
             key_minter_slot: self.key_minter_slot.clone(),
             foreign_ca_registrar_slot: self.foreign_ca_registrar_slot.clone(),
             session_mint_admin_slot: self.session_mint_admin_slot.clone(),
+            agent_node_admin_slot: self.agent_node_admin_slot.clone(),
             local_node_renewer_slot: self.local_node_renewer_slot.clone(),
         };
         (
@@ -259,6 +262,7 @@ impl RaftGrpcServer {
             key_minter_slot: None,
             foreign_ca_registrar_slot: None,
             session_mint_admin_slot: None,
+            agent_node_admin_slot: None,
             local_node_renewer_slot: None,
             foreign_ca_verifier: None,
             extra_services: None,
@@ -316,6 +320,16 @@ impl RaftGrpcServer {
         slot: crate::session_mint_admin::SessionMintAdminSlot,
     ) -> Self {
         self.session_mint_admin_slot = Some(slot);
+        self
+    }
+
+    /// Attach the late-bindable `AgentNodeAdmin` slot, which serves
+    /// `BindAgentNode` once an auth-on daemon installs an impl.
+    pub fn with_agent_node_admin_slot(
+        mut self,
+        slot: crate::agent_node_admin::AgentNodeAdminSlot,
+    ) -> Self {
+        self.agent_node_admin_slot = Some(slot);
         self
     }
 
@@ -1327,6 +1341,7 @@ struct ZoneApiServiceImpl {
     /// return success=false.
     foreign_ca_registrar_slot: Option<ForeignCaRegistrarSlot>,
     session_mint_admin_slot: Option<crate::session_mint_admin::SessionMintAdminSlot>,
+    agent_node_admin_slot: Option<crate::agent_node_admin::AgentNodeAdminSlot>,
     /// Late-bound renewer of this daemon's own Node certificate; `None` (or
     /// empty) → `RenewLocalNodeCertificate` refuses.
     local_node_renewer_slot: Option<LocalNodeRenewerSlot>,
@@ -2684,6 +2699,35 @@ impl ZoneApiService for ZoneApiServiceImpl {
             })),
             Err(e) => Ok(err_resp(e)),
         }
+    }
+
+    async fn bind_agent_node(
+        &self,
+        request: Request<BindAgentNodeRequest>,
+    ) -> std::result::Result<Response<BindAgentNodeResponse>, Status> {
+        let caller_cert_der = peer_cert_der(&request);
+        let req = request.into_inner();
+        let admin = self
+            .agent_node_admin_slot
+            .as_ref()
+            .and_then(|slot| slot.read().as_ref().cloned());
+        let outcome = match admin {
+            Some(admin) => admin.bind(caller_cert_der, &req.agent_name).await,
+            None => Err("this node has no agent identity plane (auth-off)".to_string()),
+        };
+        Ok(Response::new(match outcome {
+            Ok(bound) => BindAgentNodeResponse {
+                success: true,
+                error: None,
+                node_id: bound.node_id,
+                generation: bound.generation,
+            },
+            Err(error) => BindAgentNodeResponse {
+                success: false,
+                error: Some(error),
+                ..Default::default()
+            },
+        }))
     }
 
     async fn deny_session_minter(
@@ -4141,6 +4185,7 @@ mod tests {
             key_minter_slot: None,
             foreign_ca_registrar_slot: None,
             session_mint_admin_slot: None,
+            agent_node_admin_slot: None,
             local_node_renewer_slot: None,
         };
         let ask = |zone: &str| {

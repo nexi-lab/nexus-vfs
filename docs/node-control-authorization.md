@@ -87,6 +87,10 @@ default to Node-only, and `RaftWitnessServer` keeps that policy for every data
 and control RPC. Owner replica `MsgPropose` requests also reject membership
 change entries. Raft request relaying follows raft-rs's existing contract.
 
+`BindAgentNode` makes the calling Node the one an issued agent name belongs to.
+The Node comes from the caller's certificate, so a request cannot send a name
+to a third Node. The name's first issue records the same binding.
+
 The local root uses fixed local membership. Its shared EC ingress enforces
 the same fixed-membership boundary for incremental WAL and state snapshots.
 Explicit zone admission governs a local-root runtime's data zones.

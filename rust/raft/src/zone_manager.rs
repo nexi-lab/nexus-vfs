@@ -369,6 +369,7 @@ pub struct ZoneManager {
     /// `ForeignCaRegistrar`. Empty under `--no-tls`.
     foreign_ca_registrar_slot: crate::foreign_ca_registrar::ForeignCaRegistrarSlot,
     session_mint_admin_slot: crate::session_mint_admin::SessionMintAdminSlot,
+    agent_node_admin_slot: crate::agent_node_admin::AgentNodeAdminSlot,
     /// The federated mTLS client-cert verifier — the client-auth trust roots,
     /// hot-swappable so a foreign CA registered at runtime is trusted without a
     /// restart. Built eagerly from the cluster CA (the only root until the
@@ -676,6 +677,7 @@ impl PreparedZoneManager {
         let foreign_ca_registrar_slot =
             crate::foreign_ca_registrar::new_foreign_ca_registrar_slot();
         let session_mint_admin_slot = crate::session_mint_admin::new_session_mint_admin_slot();
+        let agent_node_admin_slot = crate::agent_node_admin::new_agent_node_admin_slot();
         let local_node_renewer_slot = crate::ca_issuer::new_local_node_renewer_slot();
         let mut server = RaftGrpcServer::new(registry.clone(), config)
             .with_blob_fetcher_slot(blob_fetcher_slot.clone())
@@ -684,6 +686,7 @@ impl PreparedZoneManager {
             .with_key_minter_slot(key_minter_slot.clone())
             .with_foreign_ca_registrar_slot(foreign_ca_registrar_slot.clone())
             .with_session_mint_admin_slot(session_mint_admin_slot.clone())
+            .with_agent_node_admin_slot(agent_node_admin_slot.clone())
             .with_local_node_renewer_slot(local_node_renewer_slot.clone())
             .with_foreign_ca_verifier(foreign_ca_verifier.clone());
         // Node enrollment (JoinCluster cert provisioning) is NOT served here —
@@ -773,6 +776,7 @@ impl PreparedZoneManager {
             key_minter_slot,
             foreign_ca_registrar_slot,
             session_mint_admin_slot,
+            agent_node_admin_slot,
             foreign_ca_verifier,
             node_identity_holders: parking_lot::Mutex::new(Vec::new()),
             local_node_renewer_slot,
@@ -1053,6 +1057,12 @@ impl ZoneManager {
     /// rides the control-zone consensus, which is not ready at construction.
     pub fn session_mint_admin_slot(&self) -> crate::session_mint_admin::SessionMintAdminSlot {
         self.session_mint_admin_slot.clone()
+    }
+
+    /// Hand back the slot the cluster profile installs the agent-name binding
+    /// into once the control zone is up.
+    pub fn agent_node_admin_slot(&self) -> crate::agent_node_admin::AgentNodeAdminSlot {
+        self.agent_node_admin_slot.clone()
     }
 
     /// Hand back the shared federated client-cert verifier so the cluster profile
