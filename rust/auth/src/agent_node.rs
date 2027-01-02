@@ -67,23 +67,34 @@ fn key(name: &str, generation: u64) -> String {
 
 type Read<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>, AuthKeyStoreError>;
 
+fn bound_at(
+    read: Read<'_>,
+    name: &str,
+    generation: u64,
+) -> Result<Option<AgentNode>, AuthKeyStoreError> {
+    let Some(bytes) = read(&key(name, generation))? else {
+        return Ok(None);
+    };
+    let row = serde_json::from_slice::<Row>(&bytes)
+        .ok()
+        .filter(|row| row.version == 1)
+        .ok_or_else(|| {
+            AuthKeyStoreError::Backend(format!("unreadable node record of agent {name}"))
+        })?;
+    Ok(Some(AgentNode {
+        node_id: row.node_id,
+        generation,
+    }))
+}
+
 fn latest(read: Read<'_>, name: &str) -> Result<Option<AgentNode>, AuthKeyStoreError> {
     let mut found = None;
     // Generations are contiguous, and a name moves rarely.
     for generation in 1.. {
-        let Some(bytes) = read(&key(name, generation))? else {
+        let Some(bound) = bound_at(read, name, generation)? else {
             break;
         };
-        let row = serde_json::from_slice::<Row>(&bytes)
-            .ok()
-            .filter(|row| row.version == 1)
-            .ok_or_else(|| {
-                AuthKeyStoreError::Backend(format!("unreadable node record of agent {name}"))
-            })?;
-        found = Some(AgentNode {
-            node_id: row.node_id,
-            generation,
-        });
+        found = Some(bound);
     }
     Ok(found)
 }
@@ -95,6 +106,16 @@ pub fn agent_node(
     name: &str,
 ) -> Result<Option<AgentNode>, AuthKeyStoreError> {
     latest(&|key| store.get(key), name)
+}
+
+/// The node `name` was bound to in `generation`, as this node's replica holds
+/// it. `None` says that this replica has not heard of that binding.
+pub fn agent_node_at(
+    store: &Arc<dyn AuthKeyStore>,
+    name: &str,
+    generation: u64,
+) -> Result<Option<AgentNode>, AuthKeyStoreError> {
+    bound_at(&|key| store.get(key), name, generation)
 }
 
 /// Create one generation, or learn who created it first.

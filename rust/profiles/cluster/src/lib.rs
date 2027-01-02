@@ -31,7 +31,7 @@ use backends::provider::DefaultObjectStoreProvider;
 use backends::storage::path_local::PathLocalBackend;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-mod agent_home_writes;
+mod agent_homes;
 mod auth_posture;
 mod authorization;
 #[cfg(feature = "rebac")]

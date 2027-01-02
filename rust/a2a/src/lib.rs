@@ -41,12 +41,14 @@ pub mod domain_address;
 pub mod foreign_containment;
 pub mod mailbox_stamping_hook;
 pub mod mailbox_stamping_policy;
+pub mod received_logs;
 pub mod session;
 pub mod session_io;
 pub mod session_live;
 
 pub use foreign_containment::ForeignAgentMailboxOnly;
 pub use mailbox_stamping_hook::MailboxStampingHook;
+pub use received_logs::{received_logs, ReceivedLogs, SentLog};
 
 // The crate root is the stable surface: consumers spell `a2a::X` and never name
 // the module, so splitting addressing out of the stamping policy is invisible
@@ -56,9 +58,9 @@ pub use addresses::{
     agent_conversation_link_path, agent_home_of, agent_home_path, agent_of_segment,
     agent_state_path, conversation_id, conversation_reader_path, conversation_transcript_path,
     is_conversation_reader_path, is_conversation_transcript_path, is_message_log_path,
-    sent_log_path, AgentHome, A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, AGENT_STATE_SUFFIX,
-    CONVERSATIONS_BASE, MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES,
-    TRANSCRIPT_LEAF,
+    sent_log_path, sent_logs_pattern, AgentHome, A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT,
+    AGENT_STATE_SUFFIX, CONVERSATIONS_BASE, MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY,
+    REPLICATED_PREFIXES, TRANSCRIPT_LEAF,
 };
 // The envelope and the claimed suffixes ARE the public contract, not
 // internals: a consumer deciding whether a path is an A2A log, or what an

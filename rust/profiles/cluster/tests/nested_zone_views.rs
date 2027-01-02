@@ -61,7 +61,51 @@ in_each_store_format!(
     public_discovery_can_exclude_private_zones_but_subtree_mounts_cannot_filter_replication,
     hidden_declarations_are_neither_armed_nor_acknowledged_as_visible_mounts,
     attaching_a_disk_at_a_cross_zone_mount_reaches_the_declared_backend,
+    a_log_in_a_home_zone_is_found_once_the_zone_is_mounted,
 );
+
+fn a_log_in_a_home_zone_is_found_once_the_zone_is_mounted(storage_upgrade: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = address();
+    let manager = node(41, dir.path(), &addr, storage_upgrade);
+    let home = contracts::home_zone_id(41);
+    manager.create_zone("root").unwrap();
+    manager.found_federation_zone(&home).unwrap();
+    let kernel = build_kernel(&manager, &addr);
+    // As in the daemon, where the zones mounted below the root use its storage.
+    let disk =
+        backends::storage::path_local::PathLocalBackend::new(&dir.path().join("files"), false);
+    let root_key = kernel::core::vfs_router::canonicalize_mount_path("/", "root");
+    let router = kernel.vfs_router_arc();
+    router.add_mount("/", "root", Some(Arc::new(disk.unwrap())), false);
+    router.install_metastore(&root_key, Arc::new(store(&manager, "root")));
+    let alice = kernel::kernel::OperationContext::new("alice", "root", false, Some("alice"), false);
+    let look = || a2a::received_logs(&kernel, &alice, "alice").unwrap();
+
+    let before = look();
+    assert!(before.logs.is_empty(), "{before:?}");
+    assert_eq!(before.unsettled.len(), 1, "{before:?}");
+    assert!(before.unsettled[0].contains("not mounted"), "{before:?}");
+
+    manager
+        .mount("root", &contracts::home_path(41), &home, true)
+        .unwrap();
+    assert_eq!(look(), a2a::ReceivedLogs::default());
+
+    let bob = kernel::kernel::OperationContext::new("bob", "root", true, Some("bob"), true);
+    let path = a2a::sent_log_path(41, "bob", 1, "alice");
+    a2a::ensure_mailbox_stream(kernel.as_ref(), &bob, &path).unwrap();
+    let found = look();
+    assert!(found.unsettled.is_empty(), "{found:?}");
+    let [log] = &found.logs[..] else {
+        panic!("one log: {found:?}");
+    };
+    assert_eq!(
+        (log.sender.as_str(), log.generation, log.node_id),
+        ("bob", 1, 41)
+    );
+    assert_eq!(log.path, path);
+}
 
 fn stream_aliases_share_content_and_offsets(storage_upgrade: bool) {
     let rt = tokio::runtime::Runtime::new().unwrap();
