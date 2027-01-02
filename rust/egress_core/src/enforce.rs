@@ -82,7 +82,7 @@ impl GatePolicy {
     }
 
     /// Findings this policy will act on.
-    pub(crate) fn actionable<'a>(&self, c: &'a Classification) -> Vec<&'a Finding> {
+    pub fn actionable<'a>(&self, c: &'a Classification) -> Vec<&'a Finding> {
         c.findings
             .iter()
             .filter(|f| self.act_on_probable || f.confidence == Confidence::Certain)

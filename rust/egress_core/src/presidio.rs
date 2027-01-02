@@ -291,7 +291,7 @@ impl EgressClassifier for PresidioAnalyzer {
         let text = std::str::from_utf8(req.content)
             .map_err(|_| "content is not UTF-8, so the analyzer cannot read it".to_string())?;
         let findings = match crate::json_layout::layout(req.content) {
-            None => to_findings(text, self.analyze(text)?)?,
+            None => self.classify_text(text)?,
             Some(layout) => {
                 let values = DecodedValues::of(req.content, &layout)?;
                 if values.text.is_empty() {
@@ -308,6 +308,15 @@ impl EgressClassifier for PresidioAnalyzer {
 }
 
 impl PresidioAnalyzer {
+    /// Classify one already-decoded prose field, including JSON-shaped prose.
+    /// Hosts using this method own the selection of fields to classify.
+    ///
+    /// # Errors
+    /// Returns an error for analyzer failures or invalid character offsets.
+    pub fn classify_text(&self, text: &str) -> Result<Vec<Finding>, String> {
+        to_findings(text, self.analyze(text)?)
+    }
+
     fn analyze(&self, text: &str) -> Result<Vec<PresidioResult>, String> {
         let body = self.post(&self.request_body(text))?;
         serde_json::from_slice(&body)

@@ -1,0 +1,19 @@
+[package]
+name = "egress-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared local content classification and redaction without kernel or service dependencies"
+
+[dependencies]
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+httparse = { version = "1.10", optional = true }
+
+[features]
+default = []
+presidio = ["dep:httparse"]
+
+[lints]
+workspace = true
