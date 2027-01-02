@@ -59,9 +59,8 @@ fn generate_key() -> String {
 /// `(subject_type, subject_id)` would let either holder author the other's
 /// mail. `mint_key` enforces that **within this node's store** — it refuses a
 /// subject that already holds an active key unless `allow_existing` is set (the
-/// deliberate escape for key rotation). Cross-node uniqueness is a naming
-/// concern (agent names are machine-anchored, so they cannot collide across
-/// nodes), the store being per-node.
+/// deliberate escape for key rotation). The node an
+/// agent name belongs to is a record of its own ([`crate::agent_node`]).
 pub fn mint_key(
     store: &Arc<dyn AuthKeyStore>,
     secret: &str,
@@ -123,10 +122,12 @@ pub fn agent_store_key(name: &str) -> String {
 /// Enforces the same one-active-credential-per-subject uniqueness as
 /// [`mint_key`] (unless `allow_existing`, the rotation escape): two records
 /// must never claim one agent name, or either holder could author the other's
-/// mail behind the unforgeable `from`.
+/// mail behind the unforgeable `from`. The name is bound to `node_id` first, so
+/// rotation renews a credential on its own node and never moves the name.
 pub fn mint_agent_authz(
     store: &Arc<dyn AuthKeyStore>,
     record: AuthKeyRecord,
+    node_id: u64,
     allow_existing: bool,
 ) -> Result<(), AuthKeyStoreError> {
     if record.subject_type != SubjectType::Agent {
@@ -137,6 +138,9 @@ pub fn mint_agent_authz(
     }
     let bytes = record.encode().map_err(|e| {
         AuthKeyStoreError::Backend(format!("encode agent record {}: {e}", record.key_id))
+    })?;
+    crate::claim_agent_node(store, &record.subject_id, node_id).map_err(|error| {
+        AuthKeyStoreError::Backend(format!("agent {}: {error}", record.subject_id))
     })?;
     let key = agent_store_key(&record.subject_id);
     if allow_existing {
@@ -238,6 +242,9 @@ mod tests {
         fn get(&self, key_hash: &str) -> Result<Option<Vec<u8>>, AuthKeyStoreError> {
             Ok(self.records.lock().get(key_hash).cloned())
         }
+        fn get_linearizable(&self, key_hash: &str) -> Result<Option<Vec<u8>>, AuthKeyStoreError> {
+            self.get(key_hash)
+        }
         fn put(&self, key_hash: &str, record: &[u8]) -> Result<(), AuthKeyStoreError> {
             self.records
                 .lock()
@@ -333,7 +340,7 @@ mod tests {
     fn agent_authz_is_keyed_by_name_and_unique_per_subject() {
         let store: Arc<dyn AuthKeyStore> = Arc::new(MemStore::default());
 
-        mint_agent_authz(&store, record(), false).expect("first mint");
+        mint_agent_authz(&store, record(), 1, false).expect("first mint");
         // Keyed by name, disjoint from any hex key-hash.
         assert!(
             store.get(&agent_store_key("mac-ai")).unwrap().is_some(),
@@ -342,16 +349,16 @@ mod tests {
 
         // A second credential for the same agent is refused.
         assert!(
-            mint_agent_authz(&store, record(), false).is_err(),
+            mint_agent_authz(&store, record(), 1, false).is_err(),
             "one agent name, one active credential"
         );
         // ...unless rotation is made explicit.
-        mint_agent_authz(&store, record(), true).expect("rotation is allowed");
+        mint_agent_authz(&store, record(), 1, true).expect("rotation is allowed");
 
         // This path is agent-only; a non-agent subject is rejected.
         let mut svc = record();
         svc.subject_type = SubjectType::Service;
-        assert!(mint_agent_authz(&store, svc, false).is_err());
+        assert!(mint_agent_authz(&store, svc, 1, false).is_err());
     }
 
     /// An admin working from the audit view holds a hash, not a key.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{mint_agent_authz, revoke_key_hash};
+use crate::{agent_node::AGENT_NODE_KEY_PREFIX, mint_agent_authz, revoke_key_hash};
 use parking_lot::Mutex;
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::{
@@ -40,7 +40,9 @@ impl AuthKeyStore for Memory {
                 true
             }
         };
-        if self.lose_next_reply.swap(false, Ordering::SeqCst) {
+        if !key.starts_with(AGENT_NODE_KEY_PREFIX)
+            && self.lose_next_reply.swap(false, Ordering::SeqCst)
+        {
             return Err(AuthKeyStoreError::Backend(
                 "injected lost reply AFTER commit".into(),
             ));
@@ -91,7 +93,7 @@ fn candidate() -> AgentIssuanceIntent {
         schema_version: 2,
         binding: IssuanceBinding {
             issuer_sha256: "aa".repeat(32),
-            caller_id: "node-1".into(),
+            caller_id: node_caller_id(1),
             owner_id: "owner-1".into(),
             agent_name: "fixture-agent".into(),
             operation_id: "fixture-op-1".into(),
@@ -135,7 +137,7 @@ fn atomic_unsigned_intent_is_legacy_readable_but_never_authenticating() {
     let policy = Policy::default();
     let intent = commit(&store, &policy);
     let rows = store.list().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2, "the claim and its node");
     assert_eq!(rows[0].0, "agent:fixture-agent");
     let legacy = AuthKeyRecord::decode(&rows[0].1).unwrap();
     let mut sentinel = authorization();
@@ -162,7 +164,7 @@ fn same_operation_reuses_winning_identity_not_new_serial_or_time() {
     let replay = commit_agent_intent(&store, &policy, authorization(), losing).unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.intent, intent);
-    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.list().unwrap().len(), 2);
 }
 
 #[test]
@@ -198,7 +200,7 @@ fn known_op_never_bypasses_bound_identity_or_current_operator_revocation() {
         let mut expected = intent.binding.clone();
         match field {
             "issuer" => expected.issuer_sha256 = "bb".repeat(32),
-            "caller" => expected.caller_id = "node-2".into(),
+            "caller" => expected.caller_id = node_caller_id(2),
             _ => expected.owner_id = "owner-2".into(),
         }
         assert_eq!(
@@ -243,7 +245,7 @@ fn revocation_during_signing_prevents_final_commit() {
         }),
         Err(IssuanceError::NotAuthorized)
     );
-    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.list().unwrap().len(), 2);
 }
 
 #[test]
@@ -268,7 +270,7 @@ fn crash_at_intent_sign_final_and_response_boundaries_reuses_original_operation(
         }),
         Err(IssuanceError::Unknown(_))
     ));
-    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.list().unwrap().len(), 2);
     // F applies, its reply is lost. Query and replay recover that exact DER.
     concrete.lose_next_reply.store(true, Ordering::SeqCst);
     assert!(matches!(
@@ -329,7 +331,7 @@ fn concurrent_finalizers_all_return_only_selected_stored_der() {
         serde_json::from_slice::<FinalAgentCertificate>(&bytes).unwrap(),
         results[0]
     );
-    assert_eq!(store.list().unwrap().len(), 2);
+    assert_eq!(store.list().unwrap().len(), 3);
 }
 
 #[test]
@@ -357,7 +359,7 @@ fn no_intent_or_mismatched_signer_output_cannot_publish_a_final() {
             Err(IssuanceError::Invalid(_))
         ));
     }
-    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.list().unwrap().len(), 2);
 }
 
 #[test]
@@ -392,11 +394,11 @@ fn legacy_name_creation_never_uses_a_backends_weaker_default_cas() {
         }
     }
     let store: Arc<dyn AuthKeyStore> = Arc::new(AtomicOnly);
-    assert!(mint_agent_authz(&store, authorization(), false).is_err());
-    assert!(mint_agent_authz(&store, authorization(), true).is_err());
+    assert!(mint_agent_authz(&store, authorization(), 1, false).is_err());
+    assert!(mint_agent_authz(&store, authorization(), 1, true).is_err());
     let unsupported = kernel::hal::auth_key_store::NoopAuthKeyStore::arc();
-    assert!(mint_agent_authz(&unsupported, authorization(), false).is_err());
-    assert!(mint_agent_authz(&unsupported, authorization(), true).is_err());
+    assert!(mint_agent_authz(&unsupported, authorization(), 1, false).is_err());
+    assert!(mint_agent_authz(&unsupported, authorization(), 1, true).is_err());
 }
 
 #[test]
@@ -412,8 +414,8 @@ fn legacy_upsert_and_token_delete_cannot_erase_intent_final_or_future_reserved_k
         store.put(key, b"reserved future fixture").unwrap();
     }
     let before = store.list().unwrap();
-    assert!(mint_agent_authz(&store, authorization(), true).is_err());
-    assert!(mint_agent_authz(&store, authorization(), false).is_err());
+    assert!(mint_agent_authz(&store, authorization(), 1, true).is_err());
+    assert!(mint_agent_authz(&store, authorization(), 1, false).is_err());
     for (key, _) in &before {
         assert!(revoke_key_hash(&store, key).is_err(), "{key}");
     }
@@ -436,7 +438,7 @@ fn absent_legacy_rotation_cannot_overwrite_a_concurrent_intent_insert() {
     })
     .unwrap();
     *concrete.insert_after_legacy_read.lock() = Some(winning.clone());
-    assert!(mint_agent_authz(&store, authorization(), true).is_err());
+    assert!(mint_agent_authz(&store, authorization(), 1, true).is_err());
     assert_eq!(store.get("agent:fixture-agent").unwrap(), Some(winning));
     assert!(matches!(
         query_agent_issuance(&store, &policy, &candidate().binding),
@@ -448,10 +450,10 @@ fn absent_legacy_rotation_cannot_overwrite_a_concurrent_intent_insert() {
 fn existing_legacy_rotation_remains_compatible_and_cannot_be_adopted() {
     let (_, store) = memory();
     let policy = Policy::default();
-    mint_agent_authz(&store, authorization(), false).unwrap();
+    mint_agent_authz(&store, authorization(), 1, false).unwrap();
     let mut rotated = authorization();
     rotated.key_id = "new-legacy-key".into();
-    mint_agent_authz(&store, rotated.clone(), true).unwrap();
+    mint_agent_authz(&store, rotated.clone(), 1, true).unwrap();
     assert_eq!(
         AuthKeyRecord::decode(&store.get("agent:fixture-agent").unwrap().unwrap()).unwrap(),
         rotated
@@ -476,7 +478,7 @@ fn malformed_or_future_managed_rows_and_final_records_fail_closed() {
         row[MARKER] = marker;
         let bytes = serde_json::to_vec(&row).unwrap();
         store.put("agent:fixture-agent", &bytes).unwrap();
-        assert!(mint_agent_authz(&store, authorization(), true).is_err());
+        assert!(mint_agent_authz(&store, authorization(), 1, true).is_err());
         assert!(matches!(
             query_agent_issuance(&store, &policy, &candidate().binding),
             Err(IssuanceError::Unknown(_))

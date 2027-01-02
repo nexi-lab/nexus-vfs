@@ -54,7 +54,7 @@ fn candidate(name: &str, operation: &str, ca: &[u8], request: u8) -> AgentIssuan
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect(),
-            caller_id: "fixture-node".into(),
+            caller_id: auth::agent_issuance::node_caller_id(1),
             owner_id: "fixture-owner".into(),
             agent_name: name.into(),
             operation_id: operation.into(),
@@ -79,7 +79,9 @@ impl AuthKeyStore for LoseOneReply {
     }
     fn put_if_absent_atomic(&self, k: &str, v: &[u8]) -> Result<bool, AuthKeyStoreError> {
         let result = self.inner.put_if_absent_atomic(k, v)?;
-        if self.pending.swap(false, Ordering::SeqCst) {
+        if !k.starts_with(auth::agent_node::AGENT_NODE_KEY_PREFIX)
+            && self.pending.swap(false, Ordering::SeqCst)
+        {
             return Err(AuthKeyStoreError::Backend(
                 "injected reply loss after real Raft apply".into(),
             ));
@@ -140,7 +142,7 @@ async fn unsigned_winner_selected_der_and_all_crash_boundaries_survive_real_raft
     }
     assert_eq!(conflicts, 7);
     let winner = winner.unwrap();
-    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(store.list().unwrap().len(), 2);
     let stored = store
         .get_linearizable("agent:racing-agent")
         .unwrap()
@@ -148,7 +150,7 @@ async fn unsigned_winner_selected_der_and_all_crash_boundaries_survive_real_raft
     let old = AuthKeyRecord::decode(&stored).unwrap();
     assert!(old.is_expired(1));
     assert!(!old.revoked);
-    assert!(auth::mint_agent_authz(&store, record("racing-agent"), true).is_err());
+    assert!(auth::mint_agent_authz(&store, record("racing-agent"), 1, true).is_err());
     assert!(auth::revoke_key_hash(&store, "agent:racing-agent").is_err());
     assert_eq!(
         store
@@ -260,7 +262,7 @@ async fn unsigned_winner_selected_der_and_all_crash_boundaries_survive_real_raft
         AgentIssuanceState::Finalized { .. }
     ));
     let before = store.list().unwrap();
-    assert_eq!(before.len(), 6);
+    assert_eq!(before.len(), 10);
     drop(store);
     drop(kernel);
     registry.shutdown().released().await;
