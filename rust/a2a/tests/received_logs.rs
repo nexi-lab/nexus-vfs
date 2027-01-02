@@ -2,6 +2,11 @@
 //! what the permission check says of each.
 
 use a2a::{ensure_mailbox_stream, received_logs, sent_log_path};
+use contracts::lock_state::Locks;
+use kernel::abc::meta_store::MetaStore;
+use kernel::hal::distributed_coordinator::{
+    ClusterInfo, CoordinatorResult, DistributedCoordinator, ShareInfo,
+};
 use kernel::kernel::{Kernel, KernelError, OperationContext};
 use kernel::vfs_router::RouteResult;
 use kernel::{Permission, PermissionProvider};
@@ -31,6 +36,46 @@ impl PermissionProvider for ByNode {
     }
 }
 
+/// Holds the home zones of these nodes.
+struct HomesOf(Vec<u64>);
+
+impl DistributedCoordinator for HomesOf {
+    fn list_zones(&self, _: &Kernel) -> Vec<String> {
+        let homes = self.0.iter().map(|node| contracts::home_zone_id(*node));
+        homes.chain([contracts::ROOT_ZONE_ID.into()]).collect()
+    }
+    fn cluster_info(&self, _: &Kernel, _: &str) -> CoordinatorResult<ClusterInfo> {
+        unreachable!()
+    }
+    fn create_zone(&self, _: &Kernel, _: &str) -> CoordinatorResult<()> {
+        unreachable!()
+    }
+    fn remove_zone(&self, _: &Kernel, _: &str, _: bool) -> CoordinatorResult<()> {
+        unreachable!()
+    }
+    fn join_zone(&self, _: &Kernel, _: &str, _: bool) -> CoordinatorResult<()> {
+        unreachable!()
+    }
+    fn wire_mount(&self, _: &Kernel, _: &str, _: &str, _: &str) -> CoordinatorResult<()> {
+        unreachable!()
+    }
+    fn unwire_mount(&self, _: &Kernel, _: &str, _: &str) -> CoordinatorResult<()> {
+        unreachable!()
+    }
+    fn share_zone(&self, _: &Kernel, _: &str, _: &str) -> CoordinatorResult<ShareInfo> {
+        unreachable!()
+    }
+    fn lookup_share(&self, _: &Kernel, _: &str) -> CoordinatorResult<Option<ShareInfo>> {
+        unreachable!()
+    }
+    fn metastore_for_zone(&self, _: &Kernel, _: &str) -> CoordinatorResult<Arc<dyn MetaStore>> {
+        unreachable!()
+    }
+    fn locks_for_zone(&self, _: &Kernel, _: &str) -> CoordinatorResult<Arc<dyn Locks>> {
+        unreachable!()
+    }
+}
+
 fn context(agent: Option<&str>) -> OperationContext {
     let system = agent.is_none();
     OperationContext::new("test", contracts::ROOT_ZONE_ID, system, agent, system)
@@ -38,13 +83,22 @@ fn context(agent: Option<&str>) -> OperationContext {
 
 fn kernel_with(logs: impl IntoIterator<Item = String>) -> Kernel {
     let kernel = Kernel::new();
-    kernel
-        .vfs_router_arc()
-        .add_mount("/", contracts::ROOT_ZONE_ID, None, false);
+    let router = kernel.vfs_router_arc();
+    router.add_mount("/", contracts::ROOT_ZONE_ID, None, false);
+    let nodes = vec![1, 2, REFUSED, UNHEARD];
+    for node in &nodes {
+        router.add_mount(
+            &contracts::home_path(*node),
+            contracts::ROOT_ZONE_ID,
+            None,
+            false,
+        );
+    }
     kernel.set_permission_provider(Arc::new(Box::new(ByNode)));
     for path in logs {
         ensure_mailbox_stream(&kernel, &context(None), &path).expect("create the log");
     }
+    kernel.set_distributed_coordinator(Arc::new(HomesOf(nodes)));
     kernel
 }
 

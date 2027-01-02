@@ -1,7 +1,8 @@
 //! Which logs hold messages to an agent.
 //!
 //! Each sender keeps its own log in the home zone of its node, so a reader looks
-//! through the home zones this node holds. The directories are the only index.
+//! through the home zones this node holds, as the zones view names them: `/home`
+//! itself has no entry to list. Within a zone the directories are the only index.
 //! Who may be read is the permission check's to say, and every log is asked for.
 
 use crate::addresses::{agent_home_of, agent_of_segment, sent_log_path};
@@ -24,9 +25,9 @@ pub struct SentLog {
 pub struct ReceivedLogs {
     /// By sender, and by generation within one.
     pub logs: Vec<SentLog>,
-    /// What this node cannot answer yet, and why: a zone it does not hold or a
-    /// binding it has not heard of. It is no answer that nobody wrote, so the
-    /// reader looks again when the node hears more.
+    /// What this node cannot answer yet, and why: a home zone it holds and has
+    /// not mounted, or a binding it has not heard of. It is no answer that nobody
+    /// wrote, so the reader looks again when the node hears more.
     pub unsettled: Vec<String>,
 }
 
@@ -38,10 +39,18 @@ pub fn received_logs(
     reader: &str,
 ) -> Result<ReceivedLogs, KernelError> {
     let mut found = ReceivedLogs::default();
-    for node in children(kernel, contracts::HOME_BASE)? {
-        let Ok(node_id) = node.parse::<u64>() else {
-            continue;
-        };
+    let zones = kernel.readdir_paged(
+        contracts::ZONES_PATH_PREFIX,
+        contracts::ROOT_ZONE_ID,
+        ctx.is_admin,
+        0,
+        None,
+    );
+    for node_id in zones
+        .items
+        .iter()
+        .filter_map(|(zone, _)| contracts::home_zone_owner(zone))
+    {
         if let Err(error) = search_home(kernel, ctx, reader, node_id, &mut found) {
             found.unsettled.push(error.to_string());
         }
@@ -57,7 +66,11 @@ fn search_home(
     node_id: u64,
     found: &mut ReceivedLogs,
 ) -> Result<(), KernelError> {
-    let agents = format!("{}{A2A_INBOX_BASE}", contracts::home_path(node_id));
+    let home = contracts::home_path(node_id);
+    if kernel.try_stat(&home, contracts::ROOT_ZONE_ID)?.is_none() {
+        return Err(KernelError::WouldBlock(format!("{home} is not mounted")));
+    }
+    let agents = format!("{home}{A2A_INBOX_BASE}");
     for segment in children(kernel, &agents)? {
         let Some(sender) = agent_of_segment(&segment) else {
             continue;
