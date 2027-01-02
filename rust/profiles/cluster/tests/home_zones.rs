@@ -1269,6 +1269,23 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
             "{sent}: {listed:?}"
         );
     }
+    // `a2a::received_logs` walks down to it, and each level lists the next.
+    let home = second.id().to_string();
+    let agents = format!("{}/agents", contracts::home_path(second.id()));
+    let of_bob = format!("{agents}/bob");
+    for client in [&mut reader, &mut bob] {
+        for (directory, child) in [
+            (contracts::HOME_BASE, home.as_str()),
+            (&agents, "bob"),
+            (&of_bob, "generation-1"),
+        ] {
+            let listed = client.readdir_names(directory, "").await.expect("list");
+            let found = listed
+                .iter()
+                .any(|name| name.rsplit('/').next() == Some(child));
+            assert!(found, "{directory} lists {child}: {listed:?}");
+        }
+    }
 
     // Nobody else writes, creates or deletes there, and bob does so nowhere
     // else: not through another node, not in another agent's directory, not

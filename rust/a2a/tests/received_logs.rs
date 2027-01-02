@@ -38,6 +38,9 @@ fn context(agent: Option<&str>) -> OperationContext {
 
 fn kernel_with(logs: impl IntoIterator<Item = String>) -> Kernel {
     let kernel = Kernel::new();
+    kernel
+        .vfs_router_arc()
+        .add_mount("/", contracts::ROOT_ZONE_ID, None, false);
     kernel.set_permission_provider(Arc::new(Box::new(ByNode)));
     for path in logs {
         ensure_mailbox_stream(&kernel, &context(None), &path).expect("create the log");
