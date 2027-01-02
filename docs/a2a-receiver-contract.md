@@ -9,8 +9,9 @@ node, a remote client or a host adapter.
 SudoCode, Codex and Claude Code should expose the same two A2A model tools.
 
 * `agent_list()` returns entries with `name`, optional `description` and
-  `active`. A complete presence read determines activity. On incomplete discovery
-  report the failure explicitly. Never map a failed directory read to offline.
+  `active`. When a valid presence report is incomplete, keep the authorized
+  addresses and include a warning. In that case `active: false` means activity
+  is unknown. Never infer offline status from a failed directory read.
   Listing is read-only. It neither drains queued send results nor polls attention.
   Use the exact address accepted by `send` as the returned name. In particular,
   a subagent display name is not necessarily a unique routing address. Resolve
