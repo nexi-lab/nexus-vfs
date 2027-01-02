@@ -53,10 +53,12 @@ pub use mailbox_stamping_hook::MailboxStampingHook;
 // to them. Keep it that way — moving a symbol between these two lists is free,
 // dropping one from the root is a breaking change for the other repo.
 pub use addresses::{
-    agent_conversation_link_path, agent_state_path, conversation_id, conversation_reader_path,
-    conversation_transcript_path, is_conversation_reader_path, is_conversation_transcript_path,
-    A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, AGENT_STATE_SUFFIX, CONVERSATIONS_BASE,
-    MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES, TRANSCRIPT_LEAF,
+    agent_conversation_link_path, agent_home_of, agent_home_path, agent_of_segment,
+    agent_state_path, conversation_id, conversation_reader_path, conversation_transcript_path,
+    is_conversation_reader_path, is_conversation_transcript_path, is_message_log_path,
+    sent_log_path, AgentHome, A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT, AGENT_STATE_SUFFIX,
+    CONVERSATIONS_BASE, MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY, REPLICATED_PREFIXES,
+    TRANSCRIPT_LEAF,
 };
 // The envelope and the claimed suffixes ARE the public contract, not
 // internals: a consumer deciding whether a path is an A2A log, or what an

@@ -119,10 +119,7 @@ impl NativeInterceptHook for MailboxStampingHook {
         // reach another machine. Every message log is replicated now, so a
         // write this hook would stamp is a write it must also be willing to
         // refuse.
-        if self.fail_closed
-            && caller.is_none()
-            && crate::addresses::is_conversation_transcript_path(&c.path)
-        {
+        if self.fail_closed && caller.is_none() && crate::addresses::is_message_log_path(&c.path) {
             return Err(format!(
                 "fail-closed: A2A mailbox write to {} requires an authenticated \
                  agent identity (no agent_id on the caller)",
