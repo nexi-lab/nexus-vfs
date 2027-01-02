@@ -170,6 +170,16 @@ pub trait DistributedCoordinator: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The same content peers, for a caller that concludes something from a
+    /// peer's silence: an error unless a route is known for every member.
+    fn complete_zone_peers(
+        &self,
+        _kernel: &crate::kernel::Kernel,
+        _zone_id: &str,
+    ) -> CoordinatorResult<Vec<String>> {
+        Err("complete zone membership is unavailable".into())
+    }
+
     // ── Zone lifecycle ────────────────────────────────────────────────
 
     /// Create (or look up an existing) raft zone with `zone_id`.

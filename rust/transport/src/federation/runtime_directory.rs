@@ -1,20 +1,27 @@
-//! A zone's online Agents: a read-only fan-out over the existing authenticated
-//! peer pool. Every member of the zone may read it, as it may list the zone's
-//! Agents, and it carries names only.
+//! What a zone's Agents are doing: a read-only fan-out over the existing
+//! authenticated peer pool. Every member of the zone may read it, as it may
+//! list the zone's Agents; it carries a name and one word for each.
 
 use super::FederationClient;
 use contracts::runtime_status::{
-    online_agent_names, resolve_runtime_zone, ListRuntimesRequest, OnlineAgents, PresenceRequest,
-    RuntimeInventory,
+    resolve_runtime_zone, ListRuntimesRequest, PresenceRequest, RuntimeInventory, ZonePresence,
 };
 use contracts::{AgentContextError, OperationContext, RustCallError, RustService};
-use futures::{stream, StreamExt};
+use futures::future::join_all;
 use kernel::kernel::vfs_proto::{nexus_vfs_service_client::NexusVfsServiceClient, CallRequest};
 use kernel::kernel::Kernel;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 const NAME: &str = "runtime_directory";
+const METHOD: &str = "presence_v2";
+
+/// What all peers together are given. A first call to a peer dials it, and
+/// TCP, TLS and the call take about four round trips: 1.5 s over the 370 ms
+/// seen between two home networks. A peer that answers sooner is not waited
+/// for longer.
+const DEADLINE: Duration = Duration::from_secs(3);
 
 /// Reuses the coordinator's client; no new connection manager or runtime.
 pub fn install(
@@ -30,6 +37,14 @@ pub fn install(
     kernel.register_rust_service(NAME, service.clone(), service.exports())
 }
 
+/// The other nodes that hold Agents of a zone.
+#[derive(PartialEq, Eq)]
+struct Peers {
+    endpoints: Vec<String>,
+    /// Whether these are all of them.
+    complete: bool,
+}
+
 struct DirectoryService {
     kernel: Weak<Kernel>,
     client: Arc<FederationClient>,
@@ -37,7 +52,7 @@ struct DirectoryService {
 }
 
 impl DirectoryService {
-    fn peer_endpoints(&self, kernel: &Kernel, zone: &str) -> Result<Vec<String>, RustCallError> {
+    fn peers(&self, kernel: &Kernel, zone: &str) -> Result<Peers, RustCallError> {
         // Metadata authorization and host namespace routing are separate.
         // A pure agent uses node-local root; its mailbox can live in a shared
         // zone. The mount table and coordinator remain the routing SSOT.
@@ -49,30 +64,50 @@ impl DirectoryService {
             })?
             .ok_or_else(|| RustCallError::Internal("runtime namespace is unroutable".into()))?
             .zone_id;
-        let mut peers = kernel
-            .distributed_coordinator()
-            .zone_peers(kernel, &peer_zone);
-        peers.sort();
-        peers.dedup();
-        Ok(peers)
+        let coordinator = kernel.distributed_coordinator();
+        let (mut endpoints, mut complete) =
+            match coordinator.complete_zone_peers(kernel, &peer_zone) {
+                Ok(endpoints) => (endpoints, true),
+                Err(reason) => {
+                    tracing::info!(zone = %peer_zone, %reason, "runtime directory misses members");
+                    (coordinator.zone_peers(kernel, &peer_zone), false)
+                }
+            };
+        let routed = endpoints.len();
+        endpoints.retain(|endpoint| !endpoint.trim().is_empty());
+        endpoints.sort();
+        endpoints.dedup();
+        // Two members behind one address, or behind none, cannot both answer.
+        complete &= endpoints.len() == routed;
+        Ok(Peers {
+            endpoints,
+            complete,
+        })
     }
 }
 
 impl FederationClient {
-    /// One peer's inventory of `zone` for every owner, or nothing when the peer
-    /// cannot answer it.
-    async fn runtime_inventory(&self, endpoint: &str, zone: &str) -> Option<RuntimeInventory> {
+    /// One peer's inventory of `zone` for every owner, or why there is none.
+    async fn runtime_inventory(
+        &self,
+        endpoint: &str,
+        zone: &str,
+    ) -> Result<RuntimeInventory, String> {
         // A trusted node already has peer-plane authority; never forward a
         // client token or delegation.
         if !self.channels.uses_tls() {
-            return None;
+            return Err("this node has no identity to ask with".into());
         }
-        let channel = self.channels.channel_for(endpoint).await.ok()?;
+        let channel = self
+            .channels
+            .channel_for(endpoint)
+            .await
+            .map_err(|error| error.to_string())?;
         let payload = serde_json::to_vec(&ListRuntimesRequest {
             owner_id: None,
             zone_id: Some(zone.into()),
         })
-        .ok()?;
+        .map_err(|error| error.to_string())?;
         let response = NexusVfsServiceClient::new(channel)
             .call(tonic::Request::new(CallRequest {
                 method: "agent_runtime_list_v1".into(),
@@ -80,23 +115,29 @@ impl FederationClient {
                 auth_token: String::new(),
             }))
             .await
-            .ok()?
+            .map_err(|status| status.to_string())?
             .into_inner();
         if response.is_error {
-            return None;
+            return Err(String::from_utf8_lossy(&response.payload).into_owned());
         }
-        let envelope: serde_json::Value = serde_json::from_slice(&response.payload).ok()?;
-        let inventory: RuntimeInventory =
-            serde_json::from_value(envelope["result"].clone()).ok()?;
-        (inventory.version == 1
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&response.payload).map_err(|error| error.to_string())?;
+        let inventory: RuntimeInventory = serde_json::from_value(envelope["result"].clone())
+            .map_err(|error| error.to_string())?;
+        if inventory.version == 1
             && inventory.scope.complete
             && inventory.scope.owner_id.is_none()
             && inventory.scope.zone_id == zone
+            && !inventory.scope.registry_id.is_empty()
             && inventory
                 .instances
                 .iter()
-                .all(|item| item.instance.registry_id == inventory.scope.registry_id))
-        .then_some(inventory)
+                .all(|item| item.instance.registry_id == inventory.scope.registry_id)
+        {
+            Ok(inventory)
+        } else {
+            Err("its inventory is not the whole zone's".into())
+        }
     }
 }
 
@@ -105,7 +146,7 @@ impl RustService for DirectoryService {
         NAME
     }
     fn exports(&self) -> Vec<String> {
-        vec!["presence_v1".into()]
+        vec![METHOD.into()]
     }
 
     fn dispatch(
@@ -114,7 +155,7 @@ impl RustService for DirectoryService {
         payload: &[u8],
         ctx: &OperationContext,
     ) -> Result<Vec<u8>, RustCallError> {
-        if method != "presence_v1" {
+        if method != METHOD {
             return Err(RustCallError::NotFound);
         }
         let request: PresenceRequest = serde_json::from_slice(payload)
@@ -132,35 +173,39 @@ impl RustService for DirectoryService {
             .kernel
             .upgrade()
             .ok_or_else(|| RustCallError::Internal("runtime host retired".into()))?;
+        let peers = self.peers(&kernel, &zone)?;
         let mut inventories = vec![kernel.agent_registry().runtime_inventory(None, &zone)];
-        let peers = self.peer_endpoints(&kernel, &zone)?;
-        // Peers answer the node plane for every owner; only names leave this call.
-        // A peer that does not answer contributes no names: not seen online.
-        inventories.extend(self.client.block_on_safely(async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            stream::iter(peers)
-                .map(|endpoint| {
-                    let zone = &zone;
-                    async move {
-                        tokio::time::timeout_at(
-                            deadline,
-                            self.client.runtime_inventory(&endpoint, zone),
-                        )
+        let answers = self.client.block_on_safely(async {
+            let deadline = tokio::time::Instant::now() + DEADLINE;
+            join_all(peers.endpoints.iter().map(|endpoint| {
+                let ask = self.client.runtime_inventory(endpoint, &zone);
+                async move {
+                    tokio::time::timeout_at(deadline, ask)
                         .await
-                        .ok()
-                        .flatten()
-                    }
-                })
-                .buffer_unordered(4)
-                .filter_map(std::future::ready)
-                .collect::<Vec<_>>()
-                .await
-        }));
-        let online = OnlineAgents {
-            version: 1,
-            online: online_agent_names(&inventories),
-            zone_id: zone,
-        };
-        serde_json::to_vec(&online).map_err(|error| RustCallError::Internal(error.to_string()))
+                        .unwrap_or_else(|_| Err(format!("no answer within {DEADLINE:?}")))
+                        .map_err(|reason| (endpoint, reason))
+                }
+            }))
+            .await
+        });
+        for answer in answers {
+            match answer {
+                Ok(inventory) => inventories.push(inventory),
+                Err((endpoint, reason)) => {
+                    tracing::info!(%zone, %endpoint, %reason, "runtime directory misses a peer");
+                }
+            }
+        }
+        let registries: BTreeSet<_> = inventories
+            .iter()
+            .map(|inventory| &inventory.scope.registry_id)
+            .collect();
+        // One registry per member, and the same members as when they were
+        // asked: one that joined meanwhile was not heard.
+        let complete = peers.complete
+            && registries.len() == peers.endpoints.len() + 1
+            && self.peers(&kernel, &zone).is_ok_and(|now| now == peers);
+        serde_json::to_vec(&ZonePresence::merge(zone, complete, &inventories))
+            .map_err(|error| RustCallError::Internal(error.to_string()))
     }
 }
