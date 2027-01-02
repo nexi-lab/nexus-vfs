@@ -51,12 +51,14 @@ pub mod foreign_containment;
 pub mod legacy;
 pub mod mailbox_stamping_hook;
 pub mod mailbox_stamping_policy;
+pub mod received_logs;
 pub mod session;
 pub mod session_io;
 pub mod session_live;
 
 pub use foreign_containment::ForeignAgentMailboxOnly;
 pub use mailbox_stamping_hook::MailboxStampingHook;
+pub use received_logs::{received_logs, ReceivedLogs, SentLog};
 
 // The crate root is the stable surface: consumers spell `a2a::X` and never name
 // the module, so splitting addressing out of the stamping policy is invisible
@@ -67,7 +69,7 @@ pub use addresses::{
     agent_state_path, conversation_id, conversation_index, conversation_reader_path,
     conversation_root_path, conversation_transcript_path, is_conversation_reader_path,
     is_conversation_transcript_path, is_message_log_path, receiver_resource, sent_log_path,
-    valid_agent_segment, AgentHome, A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT,
+    sent_logs_pattern, valid_agent_segment, AgentHome, A2A_INBOX_BASE, AGENT_CONVERSATIONS_SEGMENT,
     AGENT_STATE_SUFFIX, CONVERSATIONS_BASE, MAILBOX_IO_PROFILE, MAILBOX_STREAM_CAPACITY,
     REPLICATED_PREFIXES, TRANSCRIPT_LEAF,
 };

@@ -1,7 +1,7 @@
 //! Production authorization and HTTP composition. Tuples and API keys share
 //! the credential consensus; transports share the daemon's identity and gate.
 
-use super::agent_home_writes::AgentHomeWrites;
+use super::agent_homes::AgentHomes;
 use super::{CommonArgs, ServiceBootCtx};
 use anyhow::{bail, Result};
 use kernel::kernel::{KernelError, OperationContext, ServiceDecl};
@@ -15,7 +15,7 @@ use transport::grpc::DataPlaneReady;
 #[derive(Clone, Default)]
 struct CallerBounds {
     /// Absent where no credential authority, and so no home zone, is served.
-    agent_homes: Option<Arc<AgentHomeWrites>>,
+    agent_homes: Option<Arc<AgentHomes>>,
 }
 
 impl CallerBounds {
@@ -100,11 +100,13 @@ impl PermissionProvider for ClusterPermissionProvider {
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
         self.bounds.check(path, None, Permission::Read, ctx)?;
+        if let Some(homes) = &self.bounds.agent_homes {
+            homes.check_published_read(path, owner_zone, ctx)?;
+        }
         #[cfg(feature = "rebac")]
         if let Some(relationships) = &self.relationships {
             relationships.check_published_read(path, owner_zone, ctx)?;
         }
-        let _ = owner_zone;
         Ok(())
     }
 }
@@ -135,8 +137,9 @@ pub(super) fn service_decls(
 ) -> Result<Vec<ServiceDecl>> {
     let bounds = CallerBounds {
         agent_homes: _ctx.credential_plane.as_ref().map(|plane| {
-            Arc::new(AgentHomeWrites {
+            Arc::new(AgentHomes {
                 node_id: zm.node_id(),
+                verifier: zm.foreign_ca_verifier(),
                 bindings: nexus_raft::auth_key_store::RaftAuthKeyStore::new_arc(
                     plane.consensus.clone(),
                     plane.runtime.clone(),

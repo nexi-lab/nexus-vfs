@@ -105,6 +105,22 @@ pub fn sent_log_path(node_id: u64, sender: &str, generation: u64, recipient: &st
     )
 }
 
+/// Matches every log of messages to `recipient`, by the path its home zone
+/// stores it at: the one a replicated append wakes a watch with. A match is a
+/// reason to look again ([`crate::received_logs`]) and proves nothing else.
+#[must_use]
+pub fn sent_logs_pattern(recipient: &str) -> String {
+    let mut literal = String::new();
+    for c in agent_segment(recipient).chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}') {
+            literal.extend(['[', c, ']']);
+        } else {
+            literal.push(c);
+        }
+    }
+    format!("{A2A_INBOX_BASE}/*/{GENERATION_PREFIX}*{SENT_SEGMENT}{literal}{TRANSCRIPT_LEAF}")
+}
+
 /// What a path inside a home zone is to the agents that write there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentHome {
@@ -463,6 +479,18 @@ mod tests {
         assert!(is_message_log_path(&conversation_transcript_path("c")));
         assert!(!is_conversation_transcript_path(&log));
         assert!(!is_message_log_path("/workspace/transcript"));
+    }
+
+    #[test]
+    fn the_pattern_of_received_logs_takes_the_recipient_literally() {
+        assert_eq!(
+            sent_logs_pattern("alice"),
+            "/agents/*/generation-*/sent/alice/transcript"
+        );
+        assert_eq!(
+            sent_logs_pattern("a*[b]/c"),
+            "/agents/*/generation-*/sent/a[*][[]b[]]%2Fc/transcript"
+        );
     }
 
     #[test]
