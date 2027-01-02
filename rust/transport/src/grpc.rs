@@ -346,7 +346,7 @@ pub(crate) fn resolve_request_identity(
     extensions: &tonic::Extensions,
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<OperationContext, Status> {
-    let peer = request_peer(foreign_ca_verifier, extensions);
+    let peer = request_peer(foreign_ca_verifier, extensions)?;
     let ctx = auth.resolve(&AuthCredentials {
         token,
         peer: peer.as_ref(),
@@ -366,21 +366,28 @@ pub(crate) fn resolve_request_identity(
 }
 
 /// The verified peer certificate of a request, classified against the current
-/// trust roots.
+/// trust roots. A node taken out of the cluster is refused here, whatever the
+/// provider makes of a caller without a certificate or what token it brings.
 fn request_peer(
     foreign_ca_verifier: &ForeignCaVerifierSlot,
     extensions: &tonic::Extensions,
-) -> Option<crate::auth::PeerIdentity> {
+) -> Result<Option<crate::auth::PeerIdentity>, Status> {
     // Reclassify against CURRENT roots even when the foreign set is empty.
     // A connection established before its last foreign anchor was removed
     // still carries that leaf; parsing it as local would revive its identity.
-    match foreign_ca_verifier.get() {
-        Some(v) => peer_identity::classify_from_extensions(
-            extensions,
-            v.cluster_ca_der(),
-            &v.foreign_anchors(),
-        ),
-        None => peer_identity::from_extensions(extensions),
+    let Some(verifier) = foreign_ca_verifier.get() else {
+        return Ok(peer_identity::from_extensions(extensions));
+    };
+    let peer = peer_identity::classify_from_extensions(
+        extensions,
+        verifier.cluster_ca_der(),
+        &verifier.foreign_anchors(),
+    );
+    match peer.as_ref().and_then(|peer| peer.node_id) {
+        Some(node) if verifier.is_removed_node(node) => Err(Status::permission_denied(format!(
+            "node {node} was removed from the cluster"
+        ))),
+        _ => Ok(peer),
     }
 }
 
@@ -459,7 +466,7 @@ impl VfsServiceImpl {
         match crate::call_dispatch::service_call(&req.get_ref().method) {
             Some((service, _)) if scope.reserves(service) => scope.admit_service(
                 service,
-                request_peer(&self.foreign_ca_verifier, req.extensions()).as_ref(),
+                request_peer(&self.foreign_ca_verifier, req.extensions())?.as_ref(),
             ),
             _ => Ok(()),
         }

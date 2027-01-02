@@ -35,6 +35,7 @@
 //! lingers in a stale trust root is harmless — `classify` rejects it — and the
 //! base path (no foreign CAs) is byte-for-byte the old `client_ca_root(cluster)`.
 
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 
@@ -195,6 +196,10 @@ pub struct FederatedClientCertVerifier {
     /// (`trust_domain_id` + DER, for classification). Both derive from the same
     /// `set_foreign_cas` input, so this is a cache, not a second source of truth.
     anchors: ArcSwap<Vec<ForeignCaAnchor>>,
+    /// The nodes taken out of the cluster, as the control zone records them.
+    /// Their certificates still chain to the cluster CA, so the handshake and
+    /// every request on a connection made before ask here.
+    removed_nodes: ArcSwap<HashSet<u64>>,
 }
 
 /// Sized wrapper so [`ArcSwap`] can atomically swap the trait-object verifier
@@ -219,6 +224,7 @@ impl FederatedClientCertVerifier {
             base_hints,
             inner: ArcSwap::from_pointee(VerifierCell(inner)),
             anchors: ArcSwap::from_pointee(Vec::new()),
+            removed_nodes: ArcSwap::from_pointee(HashSet::new()),
         }))
     }
 
@@ -236,6 +242,17 @@ impl FederatedClientCertVerifier {
     #[inline]
     pub fn foreign_anchors(&self) -> Arc<Vec<ForeignCaAnchor>> {
         self.anchors.load_full()
+    }
+
+    /// Replace the set of nodes taken out of the cluster.
+    pub fn set_removed_nodes(&self, removed: HashSet<u64>) {
+        self.removed_nodes.store(Arc::new(removed));
+    }
+
+    /// Whether `node_id` was taken out of the cluster.
+    #[inline]
+    pub fn is_removed_node(&self, node_id: u64) -> bool {
+        self.removed_nodes.load().contains(&node_id)
     }
 
     /// Atomically replace the trusted foreign CAs with `anchors` (cluster CA is
@@ -271,10 +288,24 @@ impl ClientCertVerifier for FederatedClientCertVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        self.inner
+        let verified = self
+            .inner
             .load()
             .0
-            .verify_client_cert(end_entity, intermediates, now)
+            .verify_client_cert(end_entity, intermediates, now)?;
+        if !self.removed_nodes.load().is_empty() {
+            use x509_parser::prelude::{FromDer, X509Certificate};
+            let (_, leaf) = X509Certificate::from_der(end_entity)
+                .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+            // A foreign certificate names no node of this cluster, and the
+            // request's own classification refuses it that role.
+            if super::node_identity_from_x509(&leaf).is_ok_and(|(_, id)| self.is_removed_node(id)) {
+                return Err(TlsError::InvalidCertificate(
+                    rustls::CertificateError::Revoked,
+                ));
+            }
+        }
+        Ok(verified)
     }
 
     #[inline]
@@ -432,17 +463,20 @@ mod tests {
     }
 
     fn mint_agent_der(name: &str, ca_der: &[u8], ca_key_pem: &str) -> Vec<u8> {
+        mint_uri_der(
+            &crate::agent_identity::agent_identity_uri(name),
+            ca_der,
+            ca_key_pem,
+        )
+    }
+
+    fn mint_uri_der(uri: &str, ca_der: &[u8], ca_key_pem: &str) -> Vec<u8> {
         let ca_pem = ::pem::encode(&::pem::Pem::new("CERTIFICATE", ca_der.to_vec()));
         let ca_key = KeyPair::from_pem(ca_key_pem).unwrap();
         let issuer = Issuer::from_ca_cert_pem(&ca_pem, ca_key).unwrap();
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut p = CertificateParams::default();
-        p.subject_alt_names = vec![SanType::URI(
-            crate::agent_identity::agent_identity_uri(name)
-                .as_str()
-                .try_into()
-                .unwrap(),
-        )];
+        p.subject_alt_names = vec![SanType::URI(uri.try_into().unwrap())];
         p.signed_by(&key, &issuer).unwrap().der().to_vec()
     }
 
@@ -508,6 +542,33 @@ mod tests {
             v.verify_client_cert(&der(), &[], now).is_err(),
             "admission withdrawn after the CA is cleared"
         );
+    }
+
+    /// A removed node's certificate still chains to the cluster CA. The
+    /// handshake refuses it, and only it: another node and an agent are admitted.
+    #[test]
+    fn a_removed_node_is_refused_and_no_one_else() {
+        let (ca_der, ca_key) = mint_ca("cluster");
+        let v = FederatedClientCertVerifier::new(&pem_of(&ca_der)).unwrap();
+        let node = |id| {
+            mint_uri_der(
+                &super::super::node_identity_uri("root", id),
+                &ca_der,
+                &ca_key,
+            )
+        };
+        let (stolen, kept) = (node(7), node(8));
+        let agent = mint_agent_der("win-ai", &ca_der, &ca_key);
+        let admitted = |der: &[u8]| {
+            v.verify_client_cert(&CertificateDer::from(der.to_vec()), &[], UnixTime::now())
+                .is_ok()
+        };
+        assert!(admitted(&stolen) && admitted(&kept) && admitted(&agent));
+
+        v.set_removed_nodes(HashSet::from([7]));
+        assert!(!admitted(&stolen));
+        assert!(admitted(&kept) && admitted(&agent));
+        assert!(v.is_removed_node(7) && !v.is_removed_node(8));
     }
 
     /// The accessors expose exactly what `classify_peer_cert` consumes:

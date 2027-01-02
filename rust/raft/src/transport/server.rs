@@ -32,13 +32,13 @@ use super::proto::nexus::raft::{
     NodeInfo as ProtoNodeInfo, PrepareReplicaControlReaderRequest,
     PrepareReplicaControlReaderResponse, ProposeRequest, ProposeResponse, QueryRequest,
     QueryResponse, RaftCommand, RaftQueryResponse, RaftResponse, ReadBlobRequest, ReadBlobResponse,
-    ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveVoterRequest,
-    RemoveVoterResponse, RenewLocalNodeCertificateRequest, RenewLocalNodeCertificateResponse,
-    RenewNodeCertificateRequest, RenewNodeCertificateResponse, RenewSessionAgentRequest,
-    ReplicateEntriesRequest, ReplicateEntriesResponse, RevokeAgentCertRequest,
-    RevokeAgentCertResponse, RevokeKeyRequest, RevokeKeyResponse, SearchCapabilities,
-    SnapshotChunkRequest, SnapshotChunkResponse, SnapshotEcStateRequest, SnapshotEcStateResponse,
-    StepMessageRequest, StepMessageResponse, UnregisterForeignCaRequest,
+    ReadZoneBlobRequest, RegisterForeignCaRequest, RegisterForeignCaResponse, RemoveNodeRequest,
+    RemoveNodeResponse, RemoveVoterRequest, RemoveVoterResponse, RenewLocalNodeCertificateRequest,
+    RenewLocalNodeCertificateResponse, RenewNodeCertificateRequest, RenewNodeCertificateResponse,
+    RenewSessionAgentRequest, ReplicateEntriesRequest, ReplicateEntriesResponse,
+    RevokeAgentCertRequest, RevokeAgentCertResponse, RevokeKeyRequest, RevokeKeyResponse,
+    SearchCapabilities, SnapshotChunkRequest, SnapshotChunkResponse, SnapshotEcStateRequest,
+    SnapshotEcStateResponse, StepMessageRequest, StepMessageResponse, UnregisterForeignCaRequest,
     UnregisterForeignCaResponse,
 };
 use super::{NodeAddress, Result, SharedPeerMap, TransportError};
@@ -202,7 +202,8 @@ impl RaftGrpcServer {
         let original = credentials.snapshot();
         listener_credentials(credentials.clone(), configured)?;
         let policy = super::node_authority::NodeControlPolicy::from_shared_tls(credentials.clone())
-            .map_err(TransportError::Connection)?;
+            .map_err(TransportError::Connection)?
+            .with_verifier(verifier.clone());
         let tls = configured
             .map(|_| {
                 lib::transport_primitives::SharedTlsListener::prepare(credentials.clone(), verifier)
@@ -2683,6 +2684,34 @@ impl ZoneApiService for ZoneApiServiceImpl {
         }
     }
 
+    async fn remove_node(
+        &self,
+        request: Request<RemoveNodeRequest>,
+    ) -> std::result::Result<Response<RemoveNodeResponse>, Status> {
+        let caller = super::node_authority::control_node_id(request.extensions())?;
+        let node_id = request.into_inner().node_id;
+        if node_id == caller {
+            return Err(Status::invalid_argument(
+                "a node does not remove itself; ask another member",
+            ));
+        }
+        let control = get_zone_node(&self.registry, contracts::CONTROL_ZONE_ID)?;
+        let was_member = control.is_replication_member(node_id);
+        crate::removed_node_store::RemovedNodeStore::new(
+            control,
+            tokio::runtime::Handle::current(),
+        )
+        .remove(node_id)
+        .map_err(Status::unavailable)?;
+        tracing::warn!(
+            node_id,
+            by = caller,
+            was_member,
+            "node removed from the cluster"
+        );
+        Ok(Response::new(RemoveNodeResponse { was_member }))
+    }
+
     async fn bind_agent_node(
         &self,
         request: Request<BindAgentNodeRequest>,
@@ -2695,7 +2724,10 @@ impl ZoneApiService for ZoneApiServiceImpl {
             .and_then(|slot| slot.read().as_ref().cloned());
         let outcome = match admin {
             Some(admin) => admin.bind(caller_cert_der, &req.agent_name).await,
-            None => Err("this node has no agent identity plane (auth-off)".to_string()),
+            None => Err(
+                "this node is still starting, or runs without TLS and has no agent names"
+                    .to_string(),
+            ),
         };
         Ok(Response::new(match outcome {
             Ok(bound) => BindAgentNodeResponse {
