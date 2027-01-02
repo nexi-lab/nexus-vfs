@@ -15,12 +15,18 @@
 //! reach a peer, the peer is fed one append at a time, each as soon as the
 //! one before it is delivered, and the backlog crosses at the link's rate.
 //!
+//! A link can be slow by its round trip alone. raft-rs generates an append
+//! per write, and a peer fed one append at a time takes one per round trip,
+//! so the leader joins those that wait into one: a peer that fell behind
+//! keeps up with a zone written to many times in each round trip.
+//!
 //! Topology: a founder (sole voter, leader) and a learner that joined by
 //! snapshot, behind a [`ThrottledLink`] in front of a [`LossyLink`] that
 //! passes everything and records the largest raft message and the snapshot
 //! transfers it forwards. One test takes the link down while the leader
-//! writes the backlog and brings it back slow; the other keeps a slow link
-//! up while the leader writes far more than it carries in one deadline.
+//! writes the backlog and brings it back slow; one keeps a slow link up
+//! while the leader writes far more than it carries in one deadline; one
+//! brings the link back with a long round trip while the leader is writing.
 
 #![cfg(all(feature = "grpc", has_protos))]
 
@@ -43,7 +49,7 @@ use nexus_raft::ZoneManager;
 use throttled_link::ThrottledLink;
 use zone_cluster::{consensus, eventually, found, has_key, join_as_learner, stop, write, Node};
 
-/// Both tests' backlogs stay inside what the leader retains for a peer, and
+/// Every test's backlog stays inside what the leader retains for a peer, and
 /// inside the one threshold it keeps behind what the peer acknowledged.
 const SNAPSHOT_THRESHOLD: u64 = 128;
 /// Bytes per second toward the learner once the link is back.
@@ -328,6 +334,106 @@ async fn a_pipelined_backlog_crosses_a_slow_link_one_append_at_a_time() {
         largest <= CALL_PAYLOAD_BYTES + PIPELINED_VALUE_BYTES,
         "no append carried more than one call's payload (largest {largest} bytes)"
     );
+
+    stop(learner).await;
+    stop(leader).await;
+}
+
+/// The round trip of the distant learner.
+const ROUND_TRIP: Duration = Duration::from_millis(300);
+/// What the leader writes while the learner catches up, and how often.
+const STREAM_ENTRIES: u64 = 400;
+const WRITE_EVERY: Duration = Duration::from_millis(20);
+/// How far behind the last write the learner may be.
+const STREAM_LAG_BOUND: Duration = Duration::from_secs(15);
+
+// One entry per round trip carries the stream in two minutes. Even where
+// each write takes the leader five times its interval, far more than the
+// bound is left when the writes end.
+const _: () = assert!(
+    STREAM_ENTRIES as u128 * (ROUND_TRIP.as_millis() - 5 * WRITE_EVERY.as_millis())
+        > 5 * STREAM_LAG_BOUND.as_millis()
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_that_fell_behind_keeps_up_with_writes_over_a_long_round_trip() {
+    // This binary's own process, and every test in it sets the same value.
+    std::env::set_var(
+        "NEXUS_SC_SNAPSHOT_THRESHOLD",
+        SNAPSHOT_THRESHOLD.to_string(),
+    );
+
+    let leader_node = Node::new();
+    let leader = found(&leader_node, vec![]).await;
+    let learner_node = Node::new();
+    let link = ThrottledLink::start(&learner_node.bind, 0).await;
+    let learner = ZoneManager::with_node_id(
+        "learner",
+        learner_node.id,
+        learner_node.dir.path().to_str().unwrap(),
+        vec![],
+        &learner_node.bind,
+        None,
+        Some(link.address().to_string()),
+        None,
+    )
+    .expect("learner");
+    join_as_learner(&learner, &learner_node, &leader_node, &link.endpoint()).await;
+    write(&leader, "/joined").await;
+    eventually("the learner holds the whole log", || async {
+        consensus(&learner).applied_index() >= consensus(&leader).commit_index()
+    })
+    .await;
+
+    // An append fails while the link is down, so the learner is fed one
+    // append at a time when it is back, and the writes never pause long
+    // enough for it to be seen caught up.
+    link.set_down(true);
+    write(&leader, "/missed").await;
+    let learner_send_error = || {
+        consensus(&leader)
+            .replication()
+            .peers
+            .into_iter()
+            .find(|peer| peer.node_id == learner_node.id)
+            .expect("learner progress")
+            .last_send_error
+    };
+    eventually("an append to the learner fails", || async {
+        learner_send_error().is_some()
+    })
+    .await;
+    link.set_reply_delay(ROUND_TRIP);
+    link.set_down(false);
+
+    let missed = consensus(&leader).commit_index();
+    let mut interval = tokio::time::interval(WRITE_EVERY);
+    let reconnecting = Instant::now();
+    let mut before = 0;
+    while consensus(&learner).applied_index() < missed {
+        assert!(
+            reconnecting.elapsed() < Duration::from_secs(60),
+            "the learner is reached again"
+        );
+        interval.tick().await;
+        write(&leader, &format!("/reconnecting/{before}")).await;
+        before += 1;
+    }
+    for i in 0..STREAM_ENTRIES {
+        interval.tick().await;
+        write(&leader, &format!("/stream/{i}")).await;
+    }
+    let written = Instant::now();
+    while consensus(&learner).applied_index() < consensus(&leader).commit_index() {
+        assert!(
+            written.elapsed() < STREAM_LAG_BOUND,
+            "the learner keeps up over a {ROUND_TRIP:?} round trip (applied {}, leader commit {})",
+            consensus(&learner).applied_index(),
+            consensus(&leader).commit_index()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(has_key(&learner, &format!("/stream/{}", STREAM_ENTRIES - 1)).await);
 
     stop(learner).await;
     stop(leader).await;

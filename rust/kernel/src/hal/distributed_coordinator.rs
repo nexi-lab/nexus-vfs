@@ -170,8 +170,8 @@ pub trait DistributedCoordinator: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// The same content peers, for callers that cannot infer absence from an
-    /// incomplete address book. Only an authoritative roster can certify zero.
+    /// The same content peers, for a caller that concludes something from a
+    /// peer's silence: an error unless a route is known for every member.
     fn complete_zone_peers(
         &self,
         _kernel: &crate::kernel::Kernel,

@@ -1639,8 +1639,8 @@ fn join_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("bootstrap join runtime: {e}"))
 }
 
-/// Both lookups use the same witness and local-node exclusions. Strict
-/// callers first account for every member, even the vote-only witnesses.
+/// The members that serve content to this node: not itself, and no witness,
+/// which only votes.
 fn content_endpoints(roster: Vec<(u64, String, String, bool)>, local_id: u64) -> Vec<String> {
     roster
         .into_iter()
@@ -1690,7 +1690,8 @@ impl DistributedCoordinator for RaftDistributedCoordinator {
     }
 
     fn zone_peers(&self, _kernel: &Kernel, zone_id: &str) -> Vec<String> {
-        // A best-effort fan-out can use every currently routed peer.
+        // SSOT — `ZoneManager::zone_peers` enumerates the ConfState
+        // roster, as far as its members have a route.
         let Some(zm) = self.zm() else {
             tracing::debug!(zone = %zone_id, "zone_peers: zm not available, returning empty");
             return Vec::new();

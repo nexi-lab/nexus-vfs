@@ -513,7 +513,7 @@ async fn live_source_binding_cleanup_cannot_remove_a_replacement() {
         .unregister_instance(&instance)
         .expect("retire first host");
     assert!(host.instance().is_none());
-    assert!(host.online_agents().is_err());
+    assert!(host.zone_presence().is_err());
     let new_instance = registry
         .register_instance(AgentDescriptor {
             pid: id.pid.clone(),
