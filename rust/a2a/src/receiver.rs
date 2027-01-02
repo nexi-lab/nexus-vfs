@@ -66,7 +66,7 @@ pub(super) fn check_append(
 pub(super) fn ordinary_record(
     actors: [&str; 2],
     bytes: &[u8],
-) -> Result<(usize, Option<String>), &'static str> {
+) -> Result<(usize, PeerEnvelope), &'static str> {
     let env = ordinary_envelope(bytes)?;
     let writer = actors
         .iter()
@@ -75,7 +75,7 @@ pub(super) fn ordinary_record(
     if env.to != actors[1 - writer] {
         return Err("not an ordinary message for this pair");
     }
-    Ok((writer, env.send_id.filter(|id| !id.is_empty())))
+    Ok((writer, env))
 }
 
 /// The VFS consumer identity includes both actor and subject. Accept the

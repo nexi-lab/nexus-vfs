@@ -373,6 +373,12 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         let (interval, head) = inbox.head("b", 0).unwrap();
         assert_eq!(interval, 0..1);
         assert!(head.is_some());
+        let offer = head.unwrap();
+        assert_eq!(offer.bytes, ONE);
+        assert_eq!(offer.record.envelope().body, "hello");
+        let message = a2a::PeerEnvelope::from_bytes(ONE).unwrap();
+        let legacy = a2a::PeerRecord::json_line(message, path, 83);
+        assert_eq!(offer.record, legacy);
         assert!(!inbox.commit("b", 0..0).unwrap());
         assert!(!inbox.commit("b", 0..2).unwrap());
         // The server advanced but the reply never reached this inbox.
@@ -1296,6 +1302,22 @@ fn mismatched_keyed_content_or_an_extra_tail_refuses_before_any_cursor_moves() {
 
 #[test]
 fn position_bound_sends_are_distinct_and_pending_identities_cannot_move() {
+    // Original SudoCode host receipts. Keep the exact pre-migration domain,
+    // field order, storage discriminator and byte/stream position semantics.
+    let env = a2a::PeerEnvelope::from_bytes(OLD).unwrap();
+    let log = "/archive/conversation";
+    assert_eq!(
+        a2a::PeerRecord::stream(env.clone(), log, 1, 0).delivery_id(),
+        "fbd7551652ab3e39961dd9dcebbc21afe9d16b0bf5da89f4cb905e81c60ea26a"
+    );
+    assert_eq!(
+        a2a::PeerRecord::stream(env.clone(), log, 1, 19).delivery_id(),
+        "2eac71f58e35e9956861b49c4e4433a9ad7a7c49f547abb27e99dc318e933760"
+    );
+    assert_eq!(
+        a2a::PeerRecord::json_line(env, log, 19).delivery_id(),
+        "701d524e3ccb2043275bdb0e62bfe83be752f87e894c05862908c4df2d71752a"
+    );
     let empty = [side("a", None), side("b", None)];
     let bytes = [OLD, b"\n"].concat();
     assert!(Import::prepare(History::JsonLines(&bytes), empty).is_err());

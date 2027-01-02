@@ -3141,11 +3141,15 @@ pub(crate) mod tests {
         let idle = held.head("alice", 0).unwrap();
         assert_eq!(idle, (3..3, None));
         let empty = idle.0;
-        let (offered, data) = held.head("alice", 0).unwrap();
-        let body = data.unwrap().to_vec();
+        let (offered, first) = held.head("alice", 0).unwrap();
+        let first = first.unwrap();
+        let body = first.bytes.to_vec();
+        let fourth = first.record;
         held.renew().unwrap();
-        let data = Some(body.as_slice());
-        assert_eq!(held.head("alice", 0).unwrap(), (3..4, data));
+        let (interval, again) = held.head("alice", 0).unwrap();
+        let again = again.unwrap();
+        assert_eq!((interval, again.bytes), (3..4, body.as_slice()));
+        assert_eq!(again.record, fourth);
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         // A preceding empty scan, a widened interval with either bound
         // correct and a future record must all leave this proof intact.
@@ -3158,15 +3162,26 @@ pub(crate) mod tests {
         let other = held.head("carol", 0).unwrap().0;
         assert_eq!(other, 1..2);
         assert!(held.commit("carol", other).unwrap());
-        assert_eq!(held.head("alice", 0).unwrap(), (4..5, data));
+        let (interval, next) = held.head("alice", 0).unwrap();
+        let next = next.unwrap();
+        assert_eq!((interval, next.bytes), (4..5, body.as_slice()));
+        let fifth = next.record;
+        assert_eq!(fourth.envelope(), fifth.envelope());
+        assert_ne!(fourth.delivery_id(), fifth.delivery_id());
         assert_eq!(commits.load(Ordering::SeqCst), 4);
         assert!(!held.commit("alice", 3..4).unwrap());
-        assert_eq!(held.head("alice", 0).unwrap(), (4..5, data));
+        let (interval, again) = held.head("alice", 0).unwrap();
+        let again = again.unwrap();
+        assert_eq!((interval, again.bytes), (4..5, body.as_slice()));
+        assert_eq!(again.record, fifth);
         assert_eq!(reads.load(Ordering::SeqCst), 4);
         held.release().unwrap();
         let mut replacement = RemoteReceiver::claim(&b).unwrap().into_inbox();
         assert!(!replacement.commit("alice", 4..5).unwrap());
-        assert_eq!(replacement.head("alice", 0).unwrap(), (4..5, data));
+        let (interval, after) = replacement.head("alice", 0).unwrap();
+        let after = after.unwrap();
+        assert_eq!((interval, after.bytes), (4..5, body.as_slice()));
+        assert_eq!(after.record, fifth);
         assert!(replacement.commit("alice", 4..5).unwrap());
         assert_eq!(replacement.head("alice", 0).unwrap(), (5..5, None));
 
@@ -3293,7 +3308,8 @@ pub(crate) mod tests {
         assert_eq!(raw.commit(), Err(ReceiveError::Lost));
         assert!(!retry.commit("bob", before.clone()).unwrap());
         assert_eq!(retry.head("bob", 0).unwrap().0, before);
-        assert_eq!(retry.head("bob", 0).unwrap().1, Some(original.data()));
+        let again = retry.head("bob", 0).unwrap().1.unwrap();
+        assert_eq!(again.bytes, original.data());
         let end = before.end;
         assert!(retry.commit("bob", before).unwrap());
         retry.release().unwrap();

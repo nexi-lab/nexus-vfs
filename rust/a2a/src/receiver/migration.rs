@@ -118,9 +118,9 @@ impl<'a> Import<'a> {
                     .ok_or_else(|| invalid("incomplete legacy JSONL line"))?;
                 data.strip_suffix(b"\r").unwrap_or(data)
             };
-            let (writer, send_id) = super::ordinary_record(actors, bytes).map_err(invalid)?;
+            let (writer, env) = super::ordinary_record(actors, bytes).map_err(invalid)?;
             let recipient = 1 - writer;
-            if let Some(id) = send_id {
+            if let Some(id) = env.send_id.filter(|id| !id.is_empty()) {
                 // A legacy export cannot prove the issuance bound. Even a
                 // valid ticket would start receipt retirement mid-import.
                 if ticket_tail(id.as_bytes())?.is_some() {
@@ -138,7 +138,7 @@ impl<'a> Import<'a> {
                     return Err(invalid("legacy send ID reused with different bytes"));
                 }
             } else {
-                // SudoCode binds an ID-less delivery to its backend and position.
+                // PeerRecord binds an ID-less delivery to its backend and position.
                 // Do not turn an outstanding offer into a different delivery.
                 if source[recipient] < end && (!framed || end != records.len() as u64 + 1) {
                     return Err(invalid("pending ID-less record would change identity"));

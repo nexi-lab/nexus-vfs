@@ -2,6 +2,7 @@
 //! Only the receiving host knows how to present a message to its user.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Scheduling intent. Neither variant can cancel an operation or grant consent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,5 +75,64 @@ impl PeerEnvelope {
             return None;
         }
         serde_json::from_slice(bytes).ok()
+    }
+}
+
+/// Host receipt identity derived from the stored message and its provenance.
+/// A record is data. Only the issuing receiver can commit its interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerRecord {
+    envelope: PeerEnvelope,
+    delivery_id: String,
+}
+
+impl PeerRecord {
+    /// Old streams can pack several lines into one committed frame. Their
+    /// identities include the frame's exclusive end and the line's byte start.
+    #[must_use]
+    pub fn stream(envelope: PeerEnvelope, path: &str, end: u64, within: u64) -> Self {
+        Self::new(envelope, path, true, end, within)
+    }
+
+    /// Byte log reads can regroup lines across calls. Use the absolute start.
+    #[must_use]
+    pub fn json_line(envelope: PeerEnvelope, path: &str, start: u64) -> Self {
+        Self::new(envelope, path, false, start, 0)
+    }
+
+    fn new(envelope: PeerEnvelope, path: &str, framed: bool, position: u64, within: u64) -> Self {
+        let mut hash = Sha256::new();
+        if envelope.send_id.as_deref().is_none_or(str::is_empty) {
+            // Two identical ID-less sends at different positions are distinct.
+            // Preserve the original receipt domain and big-endian layout.
+            hash.update(b"scode-mailbox-record-v1\0");
+            hash.update((path.len() as u64).to_be_bytes());
+            hash.update(path.as_bytes());
+            hash.update([u8::from(framed)]);
+            hash.update(position.to_be_bytes());
+            hash.update(within.to_be_bytes());
+        }
+        // Existing host receipts bind the known fields in canonical order.
+        // The original wire bytes remain authoritative for storage and retry.
+        hash.update(envelope.to_bytes());
+        Self {
+            envelope,
+            delivery_id: format!("{:x}", hash.finalize()),
+        }
+    }
+
+    #[must_use]
+    pub fn envelope(&self) -> &PeerEnvelope {
+        &self.envelope
+    }
+
+    #[must_use]
+    pub fn into_envelope(self) -> PeerEnvelope {
+        self.envelope
+    }
+
+    #[must_use]
+    pub fn delivery_id(&self) -> &str {
+        &self.delivery_id
     }
 }

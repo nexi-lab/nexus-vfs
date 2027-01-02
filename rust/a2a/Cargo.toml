@@ -31,6 +31,8 @@ uuid = { version = "1", features = ["v4"] }
 # the other repo, which re-exports this function rather than reimplementing it —
 # must derive byte-identical ids, so the hash lives here with the address SSOT.
 blake3 = { workspace = true }
+# Stable delivery identities already persisted by SudoCode hosts.
+sha2 = "0.10"
 data-encoding = { version = "2.11", optional = true }
 
 [lints]

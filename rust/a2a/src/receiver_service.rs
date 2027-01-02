@@ -2,7 +2,7 @@
 //! The service retains only bounded, short-lived capabilities. A service
 //! restart loses the capabilities, never a durable consumer position.
 
-use super::Receiver;
+use super::{PeerEnvelope, PeerRecord, Receiver};
 use contracts::lock_state::LeaseWindow;
 use contracts::{RustCallError, RustService};
 use kernel::kernel::stream_delivery::{StreamLease, StreamReceipt, STREAM_INSPECTION_BATCH};
@@ -808,6 +808,14 @@ struct Head<'a> {
     committing: bool,
 }
 
+/// The original bytes and the checked delivery derived from the same proof.
+/// The host may move the record into its journal without retaining the bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PeerOffer<'a> {
+    pub bytes: &'a [u8],
+    pub record: PeerRecord,
+}
+
 impl<'a> RemoteInbox<'a> {
     /// Observe new contacts and every selected empty conversation together.
     /// A passive watch holds no frame proofs and spends no pending slots.
@@ -959,7 +967,7 @@ impl<'a> RemoteInbox<'a> {
         &mut self,
         peer: &str,
         timeout_ms: u64,
-    ) -> Result<(Range<u64>, Option<&[u8]>), ReceiveError> {
+    ) -> Result<(Range<u64>, Option<PeerOffer<'_>>), ReceiveError> {
         check_wait(self.live()?, timeout_ms)?;
         if self.pending.get(peer).is_some_and(|head| head.committing) {
             self.finish(peer)?;
@@ -968,7 +976,11 @@ impl<'a> RemoteInbox<'a> {
         if !self.has_capacity_for(peer) {
             return Err(ReceiveError::Busy);
         }
-        if !self.pending.contains_key(peer) {
+        let envelope = if let Some(head) = self.pending.get(peer) {
+            // This immutable proof already passed the pair and direction
+            // checks. Keep only one copy of its possibly large payload.
+            PeerEnvelope::from_bytes(head.proof.data()).ok_or(ReceiveError::IncompatibleFrame)?
+        } else {
             // We have room. If the server does not, at least one proof was
             // stranded by a lost read reply or a previous raw reader. Waiting
             // cannot restore it. Retire this grant and rescan on a fresh one.
@@ -978,7 +990,7 @@ impl<'a> RemoteInbox<'a> {
             let Some(proof) = proof else {
                 return Ok((position..position, None));
             };
-            let (writer, _) =
+            let (writer, envelope) =
                 super::receiver::ordinary_record([self.seat.actor(), peer], proof.data())
                     .map_err(|_| ReceiveError::IncompatibleFrame)?;
             let end = proof.interval.end;
@@ -993,10 +1005,18 @@ impl<'a> RemoteInbox<'a> {
                 self.finish(peer)?;
                 return Ok((end..end, None));
             }
-        }
-        self.live()?;
+            envelope
+        };
+        let cid = crate::conversation_id(self.seat.actor(), peer);
+        let path = crate::conversation_transcript_path(&cid);
         let head = self.pending.get(peer).ok_or(ReceiveError::Lost)?;
-        Ok((head.proof.interval.clone(), Some(head.proof.data())))
+        let record = PeerRecord::stream(envelope, &path, head.proof.interval.end, 0);
+        self.live()?;
+        let offer = PeerOffer {
+            bytes: head.proof.data(),
+            record,
+        };
+        Ok((head.proof.interval.clone(), Some(offer)))
     }
 }
 
@@ -1164,7 +1184,8 @@ mod tests {
         assert_eq!(prior.commit(), Err(ReceiveError::Lost));
         drop(delayed);
         assert!(!inbox.commit("bob", 0..1).unwrap());
-        assert_eq!(inbox.head("bob", 0).unwrap(), (0..1, Some(prior.data())));
+        let (interval, offer) = inbox.head("bob", 0).unwrap();
+        assert_eq!((interval, offer.unwrap().bytes), (0..1, prior.data()));
         inbox.renew().unwrap();
         assert!(inbox.commit("bob", 0..1).unwrap());
         assert_eq!(prior.commit(), Err(ReceiveError::Lost));
@@ -1312,16 +1333,20 @@ mod tests {
     fn locally_full_dispatcher_defers_only_new_contacts() {
         let calls = Mutex::new(Vec::new());
         let mut inbox = recorded(&calls, || Ok(())).into_inbox();
-        let (interval, bytes) = inbox.head("bob", 0).unwrap();
-        let bytes = bytes.unwrap().to_vec();
+        let (interval, offer) = inbox.head("bob", 0).unwrap();
+        let offer = offer.unwrap();
+        let bytes = offer.bytes.to_vec();
+        let record = offer.record;
         for n in 1..MAX_PENDING {
             assert!(inbox.head(&format!("peer{n}"), 0).unwrap().1.is_some());
         }
         assert!(inbox.has_capacity_for("bob"));
         assert!(!inbox.has_capacity_for("carol"));
         assert_eq!(inbox.head("carol", 0), Err(ReceiveError::Busy));
-        let same = (0..1, Some(bytes.as_slice()));
-        assert_eq!(inbox.head("bob", 0).unwrap(), same);
+        let (again, offer) = inbox.head("bob", 0).unwrap();
+        let offer = offer.unwrap();
+        assert_eq!((again, offer.bytes), (0..1, bytes.as_slice()));
+        assert_eq!(offer.record, record);
         assert!(!inbox.commit("bob", 0..0).unwrap());
         assert!(!inbox.commit("bob", 0..2).unwrap());
         assert!(!inbox.has_capacity_for("carol"));
