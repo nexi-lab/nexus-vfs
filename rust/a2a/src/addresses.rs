@@ -47,6 +47,51 @@ pub const MAILBOX_STREAM_CAPACITY: usize = 65_536;
 /// (`--cluster-init-mount /agents=<zone>`) must agree on.
 pub const A2A_INBOX_BASE: &str = "/agents";
 
+/// Where the agent `agent_name` keeps what it writes: in the home zone of its
+/// node, one directory per generation of the name's node binding. A name that
+/// moves starts a new directory, and the one it left takes no more writes.
+#[must_use]
+pub fn agent_home_path(node_id: u64, agent_name: &str, generation: u64) -> String {
+    format!(
+        "{}{A2A_INBOX_BASE}/{agent_name}/{generation}",
+        contracts::home_path(node_id)
+    )
+}
+
+/// What a path inside a home zone is to the agents that write there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentHome<'a> {
+    /// In the directory of one generation of an agent ([`agent_home_path`]).
+    Of {
+        agent_name: &'a str,
+        generation: u64,
+    },
+    /// In no agent's directory, or above several of them.
+    Shared,
+}
+
+/// Reads `zone_path`, a path as its home zone stores it; `None` outside the
+/// agents' part of the zone.
+#[must_use]
+pub fn agent_home_of(zone_path: &str) -> Option<AgentHome<'_>> {
+    let mut segments = zone_path.split('/').filter(|s| !matches!(*s, "" | "."));
+    match segments.next() {
+        // The zone itself holds every agent's directory.
+        None => return Some(AgentHome::Shared),
+        Some(first) if first != A2A_INBOX_BASE.trim_start_matches('/') => return None,
+        Some(_) => {}
+    }
+    let home = segments.next().and_then(|agent_name| {
+        let written = segments.next()?;
+        let generation: u64 = written.parse().ok()?;
+        (generation.to_string() == written).then_some(AgentHome::Of {
+            agent_name,
+            generation,
+        })
+    });
+    Some(home.unwrap_or(AgentHome::Shared))
+}
+
 /// Suffix of an agent's replicated attention-state stream — sibling to the
 /// agent's other entries under the same `{A2A_INBOX_BASE}/{name}` presence.
 pub const AGENT_STATE_SUFFIX: &str = "/state";
@@ -296,6 +341,32 @@ pub fn is_conversation_reader_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_home_is_read_back_from_the_path_its_zone_stores() {
+        let path = agent_home_path(7, "bob", 2);
+        let stored = path.strip_prefix(&contracts::home_path(7)).unwrap();
+        let bob = Some(AgentHome::Of {
+            agent_name: "bob",
+            generation: 2,
+        });
+        assert_eq!(agent_home_of(stored), bob);
+        assert_eq!(agent_home_of("/agents/bob/2/conversations/x"), bob);
+        // Another spelling of the same place is the same place.
+        assert_eq!(agent_home_of("//agents/./bob//2/"), bob);
+        for shared in [
+            "/",
+            "/agents",
+            "/agents/bob",
+            "/agents/bob/02",
+            "/agents/bob/x",
+        ] {
+            assert_eq!(agent_home_of(shared), Some(AgentHome::Shared), "{shared}");
+        }
+        for outside in ["/notes.txt", "/agentsfoo/bob/2"] {
+            assert_eq!(agent_home_of(outside), None, "{outside}");
+        }
+    }
 
     /// One conversation per unordered pair, derivable by either side alone.
     /// A cross-language pin.

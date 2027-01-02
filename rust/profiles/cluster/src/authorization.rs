@@ -1,6 +1,7 @@
 //! Production authorization and HTTP composition. Tuples and API keys share
 //! the credential consensus; transports share the daemon's identity and gate.
 
+use super::agent_home_writes::AgentHomeWrites;
 use super::{CommonArgs, ServiceBootCtx};
 use anyhow::{bail, Result};
 use kernel::kernel::{KernelError, OperationContext, ServiceDecl};
@@ -9,11 +10,36 @@ use kernel::{Permission, PermissionProvider};
 use std::sync::Arc;
 use transport::grpc::DataPlaneReady;
 
+/// What bounds a caller whatever the relationships grant: a foreign agent to its
+/// mailbox, and the agents' part of a home zone to the agent that owns it.
+#[derive(Clone, Default)]
+struct CallerBounds {
+    /// Absent where no credential authority, and so no home zone, is served.
+    agent_homes: Option<Arc<AgentHomeWrites>>,
+}
+
+impl CallerBounds {
+    fn check(
+        &self,
+        path: &str,
+        route: Option<&RouteResult>,
+        permission: Permission,
+        ctx: &OperationContext,
+    ) -> Result<(), KernelError> {
+        a2a::foreign_containment::ForeignAgentMailboxOnly.check(path, route, permission, ctx)?;
+        match &self.agent_homes {
+            Some(homes) => homes.check(path, route, permission, ctx),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Mandatory relationship enforcement supplied only by authenticated cluster
 /// composition. This checks the original caller, not the service's privileges.
 /// It does not establish a durable Session/storage association.
 #[cfg(feature = "rebac")]
 pub struct CurrentResourceGrants {
+    bounds: CallerBounds,
     relationships: Arc<nexus_rebac::RebacPermissionProvider>,
 }
 
@@ -29,20 +55,15 @@ impl CurrentResourceGrants {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        a2a::foreign_containment::ForeignAgentMailboxOnly.check(
-            path,
-            Some(route),
-            permission,
-            ctx,
-        )?;
+        self.bounds.check(path, Some(route), permission, ctx)?;
         self.relationships
             .check_current_grants(path, route, permission, ctx)
     }
 }
 
 /// The cluster's single permission slot enforces both policies, in order.
-/// Foreign containment bounds trust-domain authority even when relationships grant access.
 struct ClusterPermissionProvider {
+    bounds: CallerBounds,
     #[cfg(feature = "rebac")]
     relationships: Option<Arc<nexus_rebac::RebacPermissionProvider>>,
 }
@@ -55,7 +76,7 @@ impl PermissionProvider for ClusterPermissionProvider {
         permission: Permission,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        a2a::foreign_containment::ForeignAgentMailboxOnly.check(path, route, permission, ctx)?;
+        self.bounds.check(path, route, permission, ctx)?;
         #[cfg(feature = "rebac")]
         if let Some(relationships) = &self.relationships {
             // The mount owner, rather than the caller's ambient zone, owns the
@@ -78,12 +99,7 @@ impl PermissionProvider for ClusterPermissionProvider {
         owner_zone: &str,
         ctx: &OperationContext,
     ) -> Result<(), KernelError> {
-        a2a::foreign_containment::ForeignAgentMailboxOnly.check(
-            path,
-            None,
-            Permission::Read,
-            ctx,
-        )?;
+        self.bounds.check(path, None, Permission::Read, ctx)?;
         #[cfg(feature = "rebac")]
         if let Some(relationships) = &self.relationships {
             relationships.check_published_read(path, owner_zone, ctx)?;
@@ -114,9 +130,20 @@ pub(super) fn validate(common: &CommonArgs) -> Result<()> {
 pub(super) fn service_decls(
     common: &CommonArgs,
     _ctx: &mut ServiceBootCtx,
-    _zm: &nexus_raft::ZoneManager,
+    zm: &nexus_raft::ZoneManager,
     _ready: Arc<DataPlaneReady>,
 ) -> Result<Vec<ServiceDecl>> {
+    let bounds = CallerBounds {
+        agent_homes: _ctx.credential_plane.as_ref().map(|plane| {
+            Arc::new(AgentHomeWrites {
+                node_id: zm.node_id(),
+                bindings: nexus_raft::auth_key_store::RaftAuthKeyStore::new_arc(
+                    plane.consensus.clone(),
+                    plane.runtime.clone(),
+                ),
+            })
+        }),
+    };
     #[cfg(feature = "rebac")]
     let store = if common.enable_rebac {
         let plane = _ctx.credential_plane.as_ref().ok_or_else(|| {
@@ -140,6 +167,7 @@ pub(super) fn service_decls(
         _ctx.current_resource_grants = if _ctx.auth_armed {
             relationships.as_ref().map(|relationships| {
                 Arc::new(CurrentResourceGrants {
+                    bounds: bounds.clone(),
                     relationships: Arc::clone(relationships),
                 })
             })
@@ -151,6 +179,7 @@ pub(super) fn service_decls(
         name: "authorization".into(),
         install: Box::new(move |kernel| {
             let provider = ClusterPermissionProvider {
+                bounds,
                 #[cfg(feature = "rebac")]
                 relationships,
             };
@@ -180,8 +209,8 @@ pub(super) fn service_decls(
                         std::net::Ipv6Addr::LOCALHOST.into()
                     });
                 }
-                let credentials = _zm.registry().shared_tls();
-                let (scheme, channels) = match _zm.node_tls().map_err(anyhow::Error::msg)? {
+                let credentials = zm.registry().shared_tls();
+                let (scheme, channels) = match zm.node_tls().map_err(anyhow::Error::msg)? {
                     Some(_) => {
                         let channels = Arc::new(PeerChannelCache::with_tls(
                             PeerChannelConfig::default(),
@@ -269,6 +298,7 @@ mod tests {
         assert!(context.is_system && context.is_admin);
         let kernel = kernel::kernel::Kernel::new();
         let provider = ClusterPermissionProvider {
+            bounds: CallerBounds::default(),
             #[cfg(feature = "rebac")]
             relationships: None,
         };
