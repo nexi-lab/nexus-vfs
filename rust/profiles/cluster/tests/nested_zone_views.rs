@@ -137,7 +137,12 @@ fn a_home_log_keeps_its_offsets_when_its_inode_is_recreated(storage_upgrade: boo
     let other = a2a::sent_log_path(41, "bob", 2, "alice");
     create(&other);
     assert_eq!(append(&other, b"moved"), 0);
-    let read = |path, at| kernel.sys_stream_read_at(path, at, 0, &bob).unwrap().unwrap();
+    let read = |path, at| {
+        kernel
+            .sys_stream_read_at(path, at, 0, &bob)
+            .unwrap()
+            .unwrap()
+    };
     assert_eq!(read(&path, 0), (b"before".to_vec(), 1));
     assert_eq!(read(&path, 1), (b"after".to_vec(), 2));
     assert_eq!(read(&other, 0), (b"moved".to_vec(), 1));
