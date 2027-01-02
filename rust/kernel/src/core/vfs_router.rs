@@ -275,7 +275,7 @@ fn shadows_surface(local: &Option<RouteResult>, mount_point: &str) -> bool {
 
 impl RouteResult {
     /// Zone-local metadata key for this visible spelling.
-    pub(crate) fn logical_path<'a>(&'a self, visible: &'a str) -> std::borrow::Cow<'a, str> {
+    pub fn logical_path<'a>(&'a self, visible: &'a str) -> std::borrow::Cow<'a, str> {
         if let Some(path) = &self.driver_zone_path {
             path.as_str().into()
         } else if self.target_zone_id.is_some() {

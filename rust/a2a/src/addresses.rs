@@ -47,6 +47,96 @@ pub const MAILBOX_STREAM_CAPACITY: usize = 65_536;
 /// (`--cluster-init-mount /agents=<zone>`) must agree on.
 pub const A2A_INBOX_BASE: &str = "/agents";
 
+const GENERATION_PREFIX: &str = "generation-";
+
+/// Path segment introducing the logs of what an agent sent, one per recipient.
+const SENT_SEGMENT: &str = "/sent/";
+
+/// An agent name as one path segment. A foreign agent is known by a name with
+/// slashes in it. Every name has one spelling, and [`agent_of_segment`] reads
+/// back no other.
+fn agent_segment(agent_name: &str) -> String {
+    let dots = matches!(agent_name, "." | "..");
+    let mut segment = String::with_capacity(agent_name.len());
+    for c in agent_name.chars() {
+        if c.is_ascii_control() || matches!(c, '%' | '/' | '\\') || (dots && c == '.') {
+            segment.push_str(&format!("%{:02X}", u32::from(c)));
+        } else {
+            segment.push(c);
+        }
+    }
+    segment
+}
+
+/// The agent a path segment names; `None` unless [`agent_segment`] wrote it.
+#[must_use]
+pub fn agent_of_segment(segment: &str) -> Option<String> {
+    let mut parts = segment.split('%');
+    let mut name = parts.next()?.to_owned();
+    for part in parts {
+        let code = u8::from_str_radix(part.get(..2)?, 16).ok()?;
+        name.push(char::from(code));
+        name.push_str(&part[2..]);
+    }
+    (!name.is_empty() && agent_segment(&name) == segment).then_some(name)
+}
+
+/// Where the agent `agent_name` keeps what it writes: in the home zone of its
+/// node, one directory per generation of the name's node binding. A name that
+/// moves starts a new directory, and the one it left takes no more writes. The
+/// directory says what its number counts, for a reader who knows only the path.
+#[must_use]
+pub fn agent_home_path(node_id: u64, agent_name: &str, generation: u64) -> String {
+    format!(
+        "{}{A2A_INBOX_BASE}/{}/{GENERATION_PREFIX}{generation}",
+        contracts::home_path(node_id),
+        agent_segment(agent_name)
+    )
+}
+
+/// The log of what `sender` sent to `recipient`, in the sender's own directory
+/// ([`agent_home_path`]). It holds one side of the conversation.
+#[must_use]
+pub fn sent_log_path(node_id: u64, sender: &str, generation: u64, recipient: &str) -> String {
+    format!(
+        "{}{SENT_SEGMENT}{}{TRANSCRIPT_LEAF}",
+        agent_home_path(node_id, sender, generation),
+        agent_segment(recipient)
+    )
+}
+
+/// What a path inside a home zone is to the agents that write there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentHome {
+    /// In the directory of one generation of an agent ([`agent_home_path`]).
+    Of { agent_name: String, generation: u64 },
+    /// In no agent's directory, or above several of them.
+    Shared,
+}
+
+/// Reads `zone_path`, a path as its home zone stores it; `None` outside the
+/// agents' part of the zone.
+#[must_use]
+pub fn agent_home_of(zone_path: &str) -> Option<AgentHome> {
+    let mut segments = zone_path.split('/').filter(|s| !matches!(*s, "" | "."));
+    match segments.next() {
+        // The zone itself holds every agent's directory.
+        None => return Some(AgentHome::Shared),
+        Some(first) if first != A2A_INBOX_BASE.trim_start_matches('/') => return None,
+        Some(_) => {}
+    }
+    let home = segments.next().and_then(|segment| {
+        let agent_name = agent_of_segment(segment)?;
+        let written = segments.next()?.strip_prefix(GENERATION_PREFIX)?;
+        let generation: u64 = written.parse().ok()?;
+        (generation.to_string() == written).then_some(AgentHome::Of {
+            agent_name,
+            generation,
+        })
+    });
+    Some(home.unwrap_or(AgentHome::Shared))
+}
+
 /// An agent name occupies exactly one path segment.
 pub fn valid_agent_segment(value: &str) -> bool {
     !value.is_empty()
@@ -293,6 +383,16 @@ pub fn is_conversation_transcript_path(path: &str) -> bool {
     path.ends_with(TRANSCRIPT_LEAF) && path.contains(CONVERSATIONS_SEGMENT)
 }
 
+/// Whether `path` is a message log: a conversation's transcript, or the log of
+/// what one agent sent to another ([`sent_log_path`]). Mount-independent for the
+/// reason [`is_conversation_transcript_path`] gives. Apart from it, because that
+/// one also says what a foreign agent reaches, and no home zone is among that.
+#[must_use]
+pub fn is_message_log_path(path: &str) -> bool {
+    is_conversation_transcript_path(path)
+        || (path.ends_with(TRANSCRIPT_LEAF) && path.contains(SENT_SEGMENT))
+}
+
 /// Whether `path` is a conversation reader register
 /// (`…/conversations/<cid>/readers/<agent>`).
 ///
@@ -332,6 +432,67 @@ pub(crate) fn reader_transcript(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_name_has_one_spelling_as_a_path_segment() {
+        for (name, segment) in [
+            ("bob", "bob"),
+            ("hospital-a/agent/bob", "hospital-a%2Fagent%2Fbob"),
+            ("50%", "50%25"),
+            ("..", "%2E%2E"),
+            ("a.b", "a.b"),
+            ("\u{540d}\u{5b57}", "\u{540d}\u{5b57}"),
+        ] {
+            assert_eq!(agent_segment(name), segment);
+            assert_eq!(agent_of_segment(segment).as_deref(), Some(name));
+        }
+        for other in ["", "..", "%62ob", "a%2fb", "a%2", "a%", "%+2", "a%\u{540d}"] {
+            assert_eq!(agent_of_segment(other), None, "{other}");
+        }
+        let log = sent_log_path(7, "bob", 2, "hospital-a/agent/eve");
+        assert_eq!(
+            log.strip_prefix(&contracts::home_path(7)),
+            Some("/agents/bob/generation-2/sent/hospital-a%2Fagent%2Feve/transcript")
+        );
+    }
+
+    #[test]
+    fn a_sent_log_is_stamped_and_is_not_a_foreign_agents_to_reach() {
+        let log = sent_log_path(7, "bob", 1, "alice");
+        assert!(is_message_log_path(&log));
+        assert!(is_message_log_path(&conversation_transcript_path("c")));
+        assert!(!is_conversation_transcript_path(&log));
+        assert!(!is_message_log_path("/workspace/transcript"));
+    }
+
+    #[test]
+    fn an_agent_home_is_read_back_from_the_path_its_zone_stores() {
+        let path = agent_home_path(7, "bob", 2);
+        let stored = path.strip_prefix(&contracts::home_path(7)).unwrap();
+        let bob = Some(AgentHome::Of {
+            agent_name: "bob".into(),
+            generation: 2,
+        });
+        assert_eq!(agent_home_of(stored), bob);
+        assert_eq!(
+            agent_home_of("/agents/bob/generation-2/sent/alice/transcript"),
+            bob
+        );
+        // Another spelling of the same place is the same place.
+        assert_eq!(agent_home_of("//agents/./bob//generation-2/"), bob);
+        for shared in [
+            "/",
+            "/agents",
+            "/agents/bob",
+            "/agents/bob/generation-02",
+            "/agents/bob/2",
+        ] {
+            assert_eq!(agent_home_of(shared), Some(AgentHome::Shared), "{shared}");
+        }
+        for outside in ["/notes.txt", "/agentsfoo/bob/generation-2"] {
+            assert_eq!(agent_home_of(outside), None, "{outside}");
+        }
+    }
 
     /// One conversation per unordered pair, derivable by either side alone.
     /// A cross-language pin.

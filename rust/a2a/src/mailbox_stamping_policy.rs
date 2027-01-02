@@ -27,7 +27,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::addresses::{is_conversation_transcript_path, TRANSCRIPT_LEAF};
+use crate::addresses::{is_message_log_path, TRANSCRIPT_LEAF};
 
 /// Write-content suffixes the A2A stamp hook claims.
 ///
@@ -96,7 +96,7 @@ pub fn maybe_stamp_chat_envelope<'a>(
     caller_agent_id: Option<&str>,
     content: &'a [u8],
 ) -> Option<Cow<'a, [u8]>> {
-    if !is_conversation_transcript_path(path) {
+    if !is_message_log_path(path) {
         return None;
     }
     let caller = caller_agent_id?;
@@ -129,7 +129,7 @@ mod tests {
     use super::*;
     use crate::addresses::{
         conversation_id, conversation_reader_path, conversation_transcript_path,
-        is_conversation_reader_path,
+        is_conversation_reader_path, is_conversation_transcript_path,
     };
 
     fn parse(bytes: &[u8]) -> serde_json::Value {

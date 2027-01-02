@@ -9,7 +9,8 @@
 //! link to every other member is down, come back from a lost data directory
 //! as another node with another zone, leave the id of a zone whose store
 //! alone was lost as it is, whoever asks for it, and take another member's
-//! zone again after losing its replica of it. Four journeys run the
+//! zone again after losing its replica of it, and take what an agent writes
+//! only from that agent at the node its name is bound to. Four journeys run the
 //! released daemon: one moves a cluster to this build one node at a time, one
 //! opens a root whose mounts wait for their operator, and two meet what a node
 //! that went back to it brings forward, home zones it remembers and a second
@@ -23,8 +24,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    await_replicated, cli_with_binary, free_port, free_port_pair, Daemon, Vfs, ZoneRuntime,
-    LOG_FILTER,
+    agent_credential, await_replicated, cli_with_binary, free_port, free_port_pair, Daemon, Vfs,
+    ZoneRuntime, LOG_FILTER,
 };
 use lib::transport_primitives::{SharedTlsConfig, TlsConfig};
 use nexus_raft::transport::{
@@ -336,6 +337,45 @@ async fn write_when_led(owner: &Node, path: &str, body: &[u8]) {
     let mut client = owner.vfs().await;
     let what = format!("write {path} at the node at {}", owner.address);
     when_led(&what, async || client.write_file(path, body, "").await).await;
+}
+
+/// Run `auth` with `args` at `node` while its daemon serves.
+fn auth(node: &Node, args: &[&str]) -> String {
+    let mut all = vec![node.storage, node.data.as_str(), "auth"];
+    all.extend(args);
+    let (ok, out, err) = cli_with_binary(common::bin(), &node.env(), &all);
+    assert!(ok, "auth {args:?} at the node at {}: {err}", node.address);
+    out.trim().to_owned()
+}
+
+/// Issue `agent` a credential at `node`, and dial each of `nodes` with it.
+async fn agent_at<const N: usize>(node: &Node, agent: &str, nodes: [&Node; N]) -> [Vfs; N] {
+    let mint = ["mint", "--subject-type", "agent", "--subject-id", agent];
+    let bundle = auth(node, &[&mint[..], &["--allow-existing"]].concat());
+    let credential = agent_credential(Path::new(&bundle));
+    let mut clients = Vec::new();
+    for node in nodes {
+        clients.push(Vfs::connect_as_agent(node.port, &credential, BUDGET).await);
+    }
+    clients.try_into().ok().expect("one client for each node")
+}
+
+/// The refusal of a write at `path`, which has to say `why`.
+async fn refused(client: &mut Vfs, path: &str, why: &str) {
+    let error = client
+        .stream_write(path, b"{}", "")
+        .await
+        .expect_err("the write is refused");
+    assert!(error.contains(why), "{path}: {error}");
+}
+
+/// The refusal to create a stream at `path`, which has to say `why`.
+async fn not_created(client: &mut Vfs, path: &str, why: &str) {
+    let error = client
+        .create_stream(path, "")
+        .await
+        .expect_err("the stream is refused");
+    assert!(error.contains(why), "{path}: {error}");
 }
 
 /// The frames of the stream at `path` as the node of `reader` holds them.
@@ -1179,4 +1219,97 @@ async fn nodes_cut_off_from_each_other_write_their_home_zones_and_exchange_them_
         )
         .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bound_to() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (founder, mut f, token) = found(tmp.path()).await;
+    let second = Node::joiner(tmp.path(), "second", &founder, &token);
+    let mut s = second.serve().await;
+    all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
+    let log = |node: &Node, generation| a2a::sent_log_path(node.id(), "bob", generation, "alice");
+    let own = log(&second, 1);
+
+    // Bob is issued at the second node. It starts its log there without
+    // creating any directory, and a listing finds it at both nodes.
+    let [mut bob, mut bob_elsewhere] = agent_at(&second, "bob", [&second, &founder]).await;
+    when_led("bob creates its log", async || {
+        bob.create_stream(&own, "").await
+    })
+    .await;
+    bob.stream_write(&own, br#"{"to":"alice","body":"one"}"#, "")
+        .await
+        .expect("bob writes its log");
+    let first: &[u8] = br#"{"body":"one","from":"bob","to":"alice"}"#;
+    let mut reader = founder.vfs().await;
+    await_frames(&mut reader, &own, &[first]).await;
+    let sent = own.strip_suffix("/alice/transcript").unwrap();
+    for client in [&mut reader, &mut bob] {
+        let listed = client.readdir_names(sent, "").await.expect("list");
+        assert!(
+            listed.iter().any(|name| name.ends_with("alice")),
+            "{sent}: {listed:?}"
+        );
+    }
+
+    // Nobody else writes, creates or deletes there, and bob does so nowhere
+    // else: not through another node, not in another agent's directory, not
+    // in a generation its name has not reached.
+    let [mut alice] = agent_at(&second, "alice", [&second]).await;
+    refused(&mut alice, &own, "only the agent bob writes here").await;
+    for path in [own.as_str(), &contracts::home_path(second.id())] {
+        let error = alice
+            .delete(path, true, "")
+            .await
+            .expect_err("alice deletes nothing of bob's");
+        assert!(error.contains("write"), "{path}: {error}");
+    }
+    refused(&mut bob_elsewhere, &own, "takes writes to its home zone").await;
+    let unmoved = log(&founder, 1);
+    not_created(&mut bob_elsewhere, &unmoved, "writes through node").await;
+    let ahead = log(&second, 2);
+    not_created(&mut bob, &ahead, "/agents/bob/generation-1").await;
+    let stray = format!("{}/agents/stray", contracts::home_path(second.id()));
+    not_created(&mut bob, &stray, "only in its own directory").await;
+    // The rest of a home zone is not the agents' and stays as it was.
+    let notes = format!("{}/notes", contracts::home_path(second.id()));
+    alice
+        .create_stream(&notes, "")
+        .await
+        .expect("a stream beside the agents");
+
+    // The name moves to the founder. The second node takes no more of its
+    // writes once it has heard, and what it took stays readable.
+    auth(&founder, &["bind-agent", "--subject-id", "bob"]);
+    let moved = log(&founder, 2);
+    let [mut bob_moved, mut bob_left] = agent_at(&founder, "bob", [&founder, &second]).await;
+    when_led("bob creates its log at the founder", async || {
+        bob_moved.create_stream(&moved, "").await
+    })
+    .await;
+    bob_moved
+        .stream_write(&moved, br#"{"to":"alice","body":"two"}"#, "")
+        .await
+        .expect("bob writes its log at the founder");
+    let deadline = Instant::now() + BUDGET;
+    while bob_left.stream_write(&own, b"late", "").await.is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the second node hears of the move"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    refused(&mut bob_left, &own, "/agents/bob/generation-2").await;
+    let kept = frames(&mut reader, &own).await.expect("the log bob left");
+    assert_eq!(kept.first().map(Vec::as_slice), Some(first));
+
+    // It moves back and starts anew, not in the directory it left.
+    auth(&second, &["bind-agent", "--subject-id", "bob"]);
+    let [mut bob_back] = agent_at(&second, "bob", [&second]).await;
+    when_led("bob creates its third log", async || {
+        bob_back.create_stream(&log(&second, 3), "").await
+    })
+    .await;
+    refused(&mut bob_back, &own, "/agents/bob/generation-3").await;
 }
