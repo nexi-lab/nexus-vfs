@@ -106,6 +106,9 @@ jobs:
           test "${#protos[@]}" -gt 0
           git diff --name-only "$PRIOR" HEAD -- "${protos[@]}"
           git show "$PRIOR:clients/node/package.json" > "$RUNNER_TEMP/old-package.json"
+          upstream=be8d1426abdf628afdd5995845816adde55230c6
+          git merge-base --is-ancestor "$upstream" HEAD
+          git show "$upstream:clients/node/package.json" > "$RUNNER_TEMP/binding-package.json"
           cd clients/node
           node --input-type=commonjs - <<'JS'
           const fs = require('node:fs'), assert = require('node:assert/strict');
@@ -113,6 +116,9 @@ jobs:
           const current = require('./package.json');
           const lock = require('./package-lock.json');
           assert.notEqual(current.version, before);
+          const binding = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/binding-package.json')).version;
+          assert.notEqual(current.version, binding);
+          console.log('AGENT_BINDING_NODE_VERSION_OK', binding, current.version);
           assert.equal(lock.version, current.version);
           assert.equal(lock.packages[''].version, current.version);
           console.log('NODE_PROTO_VERSION_OK', before, current.version);
@@ -157,6 +163,14 @@ jobs:
       - name: Check all workspace Clippy targets and features
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
         run: cargo clippy --locked --workspace --all-targets --all-features --keep-going -- -D warnings
+      - name: Verify name ownership, moving a name and recovery of issuer receipts
+        if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          .github/scripts/named-tests.sh agent_node::tests:: agent_issuance::tests:: the_highest_generation_is_the_binding binding_moves_an_issued_name_and_repeating_it_changes_nothing one_of_several_nodes_claiming_a_name_at_once_gets_it -- cargo --config .github/ci/functional-tests.toml test --locked -p auth --lib -- --test-threads=1
+          .github/scripts/named-tests.sh registered_agents::registrations_require_a_current_control_zone_snapshot -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --features grpc --test node_rpc_boundaries -- --exact
+          .github/scripts/named-tests.sh unsigned_winner_selected_der_and_all_crash_boundaries_survive_real_raft_restart -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test agent_issuance_receipts -- --exact
+          .github/scripts/named-tests.sh auth_mint_agent_just_works_on_a_joiner_via_the_founder -- cargo --config .github/ci/functional-tests.toml test --locked -p nexus-cluster --test remote_agent_mint -- --exact
       - name: Check real storage selection, lease timing and receiver recovery
         if: ${{ !cancelled() && steps.source.outcome == 'success' && steps.formatting.outcome == 'success' }}
         run: |
