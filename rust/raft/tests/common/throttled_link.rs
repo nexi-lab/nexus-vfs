@@ -1,7 +1,8 @@
 //! A slow, droppable TCP link in front of a node's raft transport. Whoever
 //! dials the link's address reaches `target` through it: bytes toward the
 //! target cross at a capped rate that all connections share, as they would
-//! one physical link, and every connection can be cut on demand.
+//! one physical link, its replies can be held back to lengthen the round
+//! trip, and every connection can be cut on demand.
 //! Unlike `LossyLink`, which answers whole RPCs, this
 //! link knows nothing above TCP — a slow link and a dropped connection look
 //! to the transport exactly as they do in production.
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// How far a busy link may trail its byte clock and still catch up. A sleep
 /// that ends late (a Windows timer step is 15.6 ms, and a loaded host adds to
@@ -46,6 +47,8 @@ struct Shared {
     /// Bytes per second toward the target, over all connections; zero is
     /// unlimited.
     rate: AtomicU64,
+    /// Milliseconds each piece from the target spends on its way back.
+    reply_delay_ms: AtomicU64,
     /// When the link is free again: each piece forwarded reserves its time
     /// on the link after the pieces before it, whichever connection they
     /// came from.
@@ -96,6 +99,7 @@ impl ThrottledLink {
         let shared = Arc::new(Shared {
             target: target.to_owned(),
             rate: AtomicU64::new(bytes_per_sec),
+            reply_delay_ms: AtomicU64::new(0),
             free_at: tokio::sync::Mutex::new(tokio::time::Instant::now()),
             down: AtomicBool::new(false),
             cut: watch::channel(0).0,
@@ -134,6 +138,14 @@ impl ThrottledLink {
     /// Change the rate toward the target (zero: unlimited).
     pub fn set_rate(&self, bytes_per_sec: u64) {
         self.shared.rate.store(bytes_per_sec, Ordering::SeqCst);
+    }
+
+    /// Lengthen the round trip: whatever the target sends arrives `delay`
+    /// later, however much is on its way.
+    pub fn set_reply_delay(&self, delay: Duration) {
+        self.shared
+            .reply_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// Cut every open connection. New ones are accepted unless the link is
@@ -224,7 +236,30 @@ async fn forward(inbound: TcpStream, shared: Arc<Shared>, mut pause: Option<Paus
         }
     };
     let back = async {
-        let _ = tokio::io::copy(&mut from_target, &mut to_dialer).await;
+        let (on_its_way, mut arriving) = mpsc::unbounded_channel();
+        let delay_ms = &shared.reply_delay_ms;
+        let take = async move {
+            let mut buffer = [0u8; 8192];
+            while let Ok(read @ 1..) = from_target.read(&mut buffer).await {
+                let delay = Duration::from_millis(delay_ms.load(Ordering::SeqCst));
+                let arrives_at = tokio::time::Instant::now() + delay;
+                if on_its_way
+                    .send((arrives_at, buffer[..read].to_vec()))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        };
+        let deliver = async move {
+            while let Some((arrives_at, piece)) = arriving.recv().await {
+                tokio::time::sleep_until(arrives_at).await;
+                if to_dialer.write_all(&piece).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::join!(take, deliver);
     };
     // Whichever ends first — a side closing, or the cut — closes both
     // sockets by dropping them.
