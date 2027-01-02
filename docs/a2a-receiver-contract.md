@@ -36,16 +36,13 @@ Check the same task registry and persisted task identities as the send path.
 If a task and a peer share an address, refuse ambiguity before dispatch.
 A stale task must never silently redirect a message to a different peer.
 
-The existing `runtime_directory.presence_v1` accepts `require_complete: true`.
-Strict discovery checks the routes against the local Raft membership view,
-including learners. It excludes witnesses from the fan-out and requires a
-distinct registry response for each content endpoint within the existing
-shared deadline. An unavailable roster, missing reply, duplicate registry
-or observed change in the endpoint set fails discovery. This is an observation
-across hosts with independently changing state. It cannot prove delivery or
-prevent a host exiting after its reply. Omitting the field preserves the
-legacy best-effort result. Upgrade the answering node before requiring strict
-discovery. Old nodes deny unknown fields.
+Both managed hosts query the same `runtime_directory.presence_v2` service.
+It returns one state per observed name and a separate completeness flag.
+A missing name means offline only in a complete response. A partial response
+leaves missing names unknown, even if the local registry answered. A failed
+call remains an error. The managed service uses its host identity. A separate
+managed child uses its authenticated mailbox connection without registering
+another runtime or acquiring its host's control rights.
 
 Codex enrollment, Codex autojoin and Claude MCP previously verified the owned
 actor and ACP session using the authenticated audit on a successful directory

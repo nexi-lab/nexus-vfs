@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           .github/scripts/named-tests.sh stream_delivery_forwarded_by_an_authenticated_learner_uses_leader_time -- cargo --config .github/ci/functional-tests.toml test --locked -p raft@0.1.0 --test test_mtls_federation -- --exact
-          .github/scripts/named-tests.sh directory::zone_presence_names_every_owners_online_agents_only -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --test runtime_observation_rpc -- --exact
+          .github/scripts/named-tests.sh directory::zone_presence_gives_every_owners_agents_one_state -- cargo --config .github/ci/functional-tests.toml test --locked -p transport --test runtime_observation_rpc -- --exact
       - name: Check watcher and stream mount selection
         if: ${{ !cancelled() }}
         run: |
