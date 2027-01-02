@@ -7636,6 +7636,9 @@ mod tests {
         fn get(&self, k: &str) -> Result<Option<Vec<u8>>, AuthKeyStoreError> {
             Ok(self.records.lock().unwrap().get(k).cloned())
         }
+        fn get_linearizable(&self, k: &str) -> Result<Option<Vec<u8>>, AuthKeyStoreError> {
+            self.get(k)
+        }
         fn put(&self, k: &str, r: &[u8]) -> Result<(), AuthKeyStoreError> {
             self.records
                 .lock()
