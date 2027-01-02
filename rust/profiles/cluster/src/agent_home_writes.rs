@@ -46,13 +46,13 @@ impl AgentHomeWrites {
         else {
             return refused("an agent writes only in its own directory of a home zone".into());
         };
-        if ctx.agent_id.as_deref() != Some(agent_name) {
+        if ctx.agent_id.as_deref() != Some(agent_name.as_str()) {
             return refused(format!("only the agent {agent_name} writes here"));
         }
         if owner != self.node_id {
             return refused(format!("only node {owner} takes writes to its home zone"));
         }
-        let bound = auth::agent_node(&self.bindings, agent_name).map_err(|error| {
+        let bound = auth::agent_node(&self.bindings, &agent_name).map_err(|error| {
             KernelError::IOError(format!("read the node of agent {agent_name}: {error}"))
         })?;
         match bound {
@@ -62,7 +62,7 @@ impl AgentHomeWrites {
             Some(bound) => refused(format!(
                 "the agent {agent_name} writes through node {} under {}",
                 bound.node_id,
-                a2a::agent_home_path(bound.node_id, agent_name, bound.generation)
+                a2a::agent_home_path(bound.node_id, &agent_name, bound.generation)
             )),
             None => refused(format!(
                 "the agent {agent_name} is bound to no node; run `auth bind-agent \

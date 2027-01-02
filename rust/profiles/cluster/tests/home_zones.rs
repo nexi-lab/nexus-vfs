@@ -1228,10 +1228,7 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
     let second = Node::joiner(tmp.path(), "second", &founder, &token);
     let mut s = second.serve().await;
     all_follow_each_other(&mut [(&founder, &mut f), (&second, &mut s)]).await;
-    let log = |node: &Node, generation: u64| {
-        let home = a2a::agent_home_path(node.id(), "bob", generation);
-        format!("{home}/conversations/alice/transcript")
-    };
+    let log = |node: &Node, generation| a2a::sent_log_path(node.id(), "bob", generation, "alice");
     let own = log(&second, 1);
 
     // Bob is issued at the second node. It starts its log there without
@@ -1247,12 +1244,12 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
     let first: &[u8] = br#"{"body":"one","from":"bob","to":"alice"}"#;
     let mut reader = founder.vfs().await;
     await_frames(&mut reader, &own, &[first]).await;
-    let conversations = own.strip_suffix("/alice/transcript").unwrap();
+    let sent = own.strip_suffix("/alice/transcript").unwrap();
     for client in [&mut reader, &mut bob] {
-        let listed = client.readdir_names(conversations, "").await.expect("list");
+        let listed = client.readdir_names(sent, "").await.expect("list");
         assert!(
             listed.iter().any(|name| name.ends_with("alice")),
-            "{conversations}: {listed:?}"
+            "{sent}: {listed:?}"
         );
     }
 
