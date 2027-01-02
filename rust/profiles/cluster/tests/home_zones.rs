@@ -370,6 +370,22 @@ async fn refused(client: &mut Vfs, path: &str, why: &str) {
     assert!(error.contains(why), "{path}: {error}");
 }
 
+/// Poll until a read of `path` is refused, which has to say `why`.
+async fn not_read(reader: &mut Vfs, path: &str, why: &str) {
+    let deadline = Instant::now() + BUDGET;
+    loop {
+        let answer = frames(reader, path).await;
+        if matches!(&answer, Err(error) if error.contains(why)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{path}: expected '{why}', got {answer:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 /// The refusal to create a stream at `path`, which has to say `why`.
 async fn not_created(client: &mut Vfs, path: &str, why: &str) {
     let error = client
@@ -1280,6 +1296,20 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
         .await
         .expect("a stream beside the agents");
 
+    // Alice reads what bob sent, at either node. The second node can store a
+    // log of bob's under another generation, and nobody reads it as bob's.
+    let [mut alice_there] = agent_at(&second, "alice", [&founder]).await;
+    for client in [&mut alice, &mut alice_there] {
+        await_frames(client, &own, &[first]).await;
+    }
+    let forged = log(&second, 2);
+    let mut operator = second.vfs().await;
+    when_led("store a log ahead of its binding", async || {
+        operator.create_stream(&forged, "").await
+    })
+    .await;
+    not_read(&mut alice, &forged, "not heard yet").await;
+
     // The name moves to the founder. The second node takes no more of its
     // writes once it has heard, and what it took stays readable.
     auth(&founder, &["bind-agent", "--subject-id", "bob"]);
@@ -1304,6 +1334,11 @@ async fn an_agent_writes_its_part_of_a_home_zone_only_at_the_node_its_name_is_bo
     refused(&mut bob_left, &own, "/agents/bob/generation-2").await;
     let kept = frames(&mut reader, &own).await.expect("the log bob left");
     assert_eq!(kept.first().map(Vec::as_slice), Some(first));
+    let second_log: &[u8] = br#"{"body":"two","from":"bob","to":"alice"}"#;
+    await_frames(&mut alice, &moved, &[second_log]).await;
+    let kept = frames(&mut alice, &own).await.expect("the log bob left");
+    assert_eq!(kept.first().map(Vec::as_slice), Some(first));
+    not_read(&mut alice, &forged, "was bound to node").await;
 
     // It moves back and starts anew, not in the directory it left.
     auth(&second, &["bind-agent", "--subject-id", "bob"]);
@@ -1354,6 +1389,20 @@ async fn a_removed_node_is_shut_out_by_every_member_and_hears_nothing_more() {
     })
     .await;
     await_frames(&mut stolen.vfs().await, &log, &[before]).await;
+    // An agent there has sent something to one at a member.
+    let sent = a2a::sent_log_path(stolen.id(), "carol", 1, "alice");
+    let [mut carol] = agent_at(&stolen, "carol", [&stolen]).await;
+    when_led("carol creates its log", async || {
+        carol.create_stream(&sent, "").await
+    })
+    .await;
+    carol
+        .stream_write(&sent, br#"{"to":"alice","body":"unread"}"#, "")
+        .await
+        .expect("carol writes its log");
+    let [mut alice] = agent_at(&second, "alice", [&second]).await;
+    let unread: &[u8] = br#"{"body":"unread","from":"carol","to":"alice"}"#;
+    await_frames(&mut alice, &sent, &[unread]).await;
     let tls = stolen.tls();
     let mut held = Vec::new();
     for member in [&founder, &second] {
@@ -1391,6 +1440,10 @@ async fn a_removed_node_is_shut_out_by_every_member_and_hears_nothing_more() {
         let refusal = String::from_utf8_lossy(&answer.error_payload);
         assert!(answer.is_error && refusal.contains("removed"), "{refusal}");
     }
+
+    // What it sent is delivered no more; an operator still finds it.
+    not_read(&mut alice, &sent, "was removed from the cluster").await;
+    await_frames(&mut owner, &sent, &[unread]).await;
 
     // It leaves the zones they lead, and what is written next does not reach it.
     await_members(&second, &second.home(), second.id(), &[founder.id()]).await;
