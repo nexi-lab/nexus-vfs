@@ -37,7 +37,7 @@ impl RemovedNodes {
 
     pub(super) async fn pass(&self) {
         let store = Arc::clone(&self.store);
-        let removed = match tokio::task::spawn_blocking(move || store.list()).await {
+        let mut removed = match tokio::task::spawn_blocking(move || store.list()).await {
             Ok(Ok(removed)) => removed,
             Ok(Err(error)) => {
                 tracing::error!(%error, "removed nodes not read; the last known set stays in force");
@@ -48,6 +48,9 @@ impl RemovedNodes {
                 return;
             }
         };
+        // A removed node still serves its own machine; it is the others that
+        // refuse it.
+        removed.remove(&self.zm.node_id());
         if removed.is_empty() {
             return;
         }
@@ -61,10 +64,7 @@ impl RemovedNodes {
             if !node.is_leader() {
                 continue;
             }
-            let members = removed
-                .iter()
-                .filter(|id| **id != self.zm.node_id() && node.is_replication_member(**id));
-            for &member in members {
+            for &member in removed.iter().filter(|id| node.is_replication_member(**id)) {
                 match tokio::time::timeout(DROP_WAIT, node.remove_member(member)).await {
                     Ok(Ok(_)) => tracing::info!(%zone, member, "dropped a removed node"),
                     Ok(Err(error)) => {
