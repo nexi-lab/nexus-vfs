@@ -341,7 +341,7 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         assert_eq!(calls.load(SeqCst) - before, 1);
         assert_eq!(empty.len(), 129);
         assert!(empty.values().all(|&position| position == 0));
-        assert!(!inbox.commit("b", 0..1).unwrap());
+        assert!(!inbox.commit("b", 0..1, None).unwrap());
         unavailable.store(true, SeqCst);
         assert!(inbox.idle_positions(&names).unwrap().is_empty());
         unavailable.store(false, SeqCst);
@@ -379,17 +379,19 @@ fn passive_watch_includes_idle_contacts_beyond_the_pending_proof_limit() {
         let message = a2a::PeerEnvelope::from_bytes(ONE).unwrap();
         let legacy = a2a::PeerRecord::json_line(message, path, 83);
         assert_eq!(offer.record, legacy);
-        assert!(!inbox.commit("b", 0..0).unwrap());
-        assert!(!inbox.commit("b", 0..2).unwrap());
+        let receipt = offer.receipt;
+        let proof = Some(&receipt);
+        assert!(!inbox.commit("b", 0..0, proof).unwrap());
+        assert!(!inbox.commit("b", 0..2, proof).unwrap());
         // The server advanced but the reply never reached this inbox.
         // A hint for the now empty stream must not bypass reconciliation.
         lose_commit.store(true, SeqCst);
-        let attempt = inbox.commit("b", interval.clone());
+        let attempt = inbox.commit("b", interval.clone(), proof);
         assert_eq!(attempt, Err(ReceiveError::Unknown));
         let empty = inbox.idle_positions(&names).unwrap();
         assert_eq!(empty.len(), 128);
         assert!(!empty.contains_key("b"));
-        assert!(inbox.commit("b", interval).unwrap());
+        assert!(inbox.commit("b", interval, proof).unwrap());
         assert_eq!(inbox.idle_positions(&names).unwrap().get("b"), Some(&1));
         assert_eq!(inbox.head("b", 0).unwrap(), (1..1, None));
         inbox.release().unwrap();
@@ -436,6 +438,7 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
         let (interval, head) = inbox.head("b", 0).unwrap();
         assert_eq!(interval, 0..1);
         assert!(head.is_some());
+        let receipt = head.unwrap().receipt;
         let armed = || {
             let until = std::time::Instant::now() + Duration::from_secs(3);
             while kernel.armed_watch_count() == 0 {
@@ -450,7 +453,7 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
             let other = inbox.prepare_wait(peers.clone(), vec![], 1).unwrap();
             assert_eq!(other.wait(), Err(ReceiveError::Busy));
             inbox.renew().unwrap();
-            assert!(inbox.commit("b", interval).unwrap());
+            assert!(inbox.commit("b", interval, Some(&receipt)).unwrap());
             assert!(!parked.is_finished());
             let ctx = OperationContext::new("owner", "root", true, None, true);
             a2a::ensure_durable_conversation(kernel, &ctx, "a", "c").unwrap();
@@ -468,9 +471,10 @@ fn passive_wait_covers_first_contact_and_tail_without_blocking_receipt_or_renewa
             assert_eq!(parked.join().unwrap(), Ok(true));
         });
         assert_eq!(kernel.armed_watch_count(), 0);
-        let interval = inbox.head("b", 0).unwrap().0;
+        let (interval, offer) = inbox.head("b", 0).unwrap();
+        let receipt = offer.unwrap().receipt;
         assert_eq!(interval, 1..2);
-        assert!(inbox.commit("b", interval).unwrap());
+        assert!(inbox.commit("b", interval, Some(&receipt)).unwrap());
         assert!(!inbox
             .prepare_wait(peers.clone(), vec!["b".into()], 1)
             .unwrap()

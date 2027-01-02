@@ -36,7 +36,8 @@ mod receiver_service;
 pub use envelope::{PeerDeliveryMode, PeerEnvelope, PeerRecord};
 pub use receiver::{is_peer_message, migration, Receiver};
 pub use receiver_service::{
-    PeerOffer, ReceiveError, RemoteFrame, RemoteInbox, RemoteReceiver, RemoteWait, WaitCancellation,
+    PeerOffer, PeerReceipt, ReceiveError, RemoteFrame, RemoteInbox, RemoteReceiver, RemoteWait,
+    WaitCancellation,
 };
 #[cfg(feature = "experimental-domain-join")]
 pub mod collaboration_admin;

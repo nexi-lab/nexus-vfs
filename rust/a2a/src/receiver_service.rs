@@ -803,10 +803,25 @@ impl RemoteWait<'_> {
 
 struct Head<'a> {
     proof: RemoteFrame<'a>,
+    receipt: PeerReceipt,
     // Set only for the receiver's own output, or after an explicit commit.
     // A lost reply must be reconciled before this contact is presented again.
     committing: bool,
 }
+
+/// Local identity of one pending read. Clones keep neither a receiver nor
+/// its payload alive. Reopening the very same durable frame issues a new
+/// receipt, even if the previous receiver has already been dropped.
+#[derive(Clone, Debug)]
+pub struct PeerReceipt(Arc<()>);
+
+impl PartialEq for PeerReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PeerReceipt {}
 
 /// The original bytes and the checked delivery derived from the same proof.
 /// The host may move the record into its journal without retaining the bytes.
@@ -814,6 +829,7 @@ struct Head<'a> {
 pub struct PeerOffer<'a> {
     pub bytes: &'a [u8],
     pub record: PeerRecord,
+    pub receipt: PeerReceipt,
 }
 
 impl<'a> RemoteInbox<'a> {
@@ -944,16 +960,20 @@ impl<'a> RemoteInbox<'a> {
         Ok(())
     }
 
-    /// Confirm the complete interval returned by head. Both bounds must
-    /// match the pending offer. Only the original opaque proof goes to the
-    /// server. An empty observation cannot authorize progress.
-    pub fn commit(&mut self, peer: &str, interval: Range<u64>) -> Result<bool, ReceiveError> {
+    /// Confirm the complete interval and receipt returned by the same head.
+    /// An empty observation has no receipt and cannot authorize progress.
+    /// Only the original opaque proof goes to the server.
+    pub fn commit(
+        &mut self,
+        peer: &str,
+        interval: Range<u64>,
+        receipt: Option<&PeerReceipt>,
+    ) -> Result<bool, ReceiveError> {
         self.live()?;
-        if self
-            .pending
-            .get(peer)
-            .is_none_or(|h| h.proof.interval != interval)
-        {
+        let Some(head) = self.pending.get(peer) else {
+            return Ok(false);
+        };
+        if head.proof.interval != interval || receipt != Some(&head.receipt) {
             return Ok(false);
         }
         self.finish(peer)?;
@@ -998,6 +1018,7 @@ impl<'a> RemoteInbox<'a> {
                 peer.to_owned(),
                 Head {
                     proof,
+                    receipt: PeerReceipt(Arc::new(())),
                     committing: writer == 0,
                 },
             );
@@ -1015,6 +1036,7 @@ impl<'a> RemoteInbox<'a> {
         let offer = PeerOffer {
             bytes: head.proof.data(),
             record,
+            receipt: head.receipt.clone(),
         };
         Ok((head.proof.interval.clone(), Some(offer)))
     }
@@ -1183,11 +1205,14 @@ mod tests {
         assert_eq!(inbox.peers(&[], u64::MAX), Err(ReceiveError::Refused));
         assert_eq!(prior.commit(), Err(ReceiveError::Lost));
         drop(delayed);
-        assert!(!inbox.commit("bob", 0..1).unwrap());
+        assert!(!inbox.commit("bob", 0..1, None).unwrap());
         let (interval, offer) = inbox.head("bob", 0).unwrap();
-        assert_eq!((interval, offer.unwrap().bytes), (0..1, prior.data()));
+        let offer = offer.unwrap();
+        assert_eq!((interval, offer.bytes), (0..1, prior.data()));
+        let receipt = offer.receipt;
         inbox.renew().unwrap();
-        assert!(inbox.commit("bob", 0..1).unwrap());
+        assert!(!inbox.commit("bob", 0..1, None).unwrap());
+        assert!(inbox.commit("bob", 0..1, Some(&receipt)).unwrap());
         assert_eq!(prior.commit(), Err(ReceiveError::Lost));
         inbox.release().unwrap();
         assert_eq!(
@@ -1323,7 +1348,7 @@ mod tests {
         assert!(inbox.has_capacity_for("full"));
         assert_eq!(inbox.head("full", 0), Err(ReceiveError::Lost));
         assert_eq!(inbox.head("bob", 0), Err(ReceiveError::Lost));
-        assert_eq!(inbox.commit("bob", 0..1), Err(ReceiveError::Lost));
+        assert_eq!(inbox.commit("bob", 0..1, None), Err(ReceiveError::Lost));
         assert_eq!(inbox.renew(), Err(ReceiveError::Lost));
         assert_eq!(calls.load(Ordering::SeqCst), 5);
         inbox.release().unwrap();
@@ -1337,6 +1362,7 @@ mod tests {
         let offer = offer.unwrap();
         let bytes = offer.bytes.to_vec();
         let record = offer.record;
+        let receipt = offer.receipt;
         for n in 1..MAX_PENDING {
             assert!(inbox.head(&format!("peer{n}"), 0).unwrap().1.is_some());
         }
@@ -1347,10 +1373,13 @@ mod tests {
         let offer = offer.unwrap();
         assert_eq!((again, offer.bytes), (0..1, bytes.as_slice()));
         assert_eq!(offer.record, record);
-        assert!(!inbox.commit("bob", 0..0).unwrap());
-        assert!(!inbox.commit("bob", 0..2).unwrap());
+        assert_eq!(offer.receipt, receipt);
+        let proof = Some(&receipt);
+        assert!(!inbox.commit("bob", 0..0, proof).unwrap());
+        assert!(!inbox.commit("bob", 0..2, proof).unwrap());
+        assert!(!inbox.commit("peer1", 0..1, proof).unwrap());
         assert!(!inbox.has_capacity_for("carol"));
-        assert!(inbox.commit("bob", interval).unwrap());
+        assert!(inbox.commit("bob", interval, proof).unwrap());
         assert!(inbox.has_capacity_for("carol"));
         inbox.release().unwrap();
         let calls = calls.lock().unwrap();

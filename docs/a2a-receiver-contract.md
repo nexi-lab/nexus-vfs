@@ -15,8 +15,10 @@ SudoCode, Codex and Claude Code should expose the same two A2A model tools.
   Use the exact address accepted by `send` as the returned name. In particular,
   a subagent display name is not necessarily a unique routing address. Resolve
   collisions before exposing the row. A selected UI may filter by activity.
-* `send(to, message)` submits ordinary asynchronous input. Delivery can wake a
-  host. Message text cannot grant permissions, cancel work or stop a receiver.
+* `send` takes named fields `to`, `message` and `summary`. Supply nonempty text
+  and a nonblank preview. Optional `delivery` accepts `steer` or `queue`.
+  Delivery can wake a host. Message text cannot grant permissions, cancel
+  work or stop a receiver.
   A reply is a new send. A local consumption receipt never sends a message back.
 
 Identity, discovery, addressing and delivery policy belong in A2A. The VFS
@@ -36,13 +38,20 @@ Check the same task registry and persisted task identities as the send path.
 If a task and a peer share an address, refuse ambiguity before dispatch.
 A stale task must never silently redirect a message to a different peer.
 
-Both managed hosts query the same `runtime_directory.presence_v2` service.
+Both managed hosts query the same runtime_directory.presence_v2 service.
 It returns one state per observed name and a separate completeness flag.
 A missing name means offline only in a complete response. A partial response
 leaves missing names unknown, even if the local registry answered. A failed
 call remains an error. The managed service uses its host identity. A separate
 managed child uses its authenticated mailbox connection without registering
 another runtime or acquiring its host's control rights.
+
+Use `nexus_cluster::service_decls(ctx, Some(provider))` to supply a cohost
+runtime. The cluster keeps the managed child profile, the authenticated
+control grant store and the original installation order. Replacing the
+managed service after assembly discards those settings. Remembered consent
+is scoped to the controller and conversation. Detaching a controller
+leaves the terminal and its peer receiver running.
 
 Codex enrollment, Codex autojoin and Claude MCP previously verified the owned
 actor and ACP session using the authenticated audit on a successful directory
@@ -55,6 +64,14 @@ ACP, SDK audit digest and MCP. Verify that repeated discovery leaves pending
 send results untouched and that a later send can still report them.
 
 ## One data path per pair
+
+The shared `a2a::PeerEnvelope` defines the peer fields, defaults, delivery
+mode and JSON encoding used by SudoCode, admission, import and reception.
+The three-field `MailboxEnvelope` remains a lossy projection for existing
+clients. Replay uses the original stamped bytes, including unknown fields.
+Only named JSON objects enter a durable conversation. Parsing an old label
+cannot make it an operation. A host supplies its own prompt rendering and
+derives verification from its receiving connection.
 
 ```text
 /agents/A/conversations/B  -> /conversations/<cid>
@@ -225,10 +242,12 @@ A discovery hint cannot advance progress or prove host consumption.
 
 Provision with `ensure_durable_conversation` or its remote equivalent,
 `sys_setattr(DT_STREAM, io_profile="wal", capacity=0)`. Zero keeps sealed
-segments. Cold storage still bounds the hot working set. Its disk use and
-the request index grow with history, so budget for both before enabling
-delivery. Offline participants may have no recorded position yet. Trimming
-based on byte count or only on known positions could lose their first frame.
+segments. Cold storage bounds the hot working set while transcript disk use
+grows with history. Budget separately for any retained legacy receipts and
+the [bounded ticket window](#opt-in-durable-writes). Expiring a receipt
+never deletes a frame or advances a consumer. Offline participants may
+have no recorded position yet. Trimming based on byte count or only on
+known positions could lose their first frame.
 
 The former 65,536-byte mailbox ring is for legacy fallback. Its capacity
 would set a finite WAL retention budget. A typed keep-forever reopen and
@@ -366,14 +385,33 @@ lease expiry, then scan contacts and read at the durable position.
 
 For ordinary messages, move the checked receiver into `into_inbox()`.
 This consumes the raw reader. Keep one dispatcher through discovery,
-presentation and confirmation. Poll `head(peer, timeout_ms)` for an
-observed position and optional bytes. A repeated request for pending input
-uses the same frame. After durable host acceptance call `commit(peer,
-position)`. The position correlates the local offer. A mismatched or absent
-offer cannot submit a commit. The service accepts only an opaque proof.
+presentation and confirmation. Poll `head(peer, timeout_ms)` for a half-open
+interval and an optional `PeerOffer`. It borrows the exact bytes of the
+retained proof and owns the checked `PeerRecord` for the host. Only the
+original bytes preserve unknown extensions. A host can move the record
+into its input queue without keeping the proof alive or decoding it again.
+An empty interval records the observed position
+when there is no input. A repeated request for pending input uses the same
+frame and the same local `PeerReceipt`. After durable host acceptance use
+`commit(peer, interval, Some(&receipt))`. The dispatcher checks both bounds
+and the identity of the pending read. Renewing a grant keeps the receipt
+valid. Reacquiring it requires a fresh read, even at the same position.
+An earlier receipt, a different peer's receipt or an empty observation
+cannot submit a commit. Only the dispatcher interprets the record width of
+`receive_v1`.
+The service accepts only the original opaque proof.
 If the response is lost, the next scan first reconciles that exact proof.
 A failed renewal or server refusal retires the local dispatcher. A retained
 frame alone cannot renew it.
+
+Use `PeerRecord::delivery_id()` to correlate host input across reads. This is
+independent of the opaque authority to advance the cursor. A nonempty send ID
+binds the known fields in their original serialization order, regardless of
+storage position. For older messages without IDs, A2A also binds the path,
+storage kind and original location. A stream uses the exclusive end and the
+byte offset within that frame. A JSONL file uses the absolute line start.
+Legacy readers use `PeerRecord::stream` or `PeerRecord::json_line` to preserve
+the same identities. Durable adapters use the offered record directly.
 
 The dispatcher shares the ordinary envelope check with offline migration.
 It can consume one of the receiver's own writes in a scan, returning its
@@ -442,18 +480,66 @@ a legacy register. A successful VFS commit alone cannot prove the host
 accepted the input. Keep legacy consumers on their existing path until
 their history has been migrated and their host journals are qualified.
 
+### Private managed-child binding
+
+The owner can select an already provisioned stream namespace with
+`connection.peerStorage` set to `"vfs-stream-v1"` in the managed child
+profile. The daemon forwards that exact connection over the private stdio
+prelude. Omission keeps the legacy bytes. Null, unknown modes and stream
+declarations without authenticated senders fail admission. A previous
+strict decoder rejects the new field. Rust callers constructing a
+`BootstrapConnection` explicitly supply `PeerStorage::Legacy` for an
+unchanged deployment.
+
+The declaration conveys no permission. The child must retain the original
+scoped connection, match the registered actor and zone, and check local
+opt-in before using stream receipts. Agent labels, ACP requests and peer
+messages cannot select a storage mode. This does not switch an in-process
+cohost or convert an existing mailbox.
+
+An embedded host selects storage independently at daemon startup. It
+binds the planted agent context to `RemoteReceiver::claim_embedded` on
+the installed A2A service. The local call uses the same seat, proofs,
+bounded watches and commit handler as the transport. Missing service
+registration fails the claim. Both hosts submit keyed frames through
+`KernelConvenience::write_stream_once`, which checks the receipt from the
+same single-write kernel path as `sys_write`. Neither host maintains a cursor file.
+
+An authenticated node controller has a principal of the form `node/<id>`.
+The ACP mailbox derives the same channel transcript from both identities
+and creates no agent directory or contact link for the node. Only the
+verified node context can open the controller side under that name.
+Ordinary peer provisioning still requires two valid agent path components.
+
+A controller with an Agent identity can also be an ordinary peer of the
+hosted agent. When the daemon's embedded provider or private child profile
+selects peer streams, that controller must request `acp-live/1` explicitly.
+Omission requests the old mailbox and is refused before launch. The live
+channel has bounded replay, a generation and its own authorization checks.
+It publishes no transcript or contact link. The node controller keeps its
+unindexed channel because it has no Agent identity for live ACP.
+
+A legacy session mailbox also checks the capacity returned by the typed
+open. It refuses an existing keep-forever peer stream, including an empty
+one. Generic stream openers can still materialize a replicated inode with
+its original retention. Opening that inode grants no ACP attachment.
+This second check cannot stop an older binary from creating a bounded
+mailbox first. Drain old writers before activation. Do not skip historical
+control records in an ordinary peer stream or acknowledge past them.
+
 ### Opt-in durable writes
 
 For an already provisioned WAL stream the in-process Tier 2 call is
-`kernel.write(path, ctx, bytes, WriteMode::StreamOnce(id))`. Tier 1 accepts
-the same mode on `KernelSyscall::sys_write`. The existing numeric offset form
-continues to perform an ordinary write. A keyed write cannot create a regular
-file or fall back to an ordinary pipe or memory append. Batch writes retain
-their existing semantics.
+`kernel.write_stream_once(path, ctx, bytes, id)`. It returns the assigned
+offset, including zero. The kernel carries the key as an internal write
+mode through the same routing, authorization and hooks as an ordinary
+single write. An adapter without keyed storage reports `Unsupported`.
+A keyed write cannot create a regular file or fall back to a pipe or
+memory append. Batch writes retain their existing semantics.
 
-The generic write mode preserves numeric call sites. Rust implementers of
-the two traits must update overrides and account for the generic method
-before using trait objects. This is a source compatibility change.
+`KernelSyscall::sys_write` and `KernelConvenience::write` keep their original
+numeric offset signatures. Existing implementers and trait objects keep
+working. Neither a new public syscall nor a second keyed entry is needed.
 
 The typed `WriteStreamOnce` RPC delegates to that same kernel mode, with the
 identity from ordinary request authentication. It is a distinct wire method
@@ -512,7 +598,11 @@ For a managed group, the first keyed append, exclusive grant, renewal or
 consumer commit can trigger selection. Gate the receiver **before it claims
 a seat**. The leader checks the confirmed membership, including learners,
 and requires every member to offer the complete codec. A voting majority
-cannot override a missing reader. A released rc.23 member cannot offer it.
+cannot override a missing reader. Neither rc.23 nor rc.26 offers the codec.
+The rc.23 response lacks the storage reader field. The rc.26 node reports
+its prepared readers and answers the codec query, but its offer excludes
+stream delivery. A reachable node or a successful query alone cannot
+authorize a change in format.
 The wire value `STORAGE_READER_STREAM_DELIVERY = 17` is an enum value.
 Value 16 and the draft v3 on-disk selection are incompatible.
 The internal `MemberReader::StreamDelivery` bit is 128. The leader prepares
@@ -528,16 +618,32 @@ from the leader. Local outbound queuing does not establish delivery.
 
 The rollback boundary is **per disk**. A prepared log boundary can outlive
 a failed or timed-out request. Check each store even after a failed rollout.
-An ordinary-stream rollback with the old format intact is independent of
-the new-format test. The latter exercises first claim and append refusal
-with an rc.23 learner, refusal while offline, reopening the old disk with
-rc.23, an in-place upgrade, a successful grant and append, restart and
-`StreamReplay(0)` without an extra frame. It does not establish downgrade
-compatibility after activation.
+Test founder and home zone rollback while the old format is still intact.
+Run the separate stream activation test with each released learner. Require
+the first claim and append to fail without acquiring a lease or advancing
+the tail. With the learner offline the claim must still fail. Reopen its
+disk with the original binary and check the same member and reader state.
+After an in-place upgrade, require a successful grant and append, restart
+and `StreamReplay(0)` with the tail still at one. These checks do not
+establish downgrade compatibility after activation.
 Keep compatible binaries for forward recovery. Any return to older backups
 needs a coordinated recovery plan that accounts for later committed data.
 
 ### Watching idle contacts and cancelling a passive wait
+
+The optional `idle` action of the existing authenticated `a2a.receive_v1`
+service takes up to 256 selected peer names. Like the wait action it checks
+the readable directory and uses only canonical transcript paths. It returns
+the name and position of each verifiably empty head. An offset in this
+response is never a read receipt. The receiver issues no token and changes
+no proof state. The adapter filters out pending heads, including those
+whose commit reply was lost. Each scan discards its hints before the next.
+
+An older service can reject the unknown action. An unavailable inspection
+supplies no hints. Use the ordinary authenticated read for all such contacts
+and for every name omitted from a successful reply. A lost or refused seat
+still stops the scan. Foreign or duplicate response names fail the batch.
+Release the local dispatcher between batches for renewal and commits.
 
 The receiver can watch every selected empty conversation in its readable
 contact directory with one registration. Pending frame proofs still have
@@ -547,6 +653,15 @@ refuses duplicate or unknown names and checks the directory again after
 arming. A changed directory returns a rescan hint. A restricted host may
 omit contacts and a change to an omitted stream alone need not wake it.
 
+After registration the kernel checks unread ranges using the same lease,
+authorization, retention and cursor rules as a read. Consecutive streams
+on the same store share a confirmed metadata read, in batches of up to 256
+to bound work under the applied-state guard. Every selected stream is
+checked even when an earlier stream has unread data. A hint needs no body
+fetch, creates no receipt and advances no cursor. If cold content is
+unavailable, the subsequent ordinary read must still report that failure.
+The host can retry from the same position when the content is available.
+
 A host with an interruptible transport can use `claim_with_cancellation` and
 `RemoteWait::wait_until`. Only the advisory wait receives the local stop
 future. Dropping the transport request lets teardown join the receiver
@@ -555,17 +670,99 @@ its bounded watch. Release the seat normally, and always recheck the durable
 position on handoff. Cancellation grants no commit authority and says
 nothing about a pending delivery or a prior commit.
 
+### Reopening a legacy reader after handoff
+
+The advisory lease excludes concurrent receivers. A released seat alone
+cannot tell a legacy client that its register no longer owns progress.
+On authenticated nodes the A2A service also checks ordinary and conditional
+content operations under the canonical pair's `readers/` directory, including
+the recent-ID file. Only a byte log or a finite stream permits those operations.
+A missing transcript, indeterminate policy or keep-forever WAL refuses the
+operation before a missing register can be interpreted as offset zero.
+The hook uses the local inode's stored capacity. The tail can be zero for
+either policy. It does not read frames, create an inode or acquire a seat.
+
+This adds `stream_capacity: Option<u64>` to the kernel's Rust `StatResult`.
+Literal constructors must supply it. There is no new syscall, wire field
+or persistent marker. This check covers the standard register protocol
+on the authenticated service. Raw content reads remain a separate operation.
+
+### Admitting a durable peer frame
+
+On an authenticated node, the same service requires a storage request key
+for every nonempty append to a canonical, keep-forever conversation WAL.
+A payload containing a `send_id` cannot stand in for the key. Numeric writes
+and the ordinary stream RPC resolve links and mounts before this decision.
+The stream manager uses the retention of the exact WAL handle it will push
+to, so admission requires no second lookup. A refusal precedes append and
+notification. The existing permission error tells an older client to stop
+without queuing the rejected write. Generic replication failures still carry
+their own outcome. Reuse the original keyed request after a lost reply.
+
+Generic WALs, bounded mailboxes, and byte logs retain their own policies.
+The kernel passes the canonical path, WAL retention, authenticated actor,
+final bytes and request ID to a read-only policy hook on the same handle.
+Only the scoped request digest and ticket bound go into storage as request
+metadata. Neither the syscall signature nor the RPC changes.
+
+The A2A service checks the stamped envelope with the same decoder used for
+import and receipt issuance. The writer and recipient must derive this pair.
+Only an ordinary message can take a position. A nonempty send ID must match
+the storage request byte for byte. ID-less historical frames keep their
+position-based identities. A refusal spends no request key or position,
+creates no notification and permits a corrected first submission. Text
+such as `shutdown_request` in the body remains ordinary data.
+
+An old control or malformed frame can already be at the head during an
+upgrade. Readers still refuse it without advancing. Reconcile the source
+offline. The importer also refuses an identical pre-upgrade prefix without
+its receipts.
+Older daemons do not apply the guard. Keep the source frozen during import
+and drain old writers before activation. Online conversion is unsupported.
+
 ### Offline import of ordinary peer conversations
 
+The compatibility reader and the importer share the register and send
+history decoders in `a2a::legacy`. The reader takes its storage from the
+caller and runs under the existing agent seat. It chooses the claim
+protocol, checks the returned version after an uncertain write and records
+recent send IDs only after the position commits. A present JSON register
+must include its offset and use the known field set. A malformed register
+stops the claim before a replacement can erase evidence of prior progress.
+
+Valid old files keep their original paths, offsets and JSON encoding.
+The separate recent-send file can still fail after a legacy commit. The
+library reports the failure and keeps the committed position. The old
+format cannot make those two writes atomic. A durable stream receiver
+never opens either file and uses its VFS receipt instead.
+
 `a2a::migration::Import` consumes a complete frozen export of one pair and
-its two legacy reader snapshots. The caller supplies the exact source bytes.
-It must establish provenance, freeze both readers and writers, capture the
+its two legacy reader snapshots. The operator must establish provenance,
+freeze both readers and writers, capture the
 outboxes, and distinguish confirmed absence from read failure. In particular,
 a self-reported sender in a local JSONL file is insufficient proof of identity.
-Do not promote such messages to authenticated input. The importer never
-reads a production directory, issues credentials or changes source files.
+Do not promote such messages to authenticated input. The importer issues
+no credentials and changes no source files.
 
-1. Call `Import::prepare` with the original WAL path and complete frames
+For an isolated legacy VFS, prefer `FrozenStream::capture` with the two
+original reader contexts and the independently recorded source tail.
+It resolves the pair, registers and optional recent IDs inside Nexus A2A.
+It uses each participant's permissions and accepts absence only from a
+successful local metadata lookup. It reads from zero to the exact tail,
+then checks for extra data and rereads both sides. A trimmed prefix, a
+failed read or a change to either recorded position stops capture. These
+checks do not freeze an active source or detect every concurrent edit.
+Keep the full source offline and retain the outboxes separately.
+
+The capture owns the source bytes in memory. Its `prepare()` reuses the
+import checks below and preserves the original read boundaries. Finite
+WALs count frames. Legacy memory streams count bytes including their frame
+headers. A byte offset must never be interpreted as a WAL frame number.
+A source without an independently established tail, a remote-only source
+or a source too large for an in-memory capture needs a separate export.
+
+1. For a separately verified export, call `Import::prepare` with the
+   original WAL path and complete frames
    from zero, or a complete JSONL file. Both readers' offsets must land on
    source boundaries. JSONL counts bytes including line endings. WAL counts
    committed frames. A trailing partial line, an out-of-range cursor or
@@ -587,7 +784,14 @@ reads a production directory, issues credentials or changes source files.
    existing receiver seats under both original authenticated identities.
    Pass the seats to `restore` in reader order and maintain their leases.
    The destination must be empty or a prefix of this exact keyed import.
-   Verify the resulting tail, both positions and any pending host input.
+   Before writing, the importer checks that each receiver can discover
+   the other through its ordinary authenticated contact list. A missing
+   or unreadable index stops the import even if a direct WAL read works.
+   After restoring both positions it checks discovery again and verifies
+   each next frame or the end of the log without committing that read.
+   Resolve any index or access failure on the isolated destination before
+   retrying. These checks do not repair an index, prove host consumption
+   or protect against later edits. Verify any pending host input separately.
    Drain outstanding keyed sends under their original identities and bytes
    only after reconciling the export. No outbox is automatically drained.
 4. Keep a failed destination isolated. A failure may leave committed records
